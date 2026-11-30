@@ -32,6 +32,7 @@ import {
 import {
   YasCursor,
   YasProtocolError,
+  YasResultError,
   YasWriter,
   decodeExtensions,
   encodeExtensions,
@@ -143,6 +144,7 @@ export interface YasProcessStreams {
 }
 
 interface YasProcessSpawnOperation {
+  sessionGeneration: number;
   payloadKey: string;
   wirePayload: Uint8Array | null;
   stdoutReceiveCredit: bigint;
@@ -1085,6 +1087,8 @@ export class YasProcessClient {
   >();
   private readonly pendingCancels = new Set<(error: unknown) => void>();
   private readonly removeInvalidation: () => void;
+  private sessionGeneration = 0;
+  private lastReplayLimit = 0;
   private epoch = 0;
   private disposed = false;
 
@@ -1093,6 +1097,7 @@ export class YasProcessClient {
     this.transfers = transfersFor(connection);
     this.removeInvalidation = connection.onInvalidation(({ family }) => {
       if (family === undefined || family === g.YAS_FAMILY_PROCESS) {
+        if (family === undefined) this.sessionGeneration++;
         this.epoch++;
         this.retireSpawnOperations();
         const error = new YasProtocolError(
@@ -1148,6 +1153,12 @@ export class YasProcessClient {
         throw new YasProtocolError(
           "Process SPAWN operation ID was reused with a different payload",
         );
+      // A new session has its own replay table. Resending could start a
+      // second child even when the previous session lost the Result.
+      if (operation.sessionGeneration !== this.sessionGeneration)
+        return Promise.reject(
+          new YasResultError(g.YAS_STATUS_STALE, new Uint8Array()),
+        );
       if (operation.pending) return operation.pending;
       if (operation.streams) return Promise.resolve(operation.streams);
       if (!this.canReserveSpawnOperation(operationKey))
@@ -1172,6 +1183,7 @@ export class YasProcessClient {
           ),
         );
       operation = {
+        sessionGeneration: this.sessionGeneration,
         payloadKey,
         wirePayload: null,
         stdoutReceiveCredit: 0n,
@@ -1220,17 +1232,17 @@ export class YasProcessClient {
     pending = this.runOwned(running)
       .then((streams) => {
         if (!fresh) {
-          this.discardUnexpectedStreams(streams, operation.identity);
+          this.discardUnexpectedStreams(streams, operation);
           throw new YasProtocolError(
             "retired Process SPAWN unexpectedly returned OK",
           );
         }
         if (this.disposed || epoch !== this.epoch) {
-          this.discardUnexpectedStreams(streams, operation.identity);
+          this.discardUnexpectedStreams(streams, operation);
           throw new YasProtocolError("Process SPAWN completed after disposal");
         }
         if (!this.retainSpawnOperation(operationKey, operation)) {
-          this.discardUnexpectedStreams(streams, operation.identity);
+          this.discardUnexpectedStreams(streams, operation);
           throw new YasProtocolError(
             "Process SPAWN replay ledger has no evictable settlement",
           );
@@ -1283,7 +1295,7 @@ export class YasProcessClient {
                 bundle,
                 stdoutLease,
                 stderrLease,
-                operation.identity,
+                operation,
               );
               throw new YasProtocolError(
                 "Process SPAWN completed after family invalidation",
@@ -1320,7 +1332,7 @@ export class YasProcessClient {
               bundle,
               stdoutLease,
               stderrLease,
-              operation.identity,
+              operation,
             );
             throw new YasProtocolError(
               "retired Process SPAWN unexpectedly returned OK",
@@ -1492,13 +1504,14 @@ export class YasProcessClient {
   }
 
   private replayLimit(): number {
-    return negotiatedStateLimitU32(
+    this.lastReplayLimit = negotiatedStateLimitU32(
       this.connection,
       g.YAS_FAMILY_PROCESS,
       g.YAS_PROCESS_VERSION,
       g.YAS_PROCESS_LIMIT_MAX_MUTATION_REPLAYS,
       g.YAS_PROCESS_MAX_MUTATION_REPLAYS,
     );
+    return this.lastReplayLimit;
   }
 
   private canReserveSpawnOperation(operationKey: string): boolean {
@@ -1516,9 +1529,9 @@ export class YasProcessClient {
   private retainSpawnOperation(
     operationKey: string,
     operation: YasProcessSpawnOperation,
+    limit = this.replayLimit(),
   ): boolean {
     if (this.spawnOperations.get(operationKey) === operation) return true;
-    const limit = this.replayLimit();
     const needed = this.spawnOperations.size - limit + 1;
     if (needed > 0) {
       const evictable = this.evictableSpawnOperations();
@@ -1571,12 +1584,14 @@ export class YasProcessClient {
     bundle: YasProcessStreamBundle,
     stdoutLease: YasReceiveBudgetLease,
     stderrLease: YasReceiveBudgetLease | undefined,
-    identity: YasProcessSpawnIdentity | null,
+    operation: YasProcessSpawnOperation,
   ): void {
+    if (operation.sessionGeneration !== this.sessionGeneration) return;
+    const identity = operation.identity;
     if (this.bundleHasOwnedAuthority(bundle, identity)) return;
     try {
       const streams = this.acceptBundle(bundle, stdoutLease, stderrLease);
-      this.discardUnexpectedStreams(streams, identity);
+      this.discardUnexpectedStreams(streams, operation);
     } catch (error) {
       if (!this.processHandleIsOwned(bundle.processHandle, identity))
         void this.killOrphanedProcess(bundle.processHandle).catch(
@@ -1588,8 +1603,9 @@ export class YasProcessClient {
 
   private discardUnexpectedStreams(
     streams: YasProcessStreams,
-    identity: YasProcessSpawnIdentity | null,
+    operation: YasProcessSpawnOperation,
   ): void {
+    if (operation.sessionGeneration !== this.sessionGeneration) return;
     for (const transfer of [streams.stdin, streams.stdout, streams.stderr]) {
       if (
         !transfer ||
@@ -1602,7 +1618,7 @@ export class YasProcessClient {
         // A concurrent invalidation may already have retired the Transfer.
       }
     }
-    if (!this.processHandleIsOwned(streams.processHandle, identity))
+    if (!this.processHandleIsOwned(streams.processHandle, operation.identity))
       void this.killOrphanedProcess(streams.processHandle).catch(
         () => undefined,
       );
@@ -1668,6 +1684,9 @@ export class YasProcessClient {
 
   private retireSpawnOperations(): void {
     for (const operation of this.spawnOperations.values()) {
+      // Transfer IDs can be allocated again on the next physical session.
+      if (operation.sessionGeneration !== this.sessionGeneration)
+        operation.identity = null;
       operation.pending = null;
       operation.streams = null;
       operation.settled = true;
@@ -1676,8 +1695,14 @@ export class YasProcessClient {
       operation.pending = null;
       operation.streams = null;
       operation.settled = true;
-      if (operation.wirePayload)
-        this.retainSpawnOperation(operationKey, operation);
+      if (operation.wirePayload) {
+        // The session may already have dropped the Process descriptor.
+        this.retainSpawnOperation(
+          operationKey,
+          operation,
+          this.lastReplayLimit,
+        );
+      }
     }
     this.pendingSpawnOperations.clear();
   }

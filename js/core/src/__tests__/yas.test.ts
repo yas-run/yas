@@ -4676,6 +4676,35 @@ describe("YAS v1", () => {
     expect(invalidations[0]).toBeInstanceOf(YasProtocolError);
     expect(invalidations[0]?.message).toBe(sendError.message);
     expect(invalidations[1]).toBe(invalidations[0]);
+    await expect(connection.connect()).rejects.toThrow("transport is closed");
+  });
+
+  it("can retry the handshake after a Result decoder fails", async () => {
+    const { transport, connection } = await connected();
+    const reusable: YasTransport = transport;
+    reusable.suspend = () => transport.setStatus("disconnected");
+    const request = connection.requestDecoded(
+      YAS_FAMILY_CORE,
+      YAS_CORE_PING,
+      new Uint8Array(),
+      () => {
+        throw new YasProtocolError("invalid Result");
+      },
+    );
+    pushResult(transport, lastRequest(transport), new Uint8Array());
+    await expect(request).rejects.toThrow("invalid Result");
+    expect(transport.status).toBe("disconnected");
+
+    transport.connect = () => transport.setStatus("error");
+    await expect(connection.connect()).rejects.toThrow();
+    transport.connect = () => transport.setStatus("connected");
+    const retry = connection.connect();
+    const hello = lastRequest(transport);
+    expect(hello.kind).toBe(YAS_CORE_HELLO);
+    pushResult(transport, hello, serverHello());
+    expect((await retry).serverName).toBe("home");
+    expect(connection.ready).toBe(true);
+    connection.close();
   });
 
   it("propagates dependency loss and narrowing to dependent family clients", async () => {

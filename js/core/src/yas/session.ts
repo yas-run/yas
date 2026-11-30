@@ -456,10 +456,16 @@ export class YasConnection {
   async connect(): Promise<YasServerHello> {
     if (this.disposed)
       throw new YasDisconnectedError("YAS connection is closed");
+    const hello = this.helloDeferred;
     this.helloAwaited = true;
     if (this.transport.status === "connected") this.beginHandshake();
-    else this.transport.connect();
-    return this.helloDeferred.promise;
+    else {
+      this.transport.connect();
+      if (this.transport.status === "closed" && this.helloDeferred === hello)
+        throw new YasDisconnectedError("YAS transport is closed");
+    }
+    // A synchronous failure can already have installed the next handshake.
+    return hello.promise;
   }
 
   close(): void {
@@ -1604,10 +1610,10 @@ export class YasConnection {
     this.protocolFailureCause = protocolError;
     try {
       this.failSession(protocolError);
-      // Some transports synchronously publish `closed` from close(). Keep the
-      // causal protocol error available to that status callback rather than
-      // replacing it with a generic disconnected error.
-      this.transport.close();
+      // End the failed session but keep reusable transports available for
+      // another handshake. Both paths can publish a status synchronously.
+      if (this.transport.suspend) this.transport.suspend();
+      else this.transport.close();
     } finally {
       this.protocolFailureCause = previousCause;
     }

@@ -780,6 +780,41 @@ describe("YAS exact resource-operation replay ownership", () => {
     expect(selectionAccepted[1]!.reset).toHaveBeenCalledOnce();
   });
 
+  it("accepts reused Transfer IDs for a fresh spawn after reconnect", async () => {
+    const { connection, requests, invalidations } = replayConnection();
+    const client = new YasProcessClient(connection);
+    const { accepted } = processTransfers(client);
+    const settled = processSpawn(new Uint8Array(16).fill(1));
+    const first = client.spawn(settled);
+    requests[0]!.result.resolve(processBundleBody(91n, 2));
+    await first;
+    const inFlight = processSpawn(new Uint8Array(16).fill(2));
+    const lost = client.spawn(inFlight);
+    const error = new Error("session disconnected");
+    // failSession clears the negotiated families before notifying clients.
+    const family = vi.spyOn(connection, "family").mockImplementation(() => {
+      throw error;
+    });
+    for (const invalidate of [...invalidations]) invalidate({ error });
+    family.mockRestore();
+    await expect(lost).rejects.toThrow(/invalidated/);
+
+    for (const previous of [settled, inFlight])
+      await expect(client.spawn(previous)).rejects.toMatchObject({
+        status: YAS_STATUS_STALE,
+      });
+    expect(requests).toHaveLength(2);
+    const second = client.spawn(processSpawn(new Uint8Array(16).fill(3)));
+    requests[2]!.result.resolve(processBundleBody(92n, 2));
+    expect((await second).processHandle).toBe(92n);
+
+    requests[1]!.result.resolve(processBundleBody(93n, 20));
+    await Promise.resolve();
+    expect(accepted).toHaveLength(6);
+    expect(connection.request).not.toHaveBeenCalled();
+    client.dispose();
+  });
+
   it("does not destructively clean a newer owner when an invalidated Result arrives late", async () => {
     const process = replayConnection();
     const processClient = new YasProcessClient(process.connection);
