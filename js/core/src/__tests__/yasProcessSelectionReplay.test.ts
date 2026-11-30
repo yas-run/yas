@@ -780,6 +780,21 @@ describe("YAS exact resource-operation replay ownership", () => {
     expect(selectionAccepted[1]!.reset).toHaveBeenCalledOnce();
   });
 
+  it("accepts reused Transfer IDs for a fresh spawn after reconnect", async () => {
+    const { connection, requests, invalidations } = replayConnection();
+    const client = new YasProcessClient(connection);
+    processTransfers(client);
+    const first = client.spawn(processSpawn(new Uint8Array(16).fill(1)));
+    requests[0]!.result.resolve(processBundleBody(91n, 2));
+    await first;
+    for (const invalidate of [...invalidations]) invalidate({});
+
+    const second = client.spawn(processSpawn(new Uint8Array(16).fill(2)));
+    requests[1]!.result.resolve(processBundleBody(92n, 2));
+    expect((await second).processHandle).toBe(92n);
+    client.dispose();
+  });
+
   it("does not destructively clean a newer owner when an invalidated Result arrives late", async () => {
     const process = replayConnection();
     const processClient = new YasProcessClient(process.connection);

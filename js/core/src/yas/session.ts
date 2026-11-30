@@ -1604,10 +1604,10 @@ export class YasConnection {
     this.protocolFailureCause = protocolError;
     try {
       this.failSession(protocolError);
-      // Some transports synchronously publish `closed` from close(). Keep the
-      // causal protocol error available to that status callback rather than
-      // replacing it with a generic disconnected error.
-      this.transport.close();
+      // End the failed session but keep reusable transports available for
+      // another handshake. Both paths can publish a status synchronously.
+      if (this.transport.suspend) this.transport.suspend();
+      else this.transport.close();
     } finally {
       this.protocolFailureCause = previousCause;
     }
