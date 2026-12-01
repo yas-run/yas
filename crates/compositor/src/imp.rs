@@ -16,7 +16,7 @@ use crate::pointer_focus::{
 };
 use crate::positioner::PositionerGeometry;
 use crate::touch_pacer::TouchPacer;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -2747,7 +2747,7 @@ struct Compositor {
     /// burn a generation and make every other viewer re-encode the frame it
     /// is already showing.  A content request (`false`) wins over an
     /// encoder-only one for the same toplevel.
-    pending_recomposite_toplevels: FxHashMap<u16, bool>,
+    pending_recomposite_toplevels: PendingRecomposites,
     /// Surfaces whose `wl_buffer` is still held because the commit that
     /// applied it deferred compositing rather than running it.
     ///
@@ -3044,7 +3044,35 @@ fn native_size_after_render(
     Some((sid, w, h, log_w, log_h))
 }
 
+/// A new commit upgrades pending work without taking another window's turn.
+#[derive(Default)]
+struct PendingRecomposites(VecDeque<(u16, bool)>);
+
+impl PendingRecomposites {
+    fn request(&mut self, sid: u16, encoder_only: bool) {
+        if let Some((_, pending)) = self.0.iter_mut().find(|(id, _)| *id == sid) {
+            *pending &= encoder_only;
+        } else {
+            self.0.push_back((sid, encoder_only));
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn next(&mut self) -> Option<(u16, bool)> {
+        self.0.pop_front()
+    }
+}
+
 impl Compositor {
+    fn defer_recomposite(&self) -> bool {
+        self.vulkan_renderer.as_ref().is_some_and(|vk| {
+            !self.pending_recomposite_toplevels.is_empty() || vk.would_defer_submit()
+        })
+    }
+
     fn next_serial(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1);
         self.serial
@@ -3685,16 +3713,13 @@ impl Compositor {
         // downscale-target handlers already do for this same hazard.  The
         // event loop retires the in-flight submit on its 1 ms poll and
         // drains this queue once the GPU is idle.
-        let deferred = self
-            .vulkan_renderer
-            .as_ref()
-            .is_some_and(|vk| vk.would_defer_submit());
+        let deferred = self.defer_recomposite();
         if deferred {
             // Always `false`, overwriting any queued encoder-only entry:
             // that variant skips publishing pixels on purpose, which is
             // the one thing this commit exists to do.
             self.pending_recomposite_toplevels
-                .insert(toplevel_sid, false);
+                .request(toplevel_sid, false);
             // The composite that will read this surface has not run, so the
             // buffer stays held — see the release below.  Recorded against
             // the toplevel whose recomposite consumes it so the drain
@@ -4523,12 +4548,9 @@ impl Compositor {
             // zero-copy path exists to suppress — on a path that runs for
             // nearly every frame of an explicit-sync client, since those
             // commit before their GPU work signals.
-            let deferred = self
-                .vulkan_renderer
-                .as_ref()
-                .is_some_and(|vk| vk.would_defer_submit());
+            let deferred = self.defer_recomposite();
             if deferred {
-                self.pending_recomposite_toplevels.insert(tl, false);
+                self.pending_recomposite_toplevels.request(tl, false);
                 if self.held_buffers.contains_key(&surface_id) {
                     self.deferred_buffer_holds
                         .entry(tl)
@@ -5214,7 +5236,7 @@ impl Compositor {
         // compositor-resident encoders.
         if let Some(toplevel_sid) = toplevel_sid {
             self.pending_recomposite_toplevels
-                .insert(toplevel_sid, false);
+                .request(toplevel_sid, false);
         }
     }
 
@@ -6710,7 +6732,7 @@ impl Compositor {
                 }
                 if self.toplevel_surface_ids.contains_key(&(surface_id as u16)) {
                     self.pending_recomposite_toplevels
-                        .insert(surface_id as u16, false);
+                        .request(surface_id as u16, false);
                 }
             }
             CompositorCommand::SetExternalOutputBuffers {
@@ -6743,16 +6765,14 @@ impl Compositor {
                 // and skip the new submit entirely.
                 if installed && self.toplevel_surface_ids.contains_key(&(surface_id as u16)) {
                     self.pending_recomposite_toplevels
-                        .insert(surface_id as u16, false);
+                        .request(surface_id as u16, false);
                 }
             }
             CompositorCommand::Recomposite { surface_id } => {
-                // Full recomposite (not encoder-only): the point is to
-                // republish pixels the server no longer has.  `insert`
-                // rather than `or_insert` so it upgrades a queued
-                // encoder-only pass.
+                // Republish pixels even if an encoder-only pass was already queued.
                 if self.toplevel_surface_ids.contains_key(&surface_id) {
-                    self.pending_recomposite_toplevels.insert(surface_id, false);
+                    self.pending_recomposite_toplevels
+                        .request(surface_id, false);
                 }
             }
             CompositorCommand::RegisterDownscaleTarget {
@@ -6783,7 +6803,7 @@ impl Compositor {
                 // why we re-composite here.
                 if self.toplevel_surface_ids.contains_key(&(surface_id as u16)) {
                     self.pending_recomposite_toplevels
-                        .insert(surface_id as u16, false);
+                        .request(surface_id as u16, false);
                 }
             }
             CompositorCommand::SetXwaylandPid { pid } => {
@@ -6811,6 +6831,11 @@ impl Compositor {
             } => {
                 if let Some(ref mut vk) = self.vulkan_renderer {
                     vk.restamp_target(surface_id, target_w, target_h, (native_w, native_h));
+                    // The last commit may already have skipped this stale target.
+                    if self.toplevel_surface_ids.contains_key(&(surface_id as u16)) {
+                        self.pending_recomposite_toplevels
+                            .request(surface_id as u16, false);
+                    }
                 }
             }
             CompositorCommand::ClearDownscaleTarget {
@@ -6904,8 +6929,7 @@ impl Compositor {
                 // every other viewer re-encode the frame it already has.
                 if self.toplevel_surface_ids.contains_key(&(surface_id as u16)) {
                     self.pending_recomposite_toplevels
-                        .entry(surface_id as u16)
-                        .or_insert(true);
+                        .request(surface_id as u16, true);
                 }
             }
             CompositorCommand::DestroyVulkanEncoder {
@@ -12260,6 +12284,14 @@ pub struct CompositorCommandSender {
 }
 
 impl CompositorCommandSender {
+    pub fn try_send(
+        &self,
+        command: CompositorCommand,
+    ) -> Result<(), mpsc::TrySendError<CompositorCommand>> {
+        let result = self.command_tx.try_send(command);
+        self.wake();
+        result
+    }
     pub fn send(
         &self,
         command: CompositorCommand,
@@ -12894,7 +12926,7 @@ fn run_compositor(
         pending_encoded: Vec::new(),
         pending_native_sizes: FxHashMap::default(),
         pending_composited_origins: FxHashMap::default(),
-        pending_recomposite_toplevels: FxHashMap::default(),
+        pending_recomposite_toplevels: PendingRecomposites::default(),
         deferred_buffer_holds: FxHashMap::default(),
         focused_surface_id: 0,
         pointer_entered_id: None,
@@ -13176,10 +13208,8 @@ fn run_compositor(
             .as_ref()
             .is_some_and(|vk| !vk.has_pending());
         if can_recomposite
-            && let Some((&sid, &encoder_only)) =
-                compositor.pending_recomposite_toplevels.iter().next()
+            && let Some((sid, encoder_only)) = compositor.pending_recomposite_toplevels.next()
         {
-            compositor.pending_recomposite_toplevels.remove(&sid);
             if let Some(root_id) = compositor.toplevel_surface_ids.get(&sid).cloned() {
                 // A full recomposite must publish pixels, but it need not
                 // force the native CPU readback. Registered GPU/downscale
@@ -13279,6 +13309,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn busy_toplevel_cannot_starve_another_deferred_commit() {
+        let mut pending = super::PendingRecomposites::default();
+        pending.request(4, false);
+        pending.request(2, true);
+        assert_eq!(pending.next(), Some((4, false)));
+        pending.request(4, false);
+        pending.request(2, false);
+        pending.request(2, true);
+        assert_eq!(pending.next(), Some((2, false)));
+        assert_eq!(pending.next(), Some((4, false)));
+        assert!(pending.is_empty());
     }
 
     /// Recognising the X11 bridge means walking up from the pid on the other

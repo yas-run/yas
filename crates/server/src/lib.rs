@@ -1452,6 +1452,7 @@ struct SharedCompositor {
     pending_refresh_mhz: Option<u32>,
     pending_touch_enabled: Option<bool>,
     pending_recomposites: HashSet<u16>,
+    pending_target_updates: VecDeque<((u16, u32, u32), CompositorCommand)>,
     pending_focus: Option<u16>,
     pending_closes: HashSet<u16>,
     #[cfg(target_os = "linux")]
@@ -1994,6 +1995,35 @@ impl SharedCompositor {
         )
     }
 
+    /// Retain the current buffer configuration until the compositor admits it.
+    /// A restamp changes only geometry and must follow a pending installation.
+    fn update_render_target(&mut self, target: (u16, u32, u32), command: CompositorCommand) {
+        use std::sync::mpsc::TrySendError;
+        let command = if self.pending_target_updates.is_empty() {
+            let result = self.handle.command_tx.try_send(command);
+            self.handle.wake();
+            match result {
+                Err(TrySendError::Full(command)) => command,
+                _ => return,
+            }
+        } else {
+            command
+        };
+        // External encoder buffers and compositor-allocated targets can coexist
+        // at the same size. Coalesce repeated updates of the same kind only.
+        if let Some((_, pending)) = self
+            .pending_target_updates
+            .iter_mut()
+            .rev()
+            .find(|(key, _)| *key == target)
+            && std::mem::discriminant(pending) == std::mem::discriminant(&command)
+        {
+            *pending = command;
+            return;
+        }
+        self.pending_target_updates.push_back((target, command));
+    }
+
     /// Submit replaceable state without blocking the session. A full command
     /// queue keeps only the latest value until a later delivery tick.
     fn flush_state_updates(&mut self) -> bool {
@@ -2002,12 +2032,19 @@ impl SharedCompositor {
             && self.pending_recomposites.is_empty()
             && self.pending_focus.is_none()
             && self.pending_closes.is_empty()
+            && self.pending_target_updates.is_empty()
         {
             return false;
         }
         use std::sync::mpsc::TrySendError;
         let sender = &self.handle.command_tx;
         self.handle.wake();
+        while let Some((key, command)) = self.pending_target_updates.pop_front() {
+            if let Err(TrySendError::Full(command)) = sender.try_send(command) {
+                self.pending_target_updates.push_front((key, command));
+                break;
+            }
+        }
         let admitted = |command| !matches!(sender.try_send(command), Err(TrySendError::Full(_)));
         if let Some(mhz) = self.pending_refresh_mhz
             && admitted(CompositorCommand::SetRefreshRate { mhz })
@@ -2034,6 +2071,7 @@ impl SharedCompositor {
             || !self.pending_recomposites.is_empty()
             || self.pending_focus.is_some()
             || !self.pending_closes.is_empty()
+            || !self.pending_target_updates.is_empty()
     }
 
     /// Hand a resize to the compositor and open a fresh settle window only
@@ -5254,13 +5292,9 @@ fn vulkan_encoder_chroma(
     declined_444: &HashSet<&'static str>,
 ) -> bool {
     let refusal_bit = pref.vulkan_refusal_bit();
-    if want_444
+    want_444
         && refused_444 & refusal_bit == 0
         && !declined_444.contains(vulkan_encoder_name(pref, true))
-    {
-        return true;
-    }
-    false
 }
 
 fn vulkan_refusals_for_extent(sub: &mut SurfaceSubState, width: u32, height: u32) -> (u8, u8) {
@@ -5806,7 +5840,8 @@ impl Session {
                     .any(|(s, vk)| !vk && s.managed_color_target.is_none());
                 let (native_w, native_h) = readers[0].0.last_registered_native.unwrap_or((tw, th));
                 if let Some(cs) = self.compositor.as_mut() {
-                    let _ = cs.handle.command_tx.try_send(
+                    cs.update_render_target(
+                        (surface_id, tw, th),
                         yas_compositor::CompositorCommand::SetColorOutputTargets {
                             surface_id: surface_id as u32,
                             target_w: tw,
@@ -5860,7 +5895,8 @@ impl Session {
                         (Some((tw, th)), *wants, *is_444, *cpu, *color)
                     }),
             );
-            let _ = cs.handle.command_tx.try_send(
+            cs.update_render_target(
+                (surface_id, tw, th),
                 yas_compositor::CompositorCommand::RegisterDownscaleTarget {
                     surface_id: surface_id as u32,
                     target_w: tw,
@@ -5879,7 +5915,8 @@ impl Session {
             cs.last_opaque_pixels.remove(&(surface_id, tw, th));
             cs.mark_pixel_snapshot_dirty();
         } else {
-            let _ = cs.handle.command_tx.try_send(
+            cs.update_render_target(
+                (surface_id, tw, th),
                 yas_compositor::CompositorCommand::ClearDownscaleTarget {
                     surface_id: surface_id as u32,
                     target_w: tw,
@@ -6114,6 +6151,7 @@ impl Session {
                 pending_refresh_mhz: None,
                 pending_touch_enabled: None,
                 pending_recomposites: HashSet::new(),
+                pending_target_updates: VecDeque::new(),
                 pending_focus: None,
                 pending_closes: HashSet::new(),
                 #[cfg(target_os = "linux")]
@@ -7523,6 +7561,8 @@ struct AppStateInner {
     /// Opaque identifier shared by every connection to this server process.
     boot_generation: u64,
     session: Mutex<Session>,
+    // Order native input and view cleanup across waits for compositor capacity.
+    surface_input_order: Arc<Mutex<()>>,
     pty_fds: PtyFds,
     delivery_notify: Arc<Notify>,
     /// Broadcasts every compositor-backed Surface catalogue mutation to every
@@ -8679,6 +8719,7 @@ pub async fn run_hosted(mut config: Config, hosted: Option<HostedServices>) {
         process_server,
         boot_generation,
         session: Mutex::new(Session::new_with_boot_generation(boot_generation)),
+        surface_input_order: Arc::new(Mutex::new(())),
         pty_fds: Arc::new(std::sync::RwLock::new(FxHashMap::default())),
         delivery_notify: Arc::new(Notify::new()),
         surface_catalogue_updates: watch::channel(0).0,
@@ -9197,6 +9238,8 @@ async fn tick(state: &AppState) -> TickOutcome {
                     cs.last_resize_at.remove(&surface_id);
                     cs.pending_resize.remove(&surface_id);
                     cs.pending_recomposites.remove(&surface_id);
+                    cs.pending_target_updates
+                        .retain(|((sid, _, _), _)| *sid != surface_id);
                     cs.pending_closes.remove(&surface_id);
                     if cs.pending_focus == Some(surface_id) {
                         cs.pending_focus = None;
@@ -10371,8 +10414,9 @@ async fn tick(state: &AppState) -> TickOutcome {
                         .entry(sid)
                         .or_default()
                         .last_registered_native = Some((native_w, native_h));
-                    if let Some(cs) = sess.compositor.as_ref() {
-                        let _ = cs.handle.command_tx.try_send(
+                    if let Some(cs) = sess.compositor.as_mut() {
+                        cs.update_render_target(
+                            (sid, tw, th),
                             yas_compositor::CompositorCommand::RestampTarget {
                                 surface_id: sid as u32,
                                 target_w: tw,
@@ -10381,7 +10425,6 @@ async fn tick(state: &AppState) -> TickOutcome {
                                 native_h,
                             },
                         );
-                        cs.handle.wake();
                     }
                 }
                 let color_dma_snapshot = sess
@@ -12314,7 +12357,8 @@ async fn tick(state: &AppState) -> TickOutcome {
                                 && !bufs.is_empty()
                                 && let Some(cs) = sess.compositor.as_mut()
                             {
-                                let _ = cs.handle.command_tx.try_send(
+                                cs.update_render_target(
+                                    (result.sid, tw, th),
                                     yas_compositor::CompositorCommand::SetExternalOutputBuffers {
                                         surface_id: result.sid as u32,
                                         target_w: tw,
@@ -12324,7 +12368,6 @@ async fn tick(state: &AppState) -> TickOutcome {
                                         buffers: bufs,
                                     },
                                 );
-                                cs.handle.wake();
                             } else if let Some(cs) = sess.compositor.as_mut() {
                                 // No GBM externals — register a server-allocated
                                 // downscale target so the compositor can GPU-copy
@@ -12346,7 +12389,8 @@ async fn tick(state: &AppState) -> TickOutcome {
                                 // Its cached fd must not outlive that allocation.
                                 cs.last_opaque_pixels.remove(&(result.sid, tw, th));
                                 cs.mark_pixel_snapshot_dirty();
-                                let _ = cs.handle.command_tx.try_send(
+                                cs.update_render_target(
+                                    (result.sid, tw, th),
                                     yas_compositor::CompositorCommand::RegisterDownscaleTarget {
                                         surface_id: result.sid as u32,
                                         target_w: tw,
@@ -12359,7 +12403,6 @@ async fn tick(state: &AppState) -> TickOutcome {
                                         opaque_color: target_mode.opaque_color,
                                     },
                                 );
-                                cs.handle.wake();
                             }
                             if let Some(client) = sess.clients.get_mut(&result.cid) {
                                 let s = client.surface_subs.entry(result.sid).or_default();
@@ -13281,6 +13324,7 @@ mod tests {
                 process_server,
                 boot_generation: 1,
                 session: Mutex::new(Session::new_with_boot_generation(1)),
+                surface_input_order: Arc::new(Mutex::new(())),
                 pty_fds: Arc::new(std::sync::RwLock::new(FxHashMap::default())),
                 delivery_notify: Arc::new(Notify::new()),
                 surface_catalogue_updates: watch::channel(0).0,
@@ -14247,6 +14291,134 @@ mod tests {
         );
         assert_eq!(cs.last_configured_size.get(&1), Some(&(850, 600, 120)));
         assert!(cs.pending_resize.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn surface_input_queue_pressure_keeps_the_session_responsive() {
+        use yas_surface_backend::{Input, PointerPhase, input};
+
+        let state = process_transport::test_state(process::Server::new(false, true));
+        let (commands, receiver) = std::sync::mpsc::sync_channel(1);
+        commands.try_send(CompositorCommand::DragLeave).unwrap();
+        let original = {
+            let mut session = state.session.lock().await;
+            let mut client = test_client();
+            client.surface_subscriptions.insert(3);
+            session.clients.insert(7, client);
+            session.ensure_compositor(false, Arc::new(|| {}), "");
+            std::mem::replace(
+                &mut session.compositor.as_mut().unwrap().handle.command_tx,
+                commands,
+            )
+        };
+        let motion = || Input::Pointer {
+            phase: PointerPhase::Move,
+            x: 0.5,
+            y: 0.5,
+            button: 0,
+            time_ms: 10,
+        };
+        assert!(input(&state, 7, 3, motion()).await);
+
+        let (release, released) = std::sync::mpsc::channel();
+        let drain = std::thread::spawn(move || {
+            // A synchronous send under the session lock would otherwise hang this test.
+            let _ = released.recv_timeout(Duration::from_secs(3));
+            assert!(matches!(
+                receiver.recv().unwrap(),
+                CompositorCommand::DragLeave
+            ));
+            assert!(matches!(
+                receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+                CompositorCommand::PointerAxis { dy: 1.25, .. }
+            ));
+        });
+        let axis = Input::Axis {
+            dx: 0.0,
+            dy: 1.25,
+            v120_x: 0,
+            v120_y: 0,
+            source: 2,
+            stop: false,
+            time_ms: 11,
+        };
+        let sending = input(&state, 7, 3, axis);
+        tokio::pin!(sending);
+        // Poll until the send is waiting. Delivery must still be able to
+        // acquire the session and free the compositor's blocked event sender.
+        tokio::select! {
+            biased;
+            _ = &mut sending => panic!("axis must wait for capacity"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(state.session.try_lock().is_ok());
+        release.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), sending)
+                .await
+                .unwrap()
+        );
+        drain.join().unwrap();
+        assert!(!input(&state, 7, 3, motion()).await);
+        state
+            .session
+            .lock()
+            .await
+            .compositor
+            .as_mut()
+            .unwrap()
+            .handle
+            .command_tx = original;
+    }
+
+    #[tokio::test]
+    async fn render_target_install_and_latest_geometry_survive_queue_pressure() {
+        let mut session = Session::new();
+        session.ensure_compositor(false, Arc::new(|| {}), "");
+        let cs = session.compositor.as_mut().unwrap();
+        let (commands, receiver) = std::sync::mpsc::sync_channel(1);
+        commands.try_send(CompositorCommand::DragLeave).unwrap();
+        let original = std::mem::replace(&mut cs.handle.command_tx, commands);
+        let key = (3, 320, 240);
+        cs.update_render_target(
+            key,
+            CompositorCommand::RegisterDownscaleTarget {
+                surface_id: 3,
+                target_w: 320,
+                target_h: 240,
+                native_w: 640,
+                native_h: 480,
+                want_nv12_opaque: false,
+                want_cpu_pixels: true,
+                opaque_is_444: false,
+                opaque_color: yas_compositor::color::OutputColor::default(),
+            },
+        );
+        for native_w in [641, 642] {
+            cs.update_render_target(
+                key,
+                CompositorCommand::RestampTarget {
+                    surface_id: 3,
+                    target_w: 320,
+                    target_h: 240,
+                    native_w,
+                    native_h: 480,
+                },
+            );
+        }
+        assert!(cs.flush_state_updates());
+        receiver.try_recv().unwrap();
+        assert!(cs.flush_state_updates());
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            CompositorCommand::RegisterDownscaleTarget { .. }
+        ));
+        assert!(!cs.flush_state_updates());
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            CompositorCommand::RestampTarget { native_w: 642, .. }
+        ));
+        cs.handle.command_tx = original;
     }
 
     #[tokio::test(flavor = "multi_thread")]
