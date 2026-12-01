@@ -5292,13 +5292,9 @@ fn vulkan_encoder_chroma(
     declined_444: &HashSet<&'static str>,
 ) -> bool {
     let refusal_bit = pref.vulkan_refusal_bit();
-    if want_444
+    want_444
         && refused_444 & refusal_bit == 0
         && !declined_444.contains(vulkan_encoder_name(pref, true))
-    {
-        return true;
-    }
-    false
 }
 
 fn vulkan_refusals_for_extent(sub: &mut SurfaceSubState, width: u32, height: u32) -> (u8, u8) {
