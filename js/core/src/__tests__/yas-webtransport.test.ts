@@ -89,6 +89,26 @@ afterEach(() => {
 });
 
 describe("YasWebTransportTransport", () => {
+  it("bounds opening the first bidirectional stream after the handshake", async () => {
+    vi.useFakeTimers();
+    const transport = new YasWebTransportTransport(
+      "https://example.test/yas",
+      "ok",
+      { reconnect: false, connectTimeoutMs: 50 },
+    );
+    transport.connect();
+    const session = MockWebTransport.instances[0]!;
+    vi.spyOn(session, "createBidirectionalStream").mockReturnValue(
+      new Promise(() => {}),
+    );
+    await vi.advanceTimersByTimeAsync(50);
+    expect(transport.status).toBe("error");
+    expect(transport.lastError).toBe("WebTransport connect timeout");
+    expect(transport.authRejected).toBe(false);
+    await expect(session.closed).resolves.toMatchObject({ reason: "closed" });
+    transport.close();
+  });
+
   describe("certificate refresh", () => {
     beforeEach(() => vi.useFakeTimers());
 

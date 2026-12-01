@@ -204,6 +204,25 @@ fn start_bridge(
     (bridge, home, home_datagram)
 }
 
+#[tokio::test]
+async fn rejected_passphrase_reaches_client_before_session_close() {
+    let (mut client, mut edge, _relay) = peers().await;
+    let server = tokio::spawn(async move {
+        let state = test_state();
+        assert!(!authenticate_web_transport(&mut edge.recv, &mut edge.send, &state, "peer").await);
+        edge.session.close(0, b"authentication failed");
+    });
+    client.send.write_all(b"\x03\x00bad").await.unwrap();
+    assert_eq!(
+        timeout(TEST_TIMEOUT, client.recv.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        WEBTRANSPORT_AUTH_REJECTED
+    );
+    server.await.unwrap();
+}
+
 struct FailedDatagramWriter(Option<oneshot::Sender<()>>);
 
 impl AsyncWrite for FailedDatagramWriter {

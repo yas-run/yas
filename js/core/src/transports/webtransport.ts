@@ -209,10 +209,23 @@ export class YasWebTransportTransport implements YasTransport {
         ];
       const session = new WebTransport(this.url, options);
       this.session = session;
+      // A failed opening handshake rejects both ready and closed. Observe
+      // closed immediately; connectInternal handles failures during setup.
+      void session.closed.then(
+        (info) => this.closed(session, info.reason || null),
+        (error: unknown) =>
+          this.closed(
+            session,
+            error instanceof Error ? error.message : "WebTransport closed",
+          ),
+      );
       await withTimeout(session.ready, this.connectTimeoutMs);
       if (!this.isCurrent(session)) return session.close();
 
-      const stream = await session.createBidirectionalStream();
+      const stream = await withTimeout(
+        session.createBidirectionalStream(),
+        this.connectTimeoutMs,
+      );
       if (!this.isCurrent(session)) return session.close();
       const writer = stream.writable.getWriter();
       const authReader = stream.readable.getReader();
@@ -264,14 +277,6 @@ export class YasWebTransportTransport implements YasTransport {
       this.setStatus("connected");
       void this.readStream(stream.readable, session, verdict.remainder);
       void this.readDatagrams(session.datagrams.readable, session);
-      void session.closed.then(
-        (info) => this.closed(session, info.reason || null),
-        (error: unknown) =>
-          this.closed(
-            session,
-            error instanceof Error ? error.message : "WebTransport closed",
-          ),
-      );
     } catch (error) {
       if (attempt.signal.aborted) return;
       this.lastError = error instanceof Error ? error.message : String(error);
@@ -332,7 +337,7 @@ export class YasWebTransportTransport implements YasTransport {
   }
 
   private closed(session: WebTransport, reason: string | null): void {
-    if (!this.isCurrent(session)) return;
+    if (!this.isCurrent(session) || !this.streamWriter) return;
     this.lastError = reason;
     this.cleanup();
     this.setStatus("disconnected");

@@ -301,8 +301,10 @@ rules. The TCP/WSS and UDP/QUIC ports may have the same number.
 
 The bundled UI fetches `/edge-transport.json` without caching before each
 WebTransport connection attempt, including automatic and manual reconnects,
-so a restarted edge's certificate hash replaces the previous pin. Failed
-discovery retries with the transport's backoff.
+so a restarted edge's certificate hash replaces the previous pin. At startup,
+if discovery times out or the browser cannot open the advertised WebTransport
+stream, the UI connects to the same origin's `/edge` over WebSocket. Once the
+WebTransport stream opens, authentication and reconnects stay on WebTransport.
 
 ## WebTransport
 

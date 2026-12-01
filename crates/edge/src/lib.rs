@@ -21,6 +21,7 @@ type BoxedReader = Box<dyn AsyncRead + Unpin + Send>;
 type BoxedWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
 const WEBTRANSPORT_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const WEBTRANSPORT_AUTH_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 const WEBTRANSPORT_PEER_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBTRANSPORT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const WEBTRANSPORT_AUTH_MAX_BYTES: usize = 4 * 1024;
@@ -594,6 +595,17 @@ async fn serve_web_transport(
     }
 }
 
+async fn send_web_transport_auth_failure(send: &mut web_transport_quinn::SendStream, verdict: u8) {
+    // Closing the session can discard even a successfully queued verdict.
+    // Give QUIC time to deliver this final byte before closing the session.
+    let _ = tokio::time::timeout(WEBTRANSPORT_AUTH_REPLY_TIMEOUT, async {
+        if send.write_all(&[verdict]).await.is_ok() && send.finish().is_ok() {
+            let _ = send.stopped().await;
+        }
+    })
+    .await;
+}
+
 async fn authenticate_web_transport(
     recv: &mut web_transport_quinn::RecvStream,
     send: &mut web_transport_quinn::SendStream,
@@ -601,7 +613,7 @@ async fn authenticate_web_transport(
     peer: &str,
 ) -> bool {
     let Some(guard) = state.auth_throttle.begin(peer.to_owned()) else {
-        let _ = send.write_all(&[WEBTRANSPORT_AUTH_BUSY]).await;
+        send_web_transport_auth_failure(send, WEBTRANSPORT_AUTH_BUSY).await;
         return false;
     };
     let credential = tokio::time::timeout(WEBTRANSPORT_AUTH_TIMEOUT, async {
@@ -636,12 +648,12 @@ async fn authenticate_web_transport(
                 }
                 yas_webserver::config::AuthVerification::Rejected => {
                     guard.record_failure();
-                    let _ = send.write_all(&[WEBTRANSPORT_AUTH_REJECTED]).await;
+                    send_web_transport_auth_failure(send, WEBTRANSPORT_AUTH_REJECTED).await;
                     false
                 }
                 yas_webserver::config::AuthVerification::Busy => {
                     drop(guard);
-                    let _ = send.write_all(&[WEBTRANSPORT_AUTH_BUSY]).await;
+                    send_web_transport_auth_failure(send, WEBTRANSPORT_AUTH_BUSY).await;
                     false
                 }
             }
