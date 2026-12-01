@@ -643,6 +643,7 @@ pub(crate) async fn configure(
     surface_id: u16,
     config: ViewConfig,
 ) -> bool {
+    let order = state.surface_input_order.clone().lock_owned().await;
     let mut session = state.session.lock().await;
     let Some(client) = session.clients.get_mut(&client_id) else {
         return false;
@@ -697,16 +698,17 @@ pub(crate) async fn configure(
         .get_mut(&client_id)
         .unwrap()
         .direct_touch_enabled = config.direct_touch;
-    if let Some(compositor) = session.compositor.as_mut() {
+    let sender = session.compositor.as_mut().map(|compositor| {
         compositor.frame_clocks_dirty = true;
-        for command in touch_releases {
-            let _ = compositor.handle.command_tx.send(command);
-        }
-    }
+        compositor.handle.command_sender()
+    });
     session.sync_compositor_refresh_rate();
     session.sync_touch_capability();
     drop(session);
     state.delivery_notify.notify_one();
+    // View configuration also applies while the compositor is absent. Its
+    // retired seat has no active contacts to release.
+    dispatch_surface_commands(order, sender, touch_releases, false).await;
     true
 }
 
@@ -786,11 +788,12 @@ pub(crate) async fn discard_frame(state: &AppState, client_id: u64, surface_id: 
 }
 
 pub(crate) async fn remove(state: &AppState, client_id: u64) {
+    let order = state.surface_input_order.clone().lock_owned().await;
     let mut session = state.session.lock().await;
     let Some(client) = session.clients.remove(&client_id) else {
         return;
     };
-    let input_releases = disconnect_input_commands(&mut session, client_id);
+    let mut commands = disconnect_input_commands(&mut session, client_id);
     let targets = client
         .surface_subs
         .iter()
@@ -802,33 +805,22 @@ pub(crate) async fn remove(state: &AppState, client_id: u64) {
     for (surface_id, (width, height)) in targets {
         session.resettle_downscale_target(surface_id, width, height);
     }
-    if let Some(compositor) = session.compositor.as_mut() {
+    let sender = session.compositor.as_mut().map(|compositor| {
         compositor.frame_clocks_dirty = true;
-        // A page reload can close the view before its canvas sends LEAVE. Retire
-        // its Wayland focus too, so the next viewer receives a fresh enter.
-        for command in input_releases {
-            let _ = compositor.handle.command_tx.send(command);
-        }
         for surface_id in client.vulkan_video_surfaces.keys().copied() {
             compositor.last_encoded.remove(&(surface_id, client_id));
-            let _ = compositor
-                .handle
-                .command_tx
-                .send(CompositorCommand::DestroyVulkanEncoder {
-                    surface_id: u32::from(surface_id),
-                    client_id: Some(client_id),
-                });
+            commands.push(CompositorCommand::DestroyVulkanEncoder {
+                surface_id: u32::from(surface_id),
+                client_id: Some(client_id),
+            });
         }
         if !client.pressed_surface_keys.is_empty() {
-            let _ = compositor
-                .handle
-                .command_tx
-                .send(CompositorCommand::ReleaseKeys {
-                    keycodes: client.pressed_surface_keys.iter().copied().collect(),
-                });
+            commands.push(CompositorCommand::ReleaseKeys {
+                keycodes: client.pressed_surface_keys.iter().copied().collect(),
+            });
         }
-        compositor.handle.wake();
-    }
+        compositor.handle.command_sender()
+    });
     session.sync_compositor_refresh_rate();
     session.sync_touch_capability();
     let affected = session.mediated_surface_ids();
@@ -841,6 +833,7 @@ pub(crate) async fn remove(state: &AppState, client_id: u64) {
     if resized {
         state.delivery_notify.notify_one();
     }
+    dispatch_surface_commands(order, sender, commands, false).await;
 }
 
 fn disconnect_input_commands(session: &mut Session, client_id: u64) -> Vec<CompositorCommand> {
@@ -884,6 +877,7 @@ fn pointer_leave_command(
 }
 
 pub(crate) async fn input(state: &AppState, client_id: u64, surface_id: u16, input: Input) -> bool {
+    let order = state.surface_input_order.clone().lock_owned().await;
     let mut session = state.session.lock().await;
     if session
         .clients
@@ -892,6 +886,13 @@ pub(crate) async fn input(state: &AppState, client_id: u64, surface_id: u16, inp
     {
         return false;
     }
+    let motion = matches!(
+        input,
+        Input::Pointer {
+            phase: PointerPhase::Move,
+            ..
+        }
+    );
     let mut commands = Vec::new();
     match input {
         Input::Key {
@@ -1031,42 +1032,51 @@ pub(crate) async fn input(state: &AppState, client_id: u64, surface_id: u16, inp
             contacts,
         )),
     }
-    if !commands.is_empty() {
-        let Some(compositor) = session.compositor.as_mut() else {
-            return false;
-        };
-        let reliable_sender = compositor.handle.command_sender();
-        for command in commands {
-            let reliable = compositor_input_must_arrive(&command);
-            let failed = if reliable {
-                // State transitions and incremental axis distance cannot be
-                // reconstructed after a drop. Wait for one bounded-queue slot
-                // instead of silently losing one under a busy 120 Hz
-                // compositor. Pointer motion remains a replaceable snapshot.
-                reliable_sender.send(command).is_err()
-            } else {
-                compositor.handle.command_tx.try_send(command).is_err()
-            };
-            if failed {
-                return false;
-            }
-        }
-        compositor.handle.wake();
-    }
+    // A handoff includes a leave and a fresh enter. Only plain movement is
+    // replaceable when the compositor is busy.
+    let replaceable = motion && commands.len() == 1;
+    let sender = session
+        .compositor
+        .as_ref()
+        .map(|cs| cs.handle.command_sender());
     drop(session);
     state.delivery_notify.notify_one();
-    true
+    dispatch_surface_commands(order, sender, commands, replaceable).await
 }
 
-fn compositor_input_must_arrive(command: &CompositorCommand) -> bool {
-    matches!(
-        command,
-        CompositorCommand::KeyInput { .. }
-            | CompositorCommand::PointerLeave { .. }
-            | CompositorCommand::PointerButtonAt { .. }
-            | CompositorCommand::NormalizedPointerButtonAt { .. }
-            | CompositorCommand::PointerAxis { .. }
-    )
+async fn dispatch_surface_commands(
+    order: tokio::sync::OwnedMutexGuard<()>,
+    sender: Option<yas_compositor::CompositorCommandSender>,
+    commands: Vec<CompositorCommand>,
+    replaceable: bool,
+) -> bool {
+    use std::sync::mpsc::TrySendError;
+    let mut commands = commands.into_iter();
+    while let Some(command) = commands.next() {
+        let Some(sender) = sender.as_ref() else {
+            return false;
+        };
+        match sender.try_send(command) {
+            Ok(()) => {}
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(_)) if replaceable => return true,
+            Err(TrySendError::Full(command)) => {
+                // The compositor can be blocked publishing an event. Delivery
+                // needs the session lock to drain it. Keep only input ordering
+                // across the wait, including if the caller is cancelled.
+                let sender = sender.clone();
+                return tokio::task::spawn_blocking(move || {
+                    let _order = order;
+                    std::iter::once(command)
+                        .chain(commands)
+                        .all(|cmd| sender.send(cmd).is_ok())
+                })
+                .await
+                .unwrap_or(false);
+            }
+        }
+    }
+    true
 }
 
 pub(crate) async fn resize(
@@ -2080,30 +2090,6 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), state.delivery_notify.notified())
             .await
             .expect("returned credit must retry cached pixels without another compositor commit");
-    }
-
-    #[test]
-    fn axis_distance_is_not_droppable_input() {
-        assert!(compositor_input_must_arrive(
-            &CompositorCommand::PointerAxis {
-                surface_id: 3,
-                dx: 0.0,
-                dy: 1.25,
-                v120_x: 0,
-                v120_y: 0,
-                source: Some(2),
-                stop: false,
-                time_ms: 10,
-            }
-        ));
-        assert!(!compositor_input_must_arrive(
-            &CompositorCommand::NormalizedPointerMotion {
-                surface_id: 3,
-                x: 0.5,
-                y: 0.5,
-                time_ms: 10,
-            }
-        ));
     }
 
     #[test]
