@@ -1,6 +1,6 @@
 export interface EdgeWebTransportConfig {
   url: string;
-  certificateHash?: string;
+  certificateHashes?: string[];
 }
 
 function edgeWebTransportUrl(port: number): string {
@@ -23,7 +23,11 @@ export async function discoverEdgeWebTransport(
     });
     if (!response.ok) return null;
     const body = (await response.json()) as {
-      webTransport?: { port?: unknown; certificateHash?: unknown } | null;
+      webTransport?: {
+        port?: unknown;
+        certificateHash?: unknown;
+        nextCertificateHash?: unknown;
+      } | null;
     };
     const value = body.webTransport;
     if (
@@ -34,17 +38,22 @@ export async function discoverEdgeWebTransport(
       value.port > 65_535
     )
       return null;
+    const { certificateHash, nextCertificateHash } = value;
+    if (nextCertificateHash !== undefined && certificateHash === undefined)
+      return null;
+    const pins = [certificateHash, nextCertificateHash].filter(
+      (pin) => pin !== undefined,
+    );
     if (
-      value.certificateHash !== undefined &&
-      (typeof value.certificateHash !== "string" ||
-        !/^[0-9a-f]{64}$/i.test(value.certificateHash))
+      !pins.every(
+        (pin): pin is string =>
+          typeof pin === "string" && /^[0-9a-f]{64}$/i.test(pin),
+      )
     )
       return null;
     return {
       url: edgeWebTransportUrl(value.port),
-      ...(value.certificateHash
-        ? { certificateHash: value.certificateHash }
-        : {}),
+      ...(pins.length ? { certificateHashes: pins } : {}),
     };
   } catch {
     // Old edges and WebSocket-only deployments keep their reliable path.
@@ -52,10 +61,10 @@ export async function discoverEdgeWebTransport(
   }
 }
 
-export async function fetchEdgeCertificateHash(
+export async function fetchEdgeCertificateHashes(
   signal: AbortSignal,
-): Promise<string | undefined> {
+): Promise<string[] | undefined> {
   const config = await discoverEdgeWebTransport(signal);
   if (!config) throw new Error("Edge WebTransport configuration unavailable");
-  return config.certificateHash;
+  return config.certificateHashes;
 }

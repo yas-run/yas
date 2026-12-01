@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   discoverEdgeWebTransport,
-  fetchEdgeCertificateHash,
+  fetchEdgeCertificateHashes,
 } from "../edgeWebTransport";
 
 const fetchMock = vi.fn();
@@ -18,10 +18,15 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-function advertisement(certificateHash?: unknown) {
+function advertisement(
+  certificateHash?: unknown,
+  nextCertificateHash?: unknown,
+) {
   return {
     ok: true,
-    json: async () => ({ webTransport: { port: 4433, certificateHash } }),
+    json: async () => ({
+      webTransport: { port: 4433, certificateHash, nextCertificateHash },
+    }),
   };
 }
 
@@ -34,11 +39,11 @@ describe("edge WebTransport discovery", () => {
       .mockResolvedValueOnce(advertisement(newHash));
     expect(await discoverEdgeWebTransport()).toEqual({
       url: "https://edge.test:4433/edge",
-      certificateHash: oldHash,
+      certificateHashes: [oldHash],
     });
 
     const signal = new AbortController().signal;
-    expect(await fetchEdgeCertificateHash(signal)).toBe(newHash);
+    expect(await fetchEdgeCertificateHashes(signal)).toEqual([newHash]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock).toHaveBeenLastCalledWith("/edge-transport.json", {
       cache: "no-store",
@@ -46,10 +51,32 @@ describe("edge WebTransport discovery", () => {
     });
   });
 
+  it("returns both pins across a managed certificate rollover", async () => {
+    const current = "01".repeat(32),
+      next = "02".repeat(32),
+      later = "03".repeat(32);
+    fetchMock
+      .mockResolvedValueOnce(advertisement(current, next))
+      .mockResolvedValueOnce(advertisement(next, later));
+    const signal = new AbortController().signal;
+    expect(await fetchEdgeCertificateHashes(signal)).toEqual([current, next]);
+    expect(await fetchEdgeCertificateHashes(signal)).toEqual([next, later]);
+  });
+
+  it.each([
+    ["aa".repeat(32), "bad"],
+    [undefined, "bb".repeat(32)],
+  ])("rejects malformed rollover metadata", async (current, next) => {
+    fetchMock.mockResolvedValue(advertisement(current, next));
+    await expect(
+      fetchEdgeCertificateHashes(new AbortController().signal),
+    ).rejects.toThrow();
+  });
+
   it("allows public certificates without a pin", async () => {
     fetchMock.mockResolvedValue(advertisement());
     expect(
-      await fetchEdgeCertificateHash(new AbortController().signal),
+      await fetchEdgeCertificateHashes(new AbortController().signal),
     ).toBeUndefined();
   });
 
@@ -67,7 +94,7 @@ describe("edge WebTransport discovery", () => {
       else fetchMock.mockResolvedValue(advertisement("invalid"));
 
       await expect(
-        fetchEdgeCertificateHash(new AbortController().signal),
+        fetchEdgeCertificateHashes(new AbortController().signal),
       ).rejects.toThrow("Edge WebTransport configuration unavailable");
     },
   );
