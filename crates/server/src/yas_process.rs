@@ -298,11 +298,30 @@ struct Route {
     auto_ack_output: bool,
     events: mpsc::Sender<Event>,
     exit: watch::Sender<Option<ExitInfo>>,
-    /// Private ACK safety, not an externally observable completion value.
-    terminal_prepared: AtomicBool,
     /// Why the process's output left this route: its native binding fell a window behind or
     /// its queue filled. Only this attachment fails; the session and its other processes go on.
     failed: watch::Sender<Option<String>>,
+}
+
+impl Route {
+    fn acknowledge_output(
+        &self,
+        manager: &process::Manager,
+        stream: Stream,
+        consumed_lifetime_offset: u64,
+    ) -> Result<(), Error> {
+        let stream = match stream {
+            Stream::Stdout => process::NATIVE_STREAM_STDOUT,
+            Stream::Stderr => process::NATIVE_STREAM_STDERR,
+        };
+        // This ACK is for output already queued on this attachment. If its binding
+        // has retired, there is no credit to return. The route's exit or eviction
+        // event supplies the terminal status even if the ACK gets here first.
+        match manager.acknowledge_output_native(self.process_id, stream, consumed_lifetime_offset) {
+            Ok(()) | Err(process::NativeError::NotFound) => Ok(()),
+            Err(error) => Err(backend_error(error)),
+        }
+    }
 }
 
 /// What a route dropped for falling behind tells its attachment and its WAITs.
@@ -818,34 +837,6 @@ impl Session {
             .map_err(backend_error)
     }
 
-    fn acknowledge_output(
-        &self,
-        route: &Route,
-        stream: Stream,
-        consumed_lifetime_offset: u64,
-    ) -> Result<(), Error> {
-        let stream = match stream {
-            Stream::Stdout => process::NATIVE_STREAM_STDOUT,
-            Stream::Stderr => process::NATIVE_STREAM_STDERR,
-        };
-        match self.inner.manager.acknowledge_output_native(
-            route.process_id,
-            stream,
-            consumed_lifetime_offset,
-        ) {
-            Ok(()) => Ok(()),
-            // Terminal dispatch retires the native binding. Output already
-            // delivered ahead of EXIT can still be consumed afterwards, and
-            // its final acknowledgement is then an idempotent no-op.
-            Err(process::NativeError::NotFound)
-                if route.terminal_prepared.load(Ordering::Acquire) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(backend_error(error)),
-        }
-    }
-
     fn allocate_process_id(&self) -> Result<u32, Error> {
         for _ in 0..u32::MAX {
             let id = self
@@ -874,7 +865,6 @@ impl Session {
             auto_ack_output,
             events,
             exit,
-            terminal_prepared: AtomicBool::new(false),
             failed,
         });
         if self
@@ -943,8 +933,11 @@ impl Attachment {
         stream: Stream,
         consumed_lifetime_offset: u64,
     ) -> Result<(), Error> {
-        self.session
-            .acknowledge_output(&self.route, stream, consumed_lifetime_offset)
+        self.route.acknowledge_output(
+            &self.session.inner.manager,
+            stream,
+            consumed_lifetime_offset,
+        )
     }
 }
 
@@ -985,8 +978,11 @@ impl AttachmentControl {
         stream: Stream,
         consumed_lifetime_offset: u64,
     ) -> Result<(), Error> {
-        self.session
-            .acknowledge_output(&self.route, stream, consumed_lifetime_offset)
+        self.route.acknowledge_output(
+            &self.session.inner.manager,
+            stream,
+            consumed_lifetime_offset,
+        )
     }
 
     pub(crate) async fn close_stdin(&self) -> Result<(), Error> {
@@ -1100,10 +1096,7 @@ fn prepare_outbound(
                 .checked_add(data.len() as u64)
                 .ok_or_else(|| Error::Closed("Process output offset overflow".to_owned()))?;
             if route.auto_ack_output {
-                inner
-                    .manager
-                    .acknowledge_output_native(process_id, stream, end)
-                    .map_err(backend_error)?;
+                route.acknowledge_output(&inner.manager, semantic_stream, end)?;
                 return Ok(None);
             }
             if route
@@ -1148,11 +1141,6 @@ fn prepare_outbound(
             process_handle,
             exit,
         } => {
-            if let Some(route) = inner.routes.lock().unwrap().get(&process_id) {
-                // The binding may retire next, while queued output is still being consumed.
-                // Only the ACK fallback sees this; replay, WAIT and EXIT wait for retirement.
-                route.terminal_prepared.store(true, Ordering::Release);
-            }
             let closed = inner.closed.borrow();
             if closed.is_some() || inner.shutting_down.load(Ordering::Acquire) {
                 return Ok(None);
@@ -1656,7 +1644,6 @@ mod tests {
                 }
             }
             assert_eq!(output, b"last");
-            assert!(attachment.route.terminal_prepared.load(Ordering::Acquire));
             assert!(attachment.route.exit.borrow().is_none());
             assert!(
                 owner
@@ -2008,7 +1995,9 @@ mod tests {
             let (control, mut events) = watched.split();
             let (output, exit) = output_and_exit(&mut attachment, Duration::from_secs(10), 0).await;
             assert_eq!((output.len(), exit.code), (3145728, 0), "round {round}");
-            // The watcher never acknowledges: it falls a window behind and is dropped.
+            // Native eviction may precede the Transfer worker's ACK for queued output.
+            // The route must still report why the watcher was dropped.
+            control.acknowledge_output(Stream::Stdout, 1).unwrap();
             while tokio::time::timeout(Duration::from_secs(5), events.next())
                 .await
                 .unwrap()
