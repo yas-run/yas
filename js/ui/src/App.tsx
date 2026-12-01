@@ -28,7 +28,7 @@ import { consumePassphraseFromHash } from "./workspaceSessionUrl";
 import { getOrCreateWorkspaceSessionDeviceId } from "./workspaceSessionDevice";
 import {
   discoverEdgeWebTransport,
-  fetchEdgeCertificateHash,
+  fetchEdgeCertificateHashes,
   type EdgeWebTransportConfig,
 } from "./edgeWebTransport";
 
@@ -273,7 +273,7 @@ function ConnectedApp(props: {
     const preferred = new YasWebTransportTransport(
       props.edgeWebTransport.url,
       props.passphrase,
-      { serverCertificateHash: fetchEdgeCertificateHash },
+      { serverCertificateHash: fetchEdgeCertificateHashes },
     );
     // Commit to one framing before mounting the workspace. Once the stream is
     // open, auth verdicts and subsequent reconnects belong to this transport.

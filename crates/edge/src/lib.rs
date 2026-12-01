@@ -15,7 +15,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
+mod web_transport_identity;
 mod web_transport_send;
+use web_transport_identity::{RotatingIdentity, certificate_hash};
 
 type BoxedReader = Box<dyn AsyncRead + Unpin + Send>;
 type BoxedWriter = Box<dyn AsyncWrite + Unpin + Send>;
@@ -159,9 +161,8 @@ struct CompositeHome {
 /// Native WebTransport listener paired with an edge's WebSocket listener.
 ///
 /// The certificate and key are PEM files. When both are omitted, the edge
-/// creates a short-lived self-signed certificate and advertises its SHA-256
-/// hash to the UI. Production deployments should use stable certificate files
-/// so open pages can reconnect after a service restart.
+/// rotates its own short-lived certificates and advertises their SHA-256
+/// hashes to the UI.
 #[derive(Clone, Debug)]
 pub struct WebTransportOptions {
     pub addr: String,
@@ -186,7 +187,36 @@ pub struct Options {
 #[derive(Clone)]
 struct WebTransportAdvertisement {
     public_port: u16,
-    certificate_hash: Option<[u8; 32]>,
+    pins: WebTransportPins,
+}
+
+#[derive(Clone)]
+enum WebTransportPins {
+    Supplied(Option<[u8; 32]>),
+    Managed(Arc<RotatingIdentity>),
+}
+
+impl WebTransportAdvertisement {
+    fn json(&self) -> Result<String, String> {
+        let pins = match &self.pins {
+            WebTransportPins::Supplied(None) => String::new(),
+            WebTransportPins::Supplied(Some(hash)) => {
+                format!(r#","certificateHash":"{}""#, hex(hash))
+            }
+            WebTransportPins::Managed(identity) => {
+                let [current, next] = identity.hashes()?;
+                format!(
+                    r#","certificateHash":"{}","nextCertificateHash":"{}""#,
+                    hex(&current),
+                    hex(&next)
+                )
+            }
+        };
+        Ok(format!(
+            r#"{{"webTransport":{{"port":{}{pins}}}}}"#,
+            self.public_port
+        ))
+    }
 }
 
 struct Config {
@@ -303,8 +333,8 @@ pub fn passphrase_from_env() -> Option<String> {
 ///
 /// `YAS_WEBTRANSPORT=1` enables it. The UDP bind defaults to `YAS_ADDR`, and
 /// the advertised public port defaults to the bind port. A certificate and
-/// key must be supplied together; omitting both selects a short-lived pinned
-/// development certificate.
+/// key must be supplied together. Omitting both selects rotating pinned
+/// certificates managed by the edge.
 pub fn web_transport_options_from_env() -> Result<Option<WebTransportOptions>, String> {
     if !std::env::var("YAS_WEBTRANSPORT").is_ok_and(|value| value == "1") {
         return Ok(None);
@@ -341,64 +371,42 @@ pub fn web_transport_options_from_env() -> Result<Option<WebTransportOptions>, S
     }))
 }
 
-fn load_web_transport_identity(
-    options: &WebTransportOptions,
+fn load_web_transport_pem(
+    certificate: &std::path::Path,
+    private_key: &std::path::Path,
 ) -> Result<
     (
         Vec<rustls_pki_types::CertificateDer<'static>>,
         rustls_pki_types::PrivateKeyDer<'static>,
-        bool,
     ),
     String,
 > {
-    match (&options.certificate, &options.private_key) {
-        (Some(certificate), Some(private_key)) => {
-            let mut certificates = BufReader::new(File::open(certificate).map_err(|error| {
-                format!("cannot open certificate {}: {error}", certificate.display())
-            })?);
-            let certificates = rustls_pemfile::certs(&mut certificates)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| {
-                    format!(
-                        "cannot parse certificate {}: {error}",
-                        certificate.display()
-                    )
-                })?;
-            if certificates.is_empty() {
-                return Err(format!(
-                    "certificate {} contains no certificates",
-                    certificate.display()
-                ));
-            }
-            let mut private_key = BufReader::new(File::open(private_key).map_err(|error| {
-                format!("cannot open private key {}: {error}", private_key.display())
-            })?);
-            let private_key = rustls_pemfile::private_key(&mut private_key)
-                .map_err(|error| format!("cannot parse WebTransport private key: {error}"))?
-                .ok_or_else(|| "WebTransport private-key file contains no key".to_owned())?;
-            Ok((certificates, private_key, false))
-        }
-        (None, None) => {
-            let signing_key = rcgen::KeyPair::generate()
-                .map_err(|error| format!("cannot generate WebTransport key: {error}"))?;
-            let mut parameters = rcgen::CertificateParams::new(vec!["localhost".into()])
-                .map_err(|error| format!("cannot create WebTransport certificate: {error}"))?;
-            let now = time::OffsetDateTime::now_utc();
-            parameters.not_before = now - time::Duration::minutes(1);
-            // Browser certificate-hash authentication permits at most two
-            // weeks. Leave a full day for clock skew and boundary rounding.
-            parameters.not_after = now + time::Duration::days(13);
-            let certificate = parameters
-                .self_signed(&signing_key)
-                .map_err(|error| format!("cannot sign WebTransport certificate: {error}"))?;
-            let certificate = rustls_pki_types::CertificateDer::from(certificate.der().to_vec());
-            let private_key = rustls_pki_types::PrivateKeyDer::Pkcs8(
-                rustls_pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()),
-            );
-            Ok((vec![certificate], private_key, true))
-        }
-        _ => Err("WebTransport certificate and key must be supplied together".into()),
+    let mut certificates =
+        BufReader::new(File::open(certificate).map_err(|error| {
+            format!("cannot open certificate {}: {error}", certificate.display())
+        })?);
+    let certificates = rustls_pemfile::certs(&mut certificates)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            format!(
+                "cannot parse certificate {}: {error}",
+                certificate.display()
+            )
+        })?;
+    if certificates.is_empty() {
+        return Err(format!(
+            "certificate {} contains no certificates",
+            certificate.display()
+        ));
     }
+    let mut private_key =
+        BufReader::new(File::open(private_key).map_err(|error| {
+            format!("cannot open private key {}: {error}", private_key.display())
+        })?);
+    let private_key = rustls_pemfile::private_key(&mut private_key)
+        .map_err(|error| format!("cannot parse WebTransport private key: {error}"))?
+        .ok_or_else(|| "WebTransport private-key file contains no key".to_owned())?;
+    Ok((certificates, private_key))
 }
 
 fn prepare_web_transport(
@@ -439,25 +447,34 @@ fn prepare_web_transport_with_endpoint(
     // a process-wide provider before asking web-transport-quinn for one
     // (both crypto features may be unified elsewhere in the workspace).
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let (certificates, private_key, ephemeral) = load_web_transport_identity(&options)?;
-    let certificate_hash = (options.pin_certificate || ephemeral).then(|| {
-        let digest = ring::digest::digest(&ring::digest::SHA256, certificates[0].as_ref());
-        let mut hash = [0; 32];
-        hash.copy_from_slice(digest.as_ref());
-        hash
-    });
     // The builder does not expose QUIC transport configuration. Keep probing
     // idle peers so that the receive deadline below also works for quiet CLI
     // sessions, without requiring application-level traffic.
     use web_transport_quinn::quinn;
-    let mut tls = rustls::ServerConfig::builder_with_provider(
+    let tls = rustls::ServerConfig::builder_with_provider(
         web_transport_quinn::crypto::default_provider(),
     )
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| format!("cannot configure WebTransport TLS: {error}"))?
-    .with_no_client_auth()
-    .with_single_cert(certificates, private_key)
-    .map_err(|error| format!("cannot configure WebTransport certificate: {error}"))?;
+    .with_no_client_auth();
+    let (mut tls, pins) = match (&options.certificate, &options.private_key) {
+        (None, None) => {
+            let identity = Arc::new(RotatingIdentity::new()?);
+            (
+                tls.with_cert_resolver(identity.clone()),
+                WebTransportPins::Managed(identity),
+            )
+        }
+        (Some(cert), Some(key)) => {
+            let (certs, key) = load_web_transport_pem(cert, key)?;
+            let pin = options.pin_certificate.then(|| certificate_hash(&certs[0]));
+            let tls = tls
+                .with_single_cert(certs, key)
+                .map_err(|error| format!("cannot configure WebTransport certificate: {error}"))?;
+            (tls, WebTransportPins::Supplied(pin))
+        }
+        _ => return Err("WebTransport certificate and key must be supplied together".into()),
+    };
     tls.alpn_protocols = vec![web_transport_quinn::ALPN.as_bytes().to_vec()];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|error| format!("cannot configure WebTransport QUIC: {error}"))?;
@@ -480,7 +497,7 @@ fn prepare_web_transport_with_endpoint(
         server,
         WebTransportAdvertisement {
             public_port: options.public_port,
-            certificate_hash,
+            pins,
         },
         addr.to_string(),
     )))
@@ -578,10 +595,20 @@ async fn serve_web_transport(
     state: AppState,
     shutdown: Arc<tokio::sync::Notify>,
 ) {
+    let mut maintenance = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let request = tokio::select! {
             request = server.accept() => request,
             _ = shutdown.notified() => return,
+            _ = maintenance.tick() => {
+                if let Some(WebTransportPins::Managed(identity)) = state.web_transport.as_ref().map(|ad| &ad.pins)
+                    && let Err(error) = identity.hashes()
+                {
+                    eprintln!("YAS edge: {error}");
+                }
+                continue;
+            }
         };
         let Some(request) = request else {
             return;
@@ -933,16 +960,17 @@ async fn root_handler(State(state): State<AppState>, request: axum::extract::Req
 
     if path == WEBTRANSPORT_CONFIG_PATH {
         let body = match state.web_transport.as_ref() {
-            Some(advertisement) => {
-                let certificate_hash = advertisement
-                    .certificate_hash
-                    .map(|hash| format!(",\"certificateHash\":\"{}\"", hex(&hash)))
-                    .unwrap_or_default();
-                format!(
-                    "{{\"webTransport\":{{\"port\":{}{certificate_hash}}}}}",
-                    advertisement.public_port
-                )
-            }
+            Some(advertisement) => match advertisement.json() {
+                Ok(body) => body,
+                Err(error) => {
+                    eprintln!("YAS edge: {error}");
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        [(axum::http::header::CACHE_CONTROL, "no-store")],
+                    )
+                        .into_response();
+                }
+            },
             None => "{\"webTransport\":null}".to_owned(),
         };
         return (
@@ -1179,7 +1207,7 @@ mod tests {
         .unwrap();
         assert_ne!(prepared.0.local_addr().unwrap().port(), 0);
         assert_eq!(prepared.1.public_port, 443);
-        assert!(prepared.1.certificate_hash.is_some());
+        assert!(matches!(prepared.1.pins, WebTransportPins::Managed(_)));
     }
 
     #[cfg(unix)]
@@ -1305,7 +1333,7 @@ mod tests {
         let mut state = test_state();
         Arc::get_mut(&mut state).unwrap().web_transport = Some(WebTransportAdvertisement {
             public_port: 443,
-            certificate_hash: Some([0xab; 32]),
+            pins: WebTransportPins::Supplied(Some([0xab; 32])),
         });
         let response = build_app(state)
             .oneshot(

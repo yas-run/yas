@@ -232,7 +232,7 @@ in
         certificateFile = mkOption {
           type = types.nullOr types.str;
           default = null;
-          description = "PEM certificate chain for the WebTransport TLS listener. When null, yas generates a short-lived pinned development certificate.";
+          description = "PEM certificate chain for the WebTransport TLS listener. When null, YAS generates and rotates short-lived pinned certificates.";
         };
 
         keyFile = mkOption {

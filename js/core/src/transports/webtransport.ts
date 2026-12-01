@@ -10,12 +10,14 @@ const YAS_TRANSPORT_DATAGRAM_HARD_MAX = 65_536;
 const AUTH_MAX_BYTES = 4_096;
 const AUTH_BUSY = 2;
 
+type CertificateHashes = string | readonly string[];
+
 export interface YasWebTransportOptions extends YasTransportOptions {
-  /** Exact SHA-256 certificate hash in hexadecimal for a self-signed peer.
+  /** Accepted SHA-256 certificate hashes in hexadecimal for a pinned peer.
    * A resolver runs before every connection attempt, including reconnects. */
   serverCertificateHash?:
-    | string
-    | ((signal: AbortSignal) => Promise<string | undefined>);
+    | CertificateHashes
+    | ((signal: AbortSignal) => Promise<CertificateHashes | undefined>);
 }
 
 /** Native YAS byte stream plus WebTransport's paired unreliable datagrams. */
@@ -49,10 +51,10 @@ export class YasWebTransportTransport implements YasTransport {
   private readonly maximumRetryDelay: number;
   private readonly retryBackoff: number;
   private readonly connectTimeoutMs: number;
-  private readonly certificateHash?: Uint8Array;
+  private readonly certificateHashes?: WebTransportHash[];
   private readonly resolveCertificateHash?: (
     signal: AbortSignal,
-  ) => Promise<string | undefined>;
+  ) => Promise<CertificateHashes | undefined>;
 
   constructor(
     private readonly url: string,
@@ -67,8 +69,8 @@ export class YasWebTransportTransport implements YasTransport {
     this.retryDelay = this.initialRetryDelay;
     if (typeof options.serverCertificateHash === "function")
       this.resolveCertificateHash = options.serverCertificateHash;
-    else if (options.serverCertificateHash)
-      this.certificateHash = certificateHash(options.serverCertificateHash);
+    else if (options.serverCertificateHash !== undefined)
+      this.certificateHashes = certificateHashes(options.serverCertificateHash);
   }
 
   get status(): ConnectionStatus {
@@ -189,24 +191,18 @@ export class YasWebTransportTransport implements YasTransport {
     this.connectAbort = attempt;
     this.setStatus("connecting");
     try {
-      let hash = this.certificateHash;
+      let hashes = this.certificateHashes;
       if (this.resolveCertificateHash) {
         const value = await withTimeout(
           this.resolveCertificateHash(attempt.signal),
           this.connectTimeoutMs,
         );
         if (attempt.signal.aborted) return;
-        hash = value === undefined ? undefined : certificateHash(value);
+        hashes = value === undefined ? undefined : certificateHashes(value);
       }
       if (attempt.signal.aborted) return;
       const options: WebTransportOptions = {};
-      if (hash)
-        options.serverCertificateHashes = [
-          {
-            algorithm: "sha-256",
-            value: copyBytes(hash).buffer as ArrayBuffer,
-          },
-        ];
+      if (hashes) options.serverCertificateHashes = hashes;
       const session = new WebTransport(this.url, options);
       this.session = session;
       // A failed opening handshake rejects both ready and closed. Observe
@@ -437,7 +433,17 @@ async function readExact(
   return { data, remainder: copyBytes(pending) };
 }
 
-function certificateHash(value: string): Uint8Array {
+function certificateHashes(value: CertificateHashes): WebTransportHash[] {
+  const pins = typeof value === "string" ? [value] : value;
+  if (pins.length === 0)
+    throw new TypeError("WebTransport certificate pin list is empty");
+  return pins.map((pin) => ({
+    algorithm: "sha-256",
+    value: certificateHash(pin),
+  }));
+}
+
+function certificateHash(value: string): Uint8Array<ArrayBuffer> {
   if (!/^[0-9a-fA-F]{64}$/.test(value))
     throw new TypeError("WebTransport certificate hash must be 64 hex digits");
   const bytes = new Uint8Array(32);

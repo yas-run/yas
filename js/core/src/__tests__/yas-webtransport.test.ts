@@ -134,6 +134,38 @@ describe("YasWebTransportTransport", () => {
       transport.close();
     });
 
+    it("passes both exact pins to WebTransport and refreshes them on reconnect", async () => {
+      const futureHash = "ef".repeat(32);
+      const resolve = vi
+        .fn()
+        .mockResolvedValueOnce([firstHash, latestHash])
+        .mockResolvedValueOnce([latestHash, futureHash]);
+      const transport = new YasWebTransportTransport(
+        "https://example.test/yas",
+        "ok",
+        {
+          serverCertificateHash: resolve,
+        },
+      );
+      transport.connect();
+      await vi.advanceTimersByTimeAsync(0);
+      transport.reconnect();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        MockWebTransport.instances.map((session) =>
+          session.options.serverCertificateHashes?.map(
+            (pin) => new Uint8Array(pin.value as ArrayBuffer),
+          ),
+        ),
+      ).toEqual(
+        [
+          [0xab, 0xcd],
+          [0xcd, 0xef],
+        ].map((pair) => pair.map((byte) => new Uint8Array(32).fill(byte))),
+      );
+      transport.close();
+    });
+
     it.each(["automatic", "manual", "resume"])(
       "fetches the current pin on %s reconnect",
       async (mode) => {
