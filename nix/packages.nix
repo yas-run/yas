@@ -448,8 +448,9 @@
       # same for affected packages, e.g. NixOS/nixpkgs#529330).  The pnpm
       # version must match between fetchPnpmDeps and the consuming builds:
       # the packed store layout (v10 vs v11) differs.
-      # nixpkgs keeps pnpm_10 on a legacy release for lockfile compatibility.
-      pnpmSandboxed = pkgs.pnpm_10_latest;
+      # Newer nixpkgs keeps pnpm_10 on a legacy release for lockfile compatibility.
+      # Older consumer flakes expose their maintained 10.x package as pnpm_10.
+      pnpmSandboxed = pkgs.pnpm_10_latest or pkgs.pnpm_10;
 
       pnpmDeps = pkgs.fetchPnpmDeps {
         pname = "yas-js";
