@@ -2019,13 +2019,12 @@ impl Watcher {
                 let mut matched = 0;
                 for scope in &self.scopes {
                     let name = scope.name;
-                    let units = scope.units.iter().filter(|(unit, state)| {
+                    for (unit, state) in scope.units.iter().filter(|(unit, state)| {
                         filter.matches(name, unit)
                             && (state_filter.is_empty()
                                 || state.active == state_filter
                                 || state.sub == state_filter)
-                    });
-                    for (unit, state) in units {
+                    }) {
                         text.push_str(&format!(
                             "{name:<7} {unit:<52} {:<8} {:<10} {}\n",
                             state.active, state.sub, state.description
