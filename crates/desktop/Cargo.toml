@@ -1,6 +1,6 @@
 [package]
 name = "yas-desktop"
-version = "0.5.5"
+version = "0.5.6"
 edition.workspace = true
 description = "Private D-Bus tray and desktop notification services for yas"
 license.workspace = true
