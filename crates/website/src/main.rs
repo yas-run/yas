@@ -866,6 +866,7 @@ fn send_error(tx: &mpsc::UnboundedSender<Message>, message: &'static str) {
 async fn static_asset(headers: HeaderMap, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = match path {
+        "docs" | "docs/" => "docs/index.html",
         "s" | "s/" => "s/index.html",
         path => path,
     };
@@ -1008,6 +1009,19 @@ mod tests {
             "public, max-age=31536000, immutable"
         );
         assert_eq!(response.headers()[header::ETAG], asset.2);
+    }
+
+    #[tokio::test]
+    async fn serves_documentation_at_both_paths() {
+        for path in ["/docs", "/docs/"] {
+            let response = static_asset(HeaderMap::new(), path.parse().unwrap()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/html; charset=utf-8"
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+        }
     }
 
     #[test]

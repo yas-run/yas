@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>YAS documentation</title>
+    <meta
+      name="description"
+      content="Run and configure YAS, embed terminals in your app, and build server extensions."
+    />
+    <link rel="icon" href="/logo.svg" />
+    <link rel="stylesheet" href="/src/site.css" />
+  </head>
+  <body class="docs">
+    <main>
+      <header>
+        <a href="/">YAS home</a>
+        <h1>YAS documentation</h1>
+        <p>
+          YAS keeps terminal sessions running for browsers, CLI users, and
+          agents. On Linux it also runs graphical apps in an experimental
+          headless Wayland compositor.
+        </p>
+      </header>
+      <nav aria-label="On this page">
+        <a href="#standalone">Run standalone</a>
+        <a href="#configuration">Configure</a>
+        <a href="#embedding">Embed in your app</a>
+        <a href="#extensions">Extend YAS</a>
+      </nav>
+
+      <section aria-labelledby="standalone">
+        <h2 id="standalone">Run standalone</h2>
+        <p>Install on Linux or macOS, then open the local browser UI.</p>
+        <pre><code>curl -fsSL https://yas.run | sh
+yas open</code></pre>
+        <p>
+          On Windows, install from PowerShell and run <code>yas open</code>.
+        </p>
+        <pre><code>irm https://yas.run/install.ps1 | iex</code></pre>
+        <p>
+          The local server starts on demand and owns the terminals, so closing
+          the browser leaves them running. Use
+          <code>yas terminal start</code> to create a shell from the CLI,
+          <code>yas terminal list</code> to find its ID, and
+          <code>yas terminal show ID</code> to read its screen.
+          <code>yas learn</code> prints the full CLI reference.
+        </p>
+        <p>
+          Use <code>yas share</code> for a read-only WebRTC link. Use
+          <code>yas --on ssh:user@host terminal list</code> to work over SSH, or
+          save that target with <code>yas remote add work ssh:user@host</code>.
+          For full control through a relay, follow the
+          <a href="https://github.com/yas-run/yas/blob/main/docs/uplink.md"
+            >encrypted uplink setup</a
+          >.
+        </p>
+      </section>
+
+      <section aria-labelledby="configuration">
+        <h2 id="configuration">Configure the server</h2>
+        <p>
+          Start a named server in the foreground to give it its own socket,
+          persistent state, cache, and installed extensions. Run the second
+          command in another shell.
+        </p>
+        <pre><code>yas server --name work --scrollback 20000 --export-sock
+yas --on local:work terminal list</code></pre>
+        <ul>
+          <li>
+            <code>--export-sock</code> sets <code>YAS_SOCK</code> in new
+            terminals so their YAS commands use this server. Set
+            <code>YAS_SOCK</code> explicitly to select a socket path.
+          </li>
+          <li>
+            <code>YAS_SCROLLBACK</code> defaults to 10,000 rows per terminal.
+            Set it in the server environment or use <code>--scrollback</code>.
+          </li>
+          <li>
+            Save a CLI default with <code>yas remote set-default NAME</code>.
+            <code>YAS_TARGET</code> overrides the saved default, and
+            <code>--on</code> selects a target for one command.
+          </li>
+        </ul>
+        <p>
+          To host the browser UI yourself, set <code>YAS_PASSPHRASE</code> and
+          run <code>yas server --edge</code>. It listens on
+          <code>YAS_ADDR</code> (default <code>127.0.0.1:3264</code>) and
+          accepts WebSocket clients at <code>/edge</code>. The passphrase grants
+          full server access. Put the edge behind HTTPS/WSS when serving clients
+          beyond loopback.
+        </p>
+        <p>
+          See <code>yas server --help</code>, the
+          <a href="https://github.com/yas-run/yas#configuration"
+            >environment variable reference</a
+          >, and the
+          <a
+            href="https://github.com/yas-run/yas/blob/main/SERVICES.md#local-service-installation"
+            >service setup guide</a
+          >.
+        </p>
+      </section>
+
+      <section aria-labelledby="embedding">
+        <h2 id="embedding">Embed YAS in your app</h2>
+        <p>
+          Use <code>@yas-run/react</code> or <code>@yas-run/solid</code> for UI
+          components. <code>@yas-run/core</code> manages connections and
+          sessions, and <code>@yas-run/browser</code> supplies the Wasm module.
+        </p>
+        <pre><code>npm install @yas-run/core @yas-run/browser @yas-run/react</code></pre>
+        <p>
+          With a terminal already running on your edge, this React example
+          renders the first session. Pass your <code>wss://…/edge</code> URL and
+          the passphrase supplied by the user.
+        </p>
+        <pre><code>import init, * as wasm from "@yas-run/browser";
+import { YasWorkspace } from "@yas-run/core";
+import {
+  YasTerminal,
+  YasWorkspaceProvider,
+  useYasSessions,
+} from "@yas-run/react";
+
+export async function connectYas(url: string, passphrase: string) {
+  await init();
+  return new YasWorkspace({
+    wasm,
+    connections: [{
+      id: "main",
+      transport: { type: "websocket", url, passphrase },
+    }],
+  });
+}
+
+export function YasPane({ workspace }: { workspace: YasWorkspace }) {
+  return (
+    &lt;YasWorkspaceProvider workspace={workspace}&gt;
+      &lt;Terminal /&gt;
+    &lt;/YasWorkspaceProvider&gt;
+  );
+}
+
+function Terminal() {
+  const [session] = useYasSessions();
+  return (
+    &lt;YasTerminal sessionId={session?.id ?? null} style={{ height: 360 }} /&gt;
+  );
+}</code></pre>
+        <p>
+          When <code>workspace.getSnapshot().ready</code> is true, call
+          <code
+            >workspace.createSession({ connectionId: "main", rows: 24, cols: 80
+            })</code
+          >
+          to start a terminal. Use <code>YasSurfaceView</code> for a Linux
+          Wayland window and <code>workspace.dispose()</code> when your app is
+          done with the workspace.
+        </p>
+        <p>
+          On the backend, use <code>yas-client</code> from Rust or
+          <code>@yas-run/core/node</code> over a Unix socket from Node or Bun.
+          To own a private server's lifecycle on Unix, use Rust's
+          <code>HostedServer</code> or launch
+          <code>yas server --fd-channel FD</code>
+          to pass client sockets from your service. See the
+          <a href="https://github.com/yas-run/yas/blob/main/EMBEDDING.md"
+            >embedding guide</a
+          >
+          for working examples, Solid components, and other transports.
+        </p>
+      </section>
+
+      <section aria-labelledby="extensions">
+        <h2 id="extensions">Extend YAS</h2>
+        <p>
+          Run <code>yas ext manage</code> to install, update, or remove
+          extensions from the registry. To develop one, compile Rust with
+          <code>yas-guest</code> for Wasmi, or bundle JavaScript or TypeScript
+          as one ECMAScript module for QuickJS. Extensions use YAS capabilities
+          for tasks such as supervising terminals and providing CLI commands.
+        </p>
+        <pre><code>yas ext run worker ./worker.wasm
+yas ext run --persist --restart always doctor https://yas.run/ext/doctor.js
+yas @doctor</code></pre>
+        <p>
+          The first command runs a local module for development. A persistent
+          extension can register a <code>yas @NAME</code> command namespace. See
+          the
+          <a
+            href="https://github.com/yas-run/yas/blob/main/extensions/README.md"
+            >extension registry and publishing guide</a
+          >,
+          <a
+            href="https://github.com/yas-run/yas/tree/main/crates/guest/examples"
+            >Rust guest examples</a
+          >, and
+          <a
+            href="https://github.com/yas-run/yas/blob/main/extensions/typescript/README.md"
+            >TypeScript host API</a
+          >.
+        </p>
+      </section>
+    </main>
+  </body>
+</html>
