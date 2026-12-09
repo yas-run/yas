@@ -12,6 +12,7 @@ import {
 } from "@yas-run/core";
 import { YasWebTransportTransport } from "@yas-run/core/transports";
 import type {
+  ConnectionStatus,
   YasTransport,
   YasWasmModule,
   YasWorkspace,
@@ -27,7 +28,7 @@ import { consumePassphraseFromHash } from "./workspaceSessionUrl";
 import { getOrCreateWorkspaceSessionDeviceId } from "./workspaceSessionDevice";
 import {
   discoverEdgeWebTransport,
-  fetchEdgeCertificateHash,
+  fetchEdgeCertificateHashes,
   type EdgeWebTransportConfig,
 } from "./edgeWebTransport";
 
@@ -102,9 +103,16 @@ export function App(props: { wasm: YasWasmModule }) {
       if (!disposed) setWorkspaceSessionDeviceError(error);
     },
   );
-  void discoverEdgeWebTransport().then(setEdgeWebTransport);
+  const discovery = new AbortController();
+  const discoveryTimeout = setTimeout(() => discovery.abort(), 3000);
+  void discoverEdgeWebTransport(discovery.signal).then((config) => {
+    clearTimeout(discoveryTimeout);
+    if (!disposed) setEdgeWebTransport(config);
+  });
   onCleanup(() => {
     disposed = true;
+    clearTimeout(discoveryTimeout);
+    discovery.abort();
   });
 
   createEffect(() => {
@@ -258,22 +266,45 @@ function ConnectedApp(props: {
   edgeWebTransport: EdgeWebTransportConfig | null;
   onAuthError: () => void;
 }) {
-  // The edge exposes exactly one native home connection. Relay creates nested
-  // server transports inside that authenticated YAS session.
-  const edgeTransport = props.edgeWebTransport
-    ? new YasWebTransportTransport(
-        props.edgeWebTransport.url,
-        props.passphrase,
-        { serverCertificateHash: fetchEdgeCertificateHash },
-      )
-    : new YasEdgeWebSocketTransport(edgeWsUrl(), props.passphrase);
+  const [transport, setTransport] = createSignal<YasTransport>();
+  const useWebSocket = () =>
+    setTransport(new YasEdgeWebSocketTransport(edgeWsUrl(), props.passphrase));
+  if (props.edgeWebTransport) {
+    const preferred = new YasWebTransportTransport(
+      props.edgeWebTransport.url,
+      props.passphrase,
+      { serverCertificateHash: fetchEdgeCertificateHashes },
+    );
+    // Commit to one framing before mounting the workspace. Once the stream is
+    // open, auth verdicts and subsequent reconnects belong to this transport.
+    const select = (status: ConnectionStatus) => {
+      if (status === "authenticating") {
+        preferred.removeEventListener("statuschange", select);
+        setTransport(preferred);
+      } else if (status === "error") {
+        preferred.removeEventListener("statuschange", select);
+        preferred.close();
+        useWebSocket();
+      }
+    };
+    preferred.addEventListener("statuschange", select);
+    onCleanup(() => {
+      preferred.removeEventListener("statuschange", select);
+      preferred.close();
+    });
+    preferred.connect();
+  } else useWebSocket();
   return (
-    <ConnectedWorkspace
-      transport={edgeTransport}
-      wasm={props.wasm}
-      workspaceSessionDeviceId={props.workspaceSessionDeviceId}
-      onAuthError={props.onAuthError}
-    />
+    <Show when={transport()} fallback={<WorkspaceSessionDeviceLoading />}>
+      {(selected) => (
+        <ConnectedWorkspace
+          transport={selected()}
+          wasm={props.wasm}
+          workspaceSessionDeviceId={props.workspaceSessionDeviceId}
+          onAuthError={props.onAuthError}
+        />
+      )}
+    </Show>
   );
 }
 

@@ -292,17 +292,25 @@ socket.
 
 `YAS_WEBTRANSPORT_ADDR` selects the UDP bind and
 `YAS_WEBTRANSPORT_PUBLIC_PORT` is the port the page tells browsers to dial.
-`YAS_WEBTRANSPORT_CERT` and `YAS_WEBTRANSPORT_KEY` load a stable PEM identity.
-When omitted, the edge generates a browser-compatible short-lived certificate
-and advertises its hash; that mode is for development because a restart changes
-the pin. `YAS_WEBTRANSPORT_PIN_CERT=1` advertises the hash of a supplied
-certificate too, which requires the browser's short-validity certificate-hash
-rules. The TCP/WSS and UDP/QUIC ports may have the same number.
+By default the edge generates dedicated ECDSA P-256 certificates in memory.
+It switches certificates every six days and advertises the SHA-256 hashes of
+both the current and upcoming certificate. A browser that fetches discovery
+just before rotation can use the upcoming pin, and existing sessions stay
+open. A process restart generates a fresh pair. Serve the UI and its
+discovery response over HTTPS when exposing the edge beyond loopback.
+
+`YAS_WEBTRANSPORT_CERT` and `YAS_WEBTRANSPORT_KEY` override managed rotation
+with a PEM certificate chain and private key. Browsers validate that chain
+normally unless `YAS_WEBTRANSPORT_PIN_CERT=1` advertises its leaf hash.
+An explicitly pinned certificate must satisfy browser key and validity rules.
+The TCP/WSS and UDP/QUIC ports may have the same number.
 
 The bundled UI fetches `/edge-transport.json` without caching before each
 WebTransport connection attempt, including automatic and manual reconnects,
-so a restarted edge's certificate hash replaces the previous pin. Failed
-discovery retries with the transport's backoff.
+so it picks up fresh pins after rotation or restart. At startup,
+if discovery times out or the browser cannot open the advertised WebTransport
+stream, the UI connects to the same origin's `/edge` over WebSocket. Once the
+WebTransport stream opens, authentication and reconnects stay on WebTransport.
 
 ## WebTransport
 
@@ -320,6 +328,9 @@ wt://host[:port]/?certHash=<sha256-hex>#secret
 
 Port 443 is the default. Without `certHash`, the client verifies the server
 through system roots. With it, the exact SHA-256 certificate hash is pinned.
+For a native client connecting to a managed YAS edge, obtain the current
+`certificateHash` from the edge's HTTPS `/edge-transport.json` and refresh
+the URI after certificate rotation or restart.
 The `passphrase` and pin stay in the proxy's target URI so a pooled connection
 can be recreated.
 

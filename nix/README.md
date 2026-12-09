@@ -43,8 +43,6 @@ still answers for both when one secret is what you want.
         # UDP may use the same numeric port as the WebSocket's TCP listener.
         port = 3264;
         publicPort = 443;
-        certificateFile = "/run/secrets/yas-edge.crt";
-        keyFile = "/run/secrets/yas-edge.key";
       };
     };
 
@@ -90,8 +88,6 @@ See [`darwin-module.nix`](darwin-module.nix) for the full list of options.
         port = 3264;
         publicPort = 443;
         openFirewall = true;
-        certificateFile = "/run/secrets/yas-alice-edge.crt";
-        keyFile = "/run/secrets/yas-alice-edge.key";
       };
     };
 
@@ -135,10 +131,11 @@ advertises it to the bundled browser UI. The reliable QUIC stream and its
 native datagrams reach one composite YAS session, so Surface/Media and native
 Net Events avoid head-of-line blocking while retaining reliable fallback.
 `publicPort` is the externally reachable UDP port; it may differ from the local
-bind when a packet forwarder is present. The certificate and key paths remain
-runtime strings and are not copied into the Nix store. Omitting both uses a
-short-lived pinned development certificate; use a stable certificate for a
-service so existing pages can reconnect after restarts.
+bind when a packet forwarder is present. By default YAS manages a separate
+WebTransport certificate, rotates it in memory every six days and advertises
+the current and upcoming pins to the browser. The HTTPS reverse proxy owns
+the page's TLS certificate. To supply a PEM identity for WebTransport, set
+`certificateFile` and `keyFile` to runtime paths outside the Nix store.
 
 When the reverse proxy connects from a stable address, list that exact address
 in the edge's `trustedProxyIps` option so independent clients do not share one
