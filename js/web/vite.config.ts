@@ -63,7 +63,11 @@ export default bytes.buffer;
     target: "es2020",
     modulePreload: { polyfill: false },
     rollupOptions: {
-      input: [resolve(root, "index.html"), resolve(root, "s/index.html")],
+      input: [
+        resolve(root, "index.html"),
+        resolve(root, "docs/index.html"),
+        resolve(root, "s/index.html"),
+      ],
     },
   },
 });

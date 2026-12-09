@@ -101,6 +101,72 @@ a {
   text-underline-offset: 0.2em;
 }
 
+footer a + a {
+  margin-left: 1rem;
+}
+
+.docs {
+  display: block;
+}
+
+.docs main {
+  width: min(72ch, calc(100% - 2rem));
+  margin-inline: auto;
+  padding-block: 2rem 4rem;
+  text-align: left;
+}
+
+.docs h1 {
+  letter-spacing: 0;
+}
+
+.docs h2 {
+  font-size: 1.125rem;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.docs p,
+.docs ul,
+.docs pre {
+  margin: 0;
+}
+
+.docs header p {
+  margin-block: 0.75rem 1rem;
+}
+
+.docs nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  padding-block: 1rem;
+  border-block: 1px solid;
+  margin-bottom: 2rem;
+}
+
+.docs section {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.docs pre {
+  overflow-x: auto;
+  padding: 0.75rem 1rem;
+  border: 1px solid;
+  border-radius: 0.25rem;
+  font: inherit;
+  font-size: 0.875rem;
+}
+
+.docs ul {
+  padding-inline-start: 1.5rem;
+}
+
+.docs li + li {
+  margin-top: 0.5rem;
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
     background: #000;
