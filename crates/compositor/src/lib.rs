@@ -703,6 +703,14 @@ mod stub {
     }
 
     impl CompositorCommandSender {
+        pub fn try_send(
+            &self,
+            command: CompositorCommand,
+        ) -> Result<(), mpsc::TrySendError<CompositorCommand>> {
+            let result = self.command_tx.try_send(command);
+            self.wake();
+            result
+        }
         pub fn send(
             &self,
             command: CompositorCommand,

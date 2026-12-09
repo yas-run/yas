@@ -16,8 +16,8 @@ use ash::vk;
 use ash::vk::native::*;
 use cros_codecs::codec::av1::parser::{
     BitDepth, FrameHeaderObu, MAX_SEGMENTS, MAX_TILE_COLS, MAX_TILE_ROWS, NUM_REF_FRAMES,
-    Profile as Av1Profile, SEG_LVL_MAX, SUPERRES_DENOM_MIN, SequenceHeaderObu,
-    StreamInfo as Av1StreamInfo, TileGroupObu,
+    Profile as Av1Profile, SUPERRES_DENOM_MIN, SequenceHeaderObu, StreamInfo as Av1StreamInfo,
+    TileGroupObu,
 };
 use cros_codecs::codec::h264::dpb::{Dpb, DpbEntry};
 use cros_codecs::codec::h264::parser::{Pps, Slice, SliceHeader, Sps};
@@ -2120,9 +2120,9 @@ fn record_av1_submission(
 
     let seg = &header.segmentation_params;
     let mut feature_enabled = [0u8; MAX_SEGMENTS];
-    for (segment, mask) in feature_enabled.iter_mut().enumerate() {
-        for feature in 0..SEG_LVL_MAX {
-            if seg.feature_enabled[segment][feature] {
+    for (mask, features) in feature_enabled.iter_mut().zip(&seg.feature_enabled) {
+        for (feature, &enabled) in features.iter().enumerate() {
+            if enabled {
                 *mask |= 1 << feature;
             }
         }

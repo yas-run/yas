@@ -2017,20 +2017,14 @@ impl Watcher {
                 let mut text = String::new();
                 let mut json = String::from("{\"units\":[");
                 let mut matched = 0;
-                for scope_index in 0..self.scopes.len() {
-                    let name = self.scopes[scope_index].name;
-                    let units: Vec<(String, Unit)> = self.scopes[scope_index]
-                        .units
-                        .iter()
-                        .filter(|(unit, state)| {
-                            filter.matches(name, unit)
-                                && (state_filter.is_empty()
-                                    || state.active == state_filter
-                                    || state.sub == state_filter)
-                        })
-                        .map(|(unit, state)| (unit.clone(), state.clone()))
-                        .collect();
-                    for (unit, state) in units {
+                for scope in &self.scopes {
+                    let name = scope.name;
+                    for (unit, state) in scope.units.iter().filter(|(unit, state)| {
+                        filter.matches(name, unit)
+                            && (state_filter.is_empty()
+                                || state.active == state_filter
+                                || state.sub == state_filter)
+                    }) {
                         text.push_str(&format!(
                             "{name:<7} {unit:<52} {:<8} {:<10} {}\n",
                             state.active, state.sub, state.description
@@ -2039,7 +2033,7 @@ impl Watcher {
                             json.push(',');
                         }
                         json.push_str(&format!("{{\"scope\":\"{name}\","));
-                        push_unit_json_body(&mut json, &unit, &state);
+                        push_unit_json_body(&mut json, unit, state);
                         json.push('}');
                         matched += 1;
                     }

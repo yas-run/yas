@@ -512,10 +512,7 @@ impl GlyphAtlas {
     /// invalidates all cached slots.
     fn ensure_capacity(&mut self, needed_glyphs: usize) -> bool {
         let required = self.size_for_glyphs(needed_glyphs);
-        if required > self.atlas_size() && !self.ensure_canvas_sized(required) {
-            return false;
-        }
-        true
+        required <= self.atlas_size() || self.ensure_canvas_sized(required)
     }
 
     fn allocate_slot(&mut self, render_width: u32, render_height: u32) -> Option<GlyphSlot> {
