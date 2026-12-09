@@ -4,18 +4,14 @@ cd "$(dirname "$0")/.."
 
 : "${YAS_SERVER_NAME:?YAS_SERVER_NAME is required}"
 
-# The name is the only thing that locates the socket. `--name` runs the same
-# automatic resolver a packaged server runs, so pointing XDG_RUNTIME_DIR at
-# the owner-private /run/user/$(id -u) — and clearing TMPDIR so a sticky
-# directory cannot win ahead of it — lands the socket exactly where
-# `yas --on local:$YAS_SERVER_NAME` looks for it. Passing an explicit
-# YAS_SOCK only restated that path.
-unset YAS_SOCK TMPDIR
+# Use the named socket that `yas --on local:$YAS_SERVER_NAME` looks up.
+# Prefer the login runtime directory on Linux. On macOS the client and
+# server normally share the per-user TMPDIR inherited from launchd.
+unset YAS_SOCK
 runtime="/run/user/$(id -u)"
 if [[ -d "$runtime" ]]; then
   export XDG_RUNTIME_DIR="$runtime"
-else
-  unset XDG_RUNTIME_DIR
+  unset TMPDIR
 fi
 
 exec ./target/profiling/yas server --verbose --name "$YAS_SERVER_NAME"

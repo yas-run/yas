@@ -69,6 +69,11 @@ You'll need to re-run this every time you open a new terminal in the repo.
 
 ## Quick start
 
+Set `YAS_EDGE_PASSPHRASE` in the worktree's `.env.local`. Muster waits for
+the browser edge's HTTP listener before marking the server ready. The edge
+also accepts `YAS_PASSPHRASE`, which supplies the hosted share's passphrase
+as well.
+
 Once you're in the dev shell, build and persist the muster extension, then
 install the repository's worktree source:
 
@@ -240,9 +245,6 @@ directly as `local:yas`, or save it under a shorter target name:
 yas remote add dev local:yas
 yas --on dev terminal list
 ```
-
-`YAS_DEV_EDGE_HOST` selects the development edge's bind address and
-`YAS_PASSPHRASE` replaces the development-only `dev` fallback.
 
 | Instance | UI    | Edge  | Website | Extensions |
 | -------- | ----- | ----- | ------- | ---------- |
