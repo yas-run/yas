@@ -80,13 +80,13 @@ bytes to choose a protocol.
 `YAS_SOCK` is an exact explicit override. Without it, automatic sockets are
 placed below a private directory created with mode `0700`. Resolution prefers
 an absolute, effective-user-owned, owner-only `$XDG_RUNTIME_DIR`, then a safe
-`$TMPDIR`, `/run/user/$UID`, and finally `/tmp`. A private base uses its `yas/`
-child; a root-owned sticky shared temporary directory uses `yas-$UID/` so the
-result is still per-user. Relative paths, symlink bases, wrong-owner bases,
-non-sticky shared directories, and paths too long for Darwin's native Unix
-socket limit are ignored. The server rechecks the private parent's ownership
-and exact mode immediately before binding or removing a stale automatic
-socket, and rejects a prebound symlink or non-socket final path.
+`$TMPDIR`, `/run/user/$UID`, and finally `/tmp` (`/private/tmp` on macOS).
+A private base uses its `yas/` child. A root-owned sticky shared temporary
+directory uses `yas-$UID/` to isolate each user. Relative paths, symlink bases,
+wrong-owner bases, non-sticky shared directories, and paths too long for
+Darwin's native Unix socket limit are ignored. The server rechecks the private
+parent's ownership and exact mode immediately before binding or removing a
+stale automatic socket, and rejects a prebound symlink or non-socket final path.
 
 The packaged NixOS system-service socket
 `/run/yas/$USER/yas-$YAS_SERVER_NAME.sock` is a safe discovery candidate:
@@ -611,9 +611,10 @@ The daemon survives the spawning process exiting and is shared across all `yas` 
 
 On Unix, the automatic socket lives below an effective-user-owned mode-0700
 runtime directory: normally `$XDG_RUNTIME_DIR/yas`, then a suitable private
-runtime/TMPDIR candidate, `/run/user/$UID/yas`, or `/tmp/yas-$UID`. Binding
-uses an owner-only startup lock, rejects unsafe parent and final filesystem
-objects, and creates the socket mode 0700. All CLI and WebRTC forwarder proxy
+runtime/TMPDIR candidate, `/run/user/$UID/yas`, or the system temporary
+directory's `yas-$UID` child. Binding uses an owner-only startup lock,
+rejects unsafe parent and final filesystem objects, and creates the socket
+mode 0700. All CLI and WebRTC forwarder proxy
 paths authenticate the peer UID before sending the `target-yas`
 line, which can contain connector credentials. The expected UID defaults to
 the effective UID. Cross-UID deployments must explicitly grant access to the

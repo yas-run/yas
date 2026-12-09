@@ -19,6 +19,12 @@ pub const EXPECTED_SERVER_UID_ENV: &str = "YAS_SERVER_UID";
 // the terminating NUL. Stay within the smaller native limit on every Unix we
 // ship so an arbitrary long TMPDIR merely falls through to the next candidate.
 const PORTABLE_SOCKET_PATH_BYTES: usize = 103;
+// The automatic resolver rejects symlink bases. On macOS, /tmp is a symlink
+// to the system's sticky temporary directory at /private/tmp.
+#[cfg(target_os = "macos")]
+const FALLBACK_TMP: &str = "/private/tmp";
+#[cfg(not(target_os = "macos"))]
+const FALLBACK_TMP: &str = "/tmp";
 // Match the placeholder byte length so candidate selection observes the path
 // length of the template it returns. Muster rechecks the final substituted
 // path for longer names.
@@ -250,7 +256,7 @@ pub fn automatic_socket_path(prefix: &str, server_name: &str) -> String {
         std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
         std::env::var_os("TMPDIR").map(PathBuf::from),
         PathBuf::from("/run/user"),
-        PathBuf::from("/tmp"),
+        PathBuf::from(FALLBACK_TMP),
     )
 }
 
@@ -267,7 +273,7 @@ pub fn automatic_socket_path_template(prefix: &str) -> String {
         std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
         std::env::var_os("TMPDIR").map(PathBuf::from),
         PathBuf::from("/run/user"),
-        PathBuf::from("/tmp"),
+        PathBuf::from(FALLBACK_TMP),
     )
 }
 
@@ -414,7 +420,7 @@ fn automatic_socket_path_from(
         }
     }
 
-    // A hostile pre-created `/tmp/yas-UID` can deny the conventional
+    // A hostile pre-created `yas-UID` directory can deny the conventional
     // fallback, but it cannot make us select a different user's listener:
     // server bind fails ownership checks and both home edges verify peer UID.
     // Keep the deterministic path so a later bind reports the real failure.
@@ -469,6 +475,7 @@ mod tests {
         );
         assert_eq!(template.replace(SOCKET_NAME_PLACEHOLDER, "epic"), concrete);
         assert_eq!(Path::new(&concrete).parent().unwrap(), expected_parent);
+        validate_automatic_socket_path(Path::new(&concrete)).unwrap();
     }
 
     #[test]
@@ -535,7 +542,7 @@ mod tests {
         let unsafe_base = root.path().join("unsafe");
         std::fs::create_dir(&unsafe_base).unwrap();
         std::fs::set_permissions(&unsafe_base, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let fallback = PathBuf::from("/tmp");
+        let fallback = PathBuf::from(FALLBACK_TMP);
         assert_template_parity(
             &fallback.join(format!("yas-{}", effective_uid())),
             Some(unsafe_base.clone()),
