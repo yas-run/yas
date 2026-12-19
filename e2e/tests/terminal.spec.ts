@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { createTerminal, openSwitcher } from "./workspace-auth";
-import { closeAllTerminals } from "./yas-cli";
+import { closeAllTerminals, yas } from "./yas-cli";
 
 async function authenticate(page: import("@playwright/test").Page) {
   await page.goto("/");
@@ -72,6 +72,25 @@ test.describe("Terminal", () => {
     expect(box!.width).toBeGreaterThan(0);
     expect(box!.height).toBeGreaterThan(0);
   });
+
+  for (const key of ["Enter", "Shift+Enter"]) {
+    test(`Ctrl+B ${key} opens a shell from an exited terminal`, async ({
+      page,
+    }) => {
+      // A short-lived command leaves no process or OSC 7 directory behind.
+      yas("terminal", "start", "--wait", "--timeout", "5", "--", "true");
+      await authenticate(page);
+      const restart = page.getByRole("button", { name: "Restart Enter" });
+      await expect(restart).toBeVisible();
+
+      await page.keyboard.press("Control+b");
+      await page.keyboard.press(key);
+
+      await expect(page.locator("[data-yas-pane-id]")).toHaveCount(2);
+      await expect(restart).toBeVisible();
+      await expect.poll(() => yas("terminal", "list")).toMatch(/\trunning$/m);
+    });
+  }
 
   test("restarts an exited terminal", async ({ page }) => {
     await authenticateAndCreateTerminal(page);

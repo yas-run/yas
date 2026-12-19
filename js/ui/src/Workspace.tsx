@@ -4564,6 +4564,24 @@ function WorkspaceScreen(props: {
     }
   }
 
+  // Capture focus before reserving a pane, but check the source when the
+  // reservation finishes. An exited terminal may have no cwd to inherit.
+  function terminalLaunch(
+    sourceId: SessionId | null,
+    command?: string,
+    connectionId?: string,
+  ) {
+    if (command) return { command };
+    if (
+      !connectionId &&
+      sourceId &&
+      workspace.getSession(sourceId)?.state === "active"
+    ) {
+      return { cwdFromSessionId: sourceId };
+    }
+    return {};
+  }
+
   async function createAndFocus(command?: string, connectionId?: string) {
     // `[remote>][command]` doubles as a location bar: an entry with a scheme
     // or a port is a web pane, not a program (see looksLikeWebLocation).
@@ -4588,8 +4606,7 @@ function WorkspaceScreen(props: {
         connectionId: connId,
         rows: size.rows,
         cols: size.cols,
-        ...(command ? { command } : {}),
-        ...(!command && fid && !connectionId ? { cwdFromSessionId: fid } : {}),
+        ...terminalLaunch(fid, command, connectionId),
       });
       if (!showAsFloatingWindow(session.id)) {
         if (reservation?.commit(session.id)) {
@@ -4689,8 +4706,7 @@ function WorkspaceScreen(props: {
         connectionId: connId,
         rows: size.rows,
         cols: size.cols,
-        ...(command ? { command } : {}),
-        ...(!command && fid && !connectionId ? { cwdFromSessionId: fid } : {}),
+        ...terminalLaunch(fid, command, connectionId),
       });
       if (!showAsFloatingWindow(session.id)) {
         if (!reservation?.commit(session.id))
@@ -4711,16 +4727,17 @@ function WorkspaceScreen(props: {
     try {
       const previous = focusedAssignment();
       const fid = wsState().focusedSessionId;
+      const connId = activeConnectionId();
       const paneId = inLayout() ? layoutFocusedPaneId() : null;
       previousFocus = null;
       closeOverlay();
       if (paneId) reservation = await reserveTerminalPane(paneId, "split");
       const size = reservation ?? fallbackTerminalSize();
       const session = await workspace.createSession({
-        connectionId: activeConnectionId(),
+        connectionId: connId,
         rows: size.rows,
         cols: size.cols,
-        ...(fid ? { cwdFromSessionId: fid } : {}),
+        ...terminalLaunch(fid),
       });
       if (reservation?.commit(session.id)) {
         // The measured split is already in the tree.
