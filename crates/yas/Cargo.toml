@@ -1,6 +1,6 @@
 [package]
 name = "yas-wire"
-version = "0.7.0"
+version = "0.7.1"
 edition.workspace = true
 description = "YAS protocol wire codecs and schema primitives"
 license.workspace = true
