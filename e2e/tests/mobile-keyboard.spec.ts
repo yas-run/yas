@@ -252,6 +252,13 @@ test("a tap while the keyboard failed to rise retries instead of hiding", async 
   await expect(input).not.toHaveAttribute("inputmode", "none");
   await expect(input).toBeFocused();
 
+  // The canvas height follows the server's grid. The pane alone can grow
+  // back to full height while a TUI's footer stays at the keyboard height.
+  const canvas = input.locator("..").locator("canvas");
+  await expect(canvas).toHaveAttribute("height", /^\d+$/);
+  const gridHeight = () => canvas.evaluate((el) => el.clientHeight);
+  const fullHeight = await gridHeight();
+
   // And the retried intent still tracks a keyboard that does rise.
   const cdp = await context.newCDPSession(page);
   await cdp.send("Emulation.setDeviceMetricsOverride", {
@@ -262,6 +269,7 @@ test("a tap while the keyboard failed to rise retries instead of hiding", async 
   });
   await expect(keyLine).toBeVisible();
   await expect(page.getByTitle("Hide keyboard")).toBeVisible();
+  await expect.poll(gridHeight).toBeLessThan(fullHeight);
 
   // A tap with the keyboard genuinely up still puts it away.
   await page.getByTitle("Hide keyboard").tap();
@@ -273,6 +281,7 @@ test("a tap while the keyboard failed to rise retries instead of hiding", async 
   });
   await expect(keyLine).toHaveCount(0);
   await expect(input).toHaveAttribute("inputmode", "none");
+  await expect.poll(gridHeight).toBe(fullHeight);
 });
 
 /**

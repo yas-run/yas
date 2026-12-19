@@ -348,6 +348,74 @@ describe("YasTerminalSurface sizing", () => {
     }
   });
 
+  it.each([
+    ["visualViewport", "resize"],
+    ["visualViewport", "scroll"],
+    ["window", "resize"],
+  ])(
+    "recovers the final pane height after %s %s without observer delivery",
+    (source, event) => {
+      vi.useFakeTimers();
+      const viewport = new EventTarget();
+      vi.stubGlobal("visualViewport", viewport);
+      const target = source === "window" ? window : viewport;
+      const surface = new YasTerminalSurface({ sessionId: "s1" });
+      const container = document.createElement("div");
+      const cell = surface["cell"];
+      let height = cell.h * 24;
+      const readHeight = vi.fn(() => height);
+      Object.defineProperties(container, {
+        clientWidth: { value: cell.w * 80 },
+        clientHeight: { get: readHeight },
+      });
+      const setViewSize = vi.fn();
+      surface["container"] = container;
+      surface["_yasConn"] = {
+        allocViewId: () => "v1",
+        setViewSize,
+        removeView: vi.fn(),
+        release: vi.fn(),
+      } as never;
+
+      try {
+        surface["setupResizeObserver"]();
+        // The toolbar disappears first. The keyboard then finishes closing
+        // after the viewport event, without a final pane notification.
+        height = cell.h * 27;
+        resizeTo(container.clientWidth, height);
+        target.dispatchEvent(new Event(event));
+        vi.advanceTimersToNextFrame();
+        height = cell.h * 46;
+        vi.advanceTimersByTime(64);
+        expect(setViewSize.mock.lastCall?.slice(0, 4)).toEqual([
+          "s1",
+          "v1",
+          46,
+          80,
+        ]);
+
+        // Late observer delivery and duplicate events must not resend.
+        setViewSize.mockClear();
+        resizeTo(container.clientWidth, height);
+        target.dispatchEvent(new Event(event));
+        vi.advanceTimersByTime(64);
+        expect(setViewSize).not.toHaveBeenCalled();
+
+        // Demotion cancels the queued check and stops further measurements.
+        target.dispatchEvent(new Event(event));
+        vi.advanceTimersToNextFrame();
+        surface.setResizable(false);
+        readHeight.mockClear();
+        vi.advanceTimersByTime(64);
+        target.dispatchEvent(new Event(event));
+        vi.advanceTimersByTime(64);
+        expect(readHeight).not.toHaveBeenCalled();
+      } finally {
+        surface.dispose();
+      }
+    },
+  );
+
   it("registers an exact 80x24 view during initial sizing", () => {
     const setViewSize = vi.fn();
     const removeView = vi.fn();

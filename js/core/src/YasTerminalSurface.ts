@@ -556,7 +556,7 @@ export class YasTerminalSurface {
   // --- subscriptions / observers ---
   private dirtyUnsub: (() => void) | null = null;
   private scrollAnchorUnsub: (() => void) | null = null;
-  private resizeObserver: ResizeObserver | null = null;
+  private stopObservingResize: (() => void) | null = null;
   /** Prefer an attached pane when choosing the terminal view size. */
   private readonly viewIsActive = () => this.container?.isConnected === true;
   private dprMq: MediaQueryList | null = null;
@@ -1796,14 +1796,15 @@ export class YasTerminalSurface {
   // --- Resize observer ---
 
   private setupResizeObserver(): void {
-    if (!this.container) return;
+    const container = this.container;
+    if (!container) return;
 
     if (!this._resizable) {
       // A passive view must not register a container size with the server: a
       // thumbnail is presentation, not a request to reflow the PTY. Track the
       // box for fitWidth previews, whose canvas is minified before CSS scales
       // it, but stop short of handleResize.
-      this.resizeObserver = new ResizeObserver((entries) => {
+      const observer = new ResizeObserver((entries) => {
         const entry = entries[entries.length - 1];
         const box = entry && devicePixelBox(entry);
         if (!box) return;
@@ -1816,7 +1817,8 @@ export class YasTerminalSurface {
         this._presentBox = box;
         this.scheduleRender();
       });
-      this.resizeObserver.observe(this.container);
+      observer.observe(container);
+      this.stopObservingResize = () => observer.disconnect();
       return;
     }
 
@@ -1824,10 +1826,7 @@ export class YasTerminalSurface {
       this.viewId = this._yasConn.allocViewId();
     }
 
-    // The ResizeObserver already fires for a window resize — the pane's
-    // box changes with it — so a second `window` listener only doubled
-    // the work per frame, per pane.
-    this.resizeObserver = new ResizeObserver(() => {
+    const resize = () => {
       // Refresh the cached scroll geometry here rather than in the render
       // loop: an observer callback runs after layout, so these reads are
       // already-computed values instead of a forced reflow.
@@ -1840,14 +1839,44 @@ export class YasTerminalSurface {
       // waiting for the server's grid would leave it off-grid until then.
       this.snapToDevicePixels();
       this.handleResize();
-    });
-    this.resizeObserver.observe(this.container);
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(container);
+
+    // Keyboard dismissal can grow the pane again after the toolbar hides.
+    // Give layout and ResizeObserver a frame to catch up, then check the
+    // actual pane once at the end of the viewport changes.
+    const viewport = window.visualViewport;
+    let frame = 0;
+    const checkAfterLayout = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          if (
+            container.clientWidth !== this._containerW ||
+            container.clientHeight !== this._containerH
+          )
+            resize();
+        });
+      });
+    };
+    window.addEventListener("resize", checkAfterLayout);
+    viewport?.addEventListener("resize", checkAfterLayout);
+    viewport?.addEventListener("scroll", checkAfterLayout);
+    this.stopObservingResize = () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", checkAfterLayout);
+      viewport?.removeEventListener("resize", checkAfterLayout);
+      viewport?.removeEventListener("scroll", checkAfterLayout);
+    };
     this.handleResize(true /* immediate */);
   }
 
   private teardownResizeObserver(): void {
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
+    this.stopObservingResize?.();
+    this.stopObservingResize = null;
     clearTimeout(this._resizeTimer);
     if (this._sessionId !== null && this._yasConn && this.viewId) {
       this._yasConn.removeView(this._sessionId, this.viewId);
