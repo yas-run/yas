@@ -37,21 +37,22 @@
     "@lezer/common": "^1.5.7",
     "@lezer/highlight": "^1.2.5",
     "@lezer/lr": "^1.4.14",
+    "@solidjs/web": "^2.0.5",
     "@yas-run/core": "workspace:*",
     "@yas-run/solid": "workspace:*",
     "marked": "^18.4.2",
     "mermaid": "^13.0.0",
-    "solid-js": "^1.9.21"
+    "solid-js": "^2.0.5"
   },
   "devDependencies": {
     "@lezer/generator": "^1.8.1",
+    "@solidjs/vite-plugin": "^3.0.1",
     "@vitest/coverage-v8": "^5.1.2",
     "@yas-run/browser": "file:../../crates/browser/pkg",
     "jsdom": "^31.3.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.4",
     "vite-plugin-singlefile": "^2.3.4",
-    "vite-plugin-solid": "^2.11.17",
     "vitest": "^5.1.2"
   }
 }

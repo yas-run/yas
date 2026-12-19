@@ -1,5 +1,5 @@
 import { PALETTES, type YasWorkspace } from "@yas-run/core";
-import { render } from "solid-js/web";
+import { render } from "@solidjs/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MusterPanel } from "../MusterPanel";
 import { followMuster, type MusterHandle, type MusterUnit } from "../muster";

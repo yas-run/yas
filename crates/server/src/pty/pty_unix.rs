@@ -1268,6 +1268,7 @@ pub fn spawn_pty(
         spec: spec.to_owned_spec(),
         native_launch: None,
         osc7_cwd: None,
+        indicators: Default::default(),
         journal: crate::journal::CommandJournal::default(),
         osc_carry: Vec::new(),
     })

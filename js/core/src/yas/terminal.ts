@@ -177,6 +177,10 @@ const terminalStateTags = new Set([
   YAS_TERMINAL_STATE_APP_HANDLE_EXTENSION,
   YAS_TERMINAL_STATE_JOURNAL_CURSOR_EXTENSION,
   YAS_TERMINAL_STATE_RESOURCE_TAG_EXTENSION,
+  g.YAS_TERMINAL_STATE_ATTENTION_REVISION_EXTENSION,
+  g.YAS_TERMINAL_STATE_PROGRESS_EXTENSION,
+  g.YAS_TERMINAL_STATE_BADGE_EXTENSION,
+  g.YAS_TERMINAL_STATE_NOTIFICATIONS_EXTENSION,
 ]);
 const queryTags: ReadonlySet<number> = new Set<number>([
   YAS_TERMINAL_QUERY_EXTENSION_INLINE_BYTES,
@@ -214,6 +218,88 @@ export interface YasTerminalLaunch {
   extensions?: readonly YasExtension[];
 }
 
+export interface YasTerminalProgress {
+  state: "normal" | "error" | "indeterminate" | "paused";
+  percent: number;
+}
+
+export interface YasTerminalNotification {
+  revision: bigint;
+  flags: number;
+  urgency: number;
+  title: string;
+  body: string;
+  buttons: readonly string[];
+}
+
+function decodeNotifications(cursor: YasCursor): YasTerminalNotification[] {
+  const count = cursor.u8("notification count");
+  if (count > g.YAS_TERMINAL_MAX_NOTIFICATIONS)
+    throw new YasProtocolError("too many Terminal notifications");
+  let previous = 0n;
+  const items: YasTerminalNotification[] = [];
+  for (let i = 0; i < count; i++) {
+    const revision = cursor.u64("notification revision");
+    const flags = cursor.u8("notification flags");
+    const urgency = cursor.u8("notification urgency");
+    const n = cursor.u8("notification button count");
+    const occasions =
+      g.YAS_TERMINAL_NOTIFICATION_UNFOCUSED |
+      g.YAS_TERMINAL_NOTIFICATION_INVISIBLE;
+    if (
+      revision <= previous ||
+      flags & ~(occasions | g.YAS_TERMINAL_NOTIFICATION_FOCUS) ||
+      (flags & occasions) === occasions ||
+      urgency > 2 ||
+      n > g.YAS_TERMINAL_MAX_NOTIFICATION_BUTTONS
+    )
+      throw new YasProtocolError("invalid Terminal notification");
+    previous = revision;
+    const start = cursor.offset;
+    const title = cursor.utf8U16("notification title");
+    const body = cursor.utf8U16("notification body");
+    const buttons = Array.from({ length: n }, () =>
+      cursor.utf8U16("notification button"),
+    );
+    if (
+      !title ||
+      buttons.some((label) => !label) ||
+      cursor.offset - start - 2 * (n + 2) >
+        g.YAS_TERMINAL_MAX_NOTIFICATION_TEXT_BYTES
+    )
+      throw new YasProtocolError("invalid Terminal notification text");
+    items.push({ revision, flags, urgency, title, body, buttons });
+  }
+  return items;
+}
+
+export function encodeTerminalNotificationAction(
+  handle: bigint,
+  generation: number,
+  revision: bigint,
+  action: number,
+): Uint8Array {
+  if (
+    handle <= 0n ||
+    !Number.isInteger(generation) ||
+    generation <= 0 ||
+    generation > 0xffffffff ||
+    revision <= 0n ||
+    !Number.isInteger(action) ||
+    action < 0 ||
+    action >
+      g.YAS_TERMINAL_NOTIFICATION_ACTIVATE +
+        g.YAS_TERMINAL_MAX_NOTIFICATION_BUTTONS
+  )
+    throw new YasProtocolError("invalid Terminal notification action");
+  return new YasWriter()
+    .u64(handle)
+    .u32(generation)
+    .u64(revision)
+    .u8(action)
+    .finish();
+}
+
 export interface YasTerminalRecord {
   handle: bigint;
   lifecycle:
@@ -230,6 +316,10 @@ export interface YasTerminalRecord {
   deadlineServerNs?: bigint;
   appHandle?: bigint;
   journalCursor?: bigint;
+  attentionRevision?: bigint;
+  progress?: YasTerminalProgress;
+  badge?: string;
+  notifications?: readonly YasTerminalNotification[];
   resourceTag?: string;
   extensions: readonly YasExtension[];
 }
@@ -1096,7 +1186,35 @@ function applyTerminalExtensions(
       next.journalCursor = cursor.u64("journal cursor");
     else if (extension.tag === YAS_TERMINAL_STATE_RESOURCE_TAG_EXTENSION)
       next.resourceTag = cursor.utf8(cursor.remaining, "resource tag");
-    else continue;
+    else if (
+      extension.tag === g.YAS_TERMINAL_STATE_ATTENTION_REVISION_EXTENSION
+    ) {
+      next.attentionRevision = cursor.u64("Terminal attention revision");
+      if (next.attentionRevision === 0n)
+        throw new YasProtocolError("zero Terminal attention revision");
+    } else if (extension.tag === g.YAS_TERMINAL_STATE_BADGE_EXTENSION) {
+      if (cursor.remaining > g.YAS_TERMINAL_MAX_BADGE_BYTES)
+        throw new YasProtocolError("oversize Terminal badge");
+      next.badge = cursor.utf8(cursor.remaining, "Terminal badge");
+    } else if (extension.tag === g.YAS_TERMINAL_STATE_NOTIFICATIONS_EXTENSION) {
+      next.notifications = decodeNotifications(cursor);
+    } else if (extension.tag === g.YAS_TERMINAL_STATE_PROGRESS_EXTENSION) {
+      const states: Record<number, YasTerminalProgress["state"]> = {
+        [g.YAS_TERMINAL_PROGRESS_NORMAL]: "normal",
+        [g.YAS_TERMINAL_PROGRESS_ERROR]: "error",
+        [g.YAS_TERMINAL_PROGRESS_INDETERMINATE]: "indeterminate",
+        [g.YAS_TERMINAL_PROGRESS_PAUSED]: "paused",
+      };
+      const state = states[cursor.u8("Terminal progress state")];
+      const percent = cursor.u8("Terminal progress percent");
+      if (
+        !state ||
+        percent > 100 ||
+        (state === "indeterminate" && percent !== 0)
+      )
+        throw new YasProtocolError("invalid Terminal progress");
+      next.progress = { state, percent };
+    } else continue;
     cursor.end("Terminal state extension");
   }
   return next;
@@ -2051,6 +2169,20 @@ export class YasTerminalClient {
     );
   }
 
+  async notificationAction(
+    handle: bigint,
+    generation: number,
+    revision: bigint,
+    action: number,
+  ): Promise<void> {
+    await this.connection.request(
+      YAS_FAMILY_TERMINAL,
+      g.YAS_TERMINAL_NOTIFICATION_ACTION,
+      encodeTerminalNotificationAction(handle, generation, revision, action),
+      true,
+    );
+  }
+
   async setDeadline(
     terminalHandle: bigint,
     operationId: Uint8Array,
@@ -2102,7 +2234,8 @@ export class YasTerminalClient {
     amount: bigint,
     mode:
       | typeof YAS_TERMINAL_SCROLL_ABSOLUTE
-      | typeof YAS_TERMINAL_SCROLL_RELATIVE,
+      | typeof YAS_TERMINAL_SCROLL_RELATIVE
+      | typeof g.YAS_TERMINAL_SCROLL_PROMPT,
   ): Promise<bigint> {
     return this.connection.requestDecoded(
       YAS_FAMILY_TERMINAL,

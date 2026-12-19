@@ -2,20 +2,20 @@ import { TapButton } from "./TapButton";
 import { ExtensionOffers } from "./ExtensionOffers";
 import { createPointerDrag } from "./pointerDrag";
 import {
+  flush,
   createSignal,
-  createEffect,
   createMemo,
   createUniqueId,
-  batch,
-  onMount,
+  createEffect,
+  onSettled,
   onCleanup,
   untrack,
   Show,
   For,
-  Index,
-  type JSX,
   type Accessor,
+  createTrackedEffect,
 } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import {
   YasTerminal,
   YasSurfaceView,
@@ -147,7 +147,8 @@ import { DesktopChrome } from "./DesktopChrome";
 import { mprisSurfaceMatchScore } from "./desktopPresentation";
 import { LeftDock, LEFT_PANELS, type LeftPanel } from "./LeftDock";
 import { createDockSections } from "./dockSections";
-import { settleAttention } from "./surfaceAttention";
+import { settleAttention, updateAttention } from "./surfaceAttention";
+import { TerminalBadge, TerminalProgress } from "./TerminalIndicators";
 import {
   observeTopLevelSurface,
   pendingSurfacePlacementIsRetired,
@@ -397,8 +398,7 @@ export function Workspace(props: {
   >();
 
   // Reactively reconcile workspace connections whenever the list changes.
-  createEffect(() => {
-    const next = getConnections();
+  createEffect(getConnections, (next) => {
     const nextIds = new Set(next.map((c) => c.id));
     const nextById = new Map(next.map((c) => [c.id, c]));
 
@@ -505,8 +505,9 @@ function WorkspaceScreen(props: {
   );
   const wsState = createYasWorkspaceState(workspace);
   const sessions = createYasSessions(workspace);
-  const initialSessionWorkspace =
-    props.workspaceSession?.current().workspace ?? null;
+  const initialSessionWorkspace = untrack(
+    () => props.workspaceSession?.current().workspace ?? null,
+  );
   const clientFocusedPaneKey = props.workspaceSession
     ? `yas.workspaceSession.${props.workspaceSession.id}.focusedPane`
     : null;
@@ -602,7 +603,6 @@ function WorkspaceScreen(props: {
           : [];
       });
     },
-    undefined,
     {
       // The workspace snapshot updates on every frame. Keep the observers
       // and their in-flight reads alive until the connections actually change.
@@ -630,23 +630,24 @@ function WorkspaceScreen(props: {
     // A once-only choice of a particular connection falls back to Off on reload.
     writeStorage(CLIPBOARD_SYNC_KEY, target === "focused" ? "1" : "0");
   }
-  createEffect(() => {
-    const target = clipboardTarget();
-    if (!target) return;
-    const available = clipboardTargets();
-    if (target !== "focused" && !available.includes(target)) {
-      setClipboardTarget(null);
-      return;
-    }
-    for (const conn of target === "focused" ? available : [target]) {
-      onCleanup(
+  createEffect(
+    () => [clipboardTarget(), clipboardTargets()] as const,
+    ([target, available]) => {
+      if (!target) return;
+      if (target !== "focused" && !available.includes(target)) {
+        setClipboardTarget(null);
+        return;
+      }
+      const connections = target === "focused" ? available : [target];
+      const stops = connections.map((conn) =>
         conn.startClipboardSync(() => {
           setClipboardError(true);
           setClipboardTarget(null);
         }),
       );
-    }
-  });
+      return () => stops.forEach((stop) => stop());
+    },
+  );
 
   // Viewer camera/microphone/screen sharing. Owned here, not by the media
   // panel: the capability advertisement and the encoder probes have to run
@@ -701,108 +702,117 @@ function WorkspaceScreen(props: {
     () => new Set(readyConnIdsKey().split(",").filter(Boolean)),
   );
 
+  const [surfaceStreaming, setSurfaceStreaming] = createSignal(
+    preferredSurfaceStreaming(),
+  );
+
   // Aggregate surfaces from all connections.
   // When surface streaming is disabled the list is emptied, which cascades
   // through every derived view (focused surface, panes, preview panel,
   // status bar count, switcher) so windows disappear immediately.
-  createEffect(() => {
-    // Re-run when connection specs change OR when the set of live
-    // connections changes (a connection that was absent when we first ran
-    // may now be available, and we need its surfaceStore.onChange listener).
-    const _connIds = availableConnIds();
-    const streaming = surfaceStreaming();
-    const cleanups: (() => void)[] = [];
-    const syncAll = () => {
-      if (!streaming) {
-        if (untrack(() => surfaces()).length !== 0) {
-          surfaceSigs.clear();
-          setSurfaces([]);
+  createEffect(
+    () => {
+      // Re-run when connection specs change OR when the set of live
+      // connections changes (a connection that was absent when we first ran
+      // may now be available, and we need its surfaceStore.onChange listener).
+      availableConnIds();
+      return { specs: props.connectionSpecs(), streaming: surfaceStreaming() };
+    },
+    ({ specs, streaming }) => {
+      const cleanups: (() => void)[] = [];
+      const syncAll = () => {
+        if (!streaming) {
+          if (untrack(() => surfaces()).length !== 0) {
+            surfaceSigs.clear();
+            setSurfaces([]);
+          }
+          return;
         }
-        return;
-      }
-      const all: YasSurface[] = [];
-      const seenKeys = new Set<string>();
-      let anyChanged = false;
-      for (const spec of props.connectionSpecs()) {
+        const all: YasSurface[] = [];
+        const seenKeys = new Set<string>();
+        let anyChanged = false;
+        for (const spec of specs) {
+          const conn = workspace.getConnection(spec.id);
+          if (!conn) continue;
+          for (const s of conn.surfaceStore.getSurfaces().values()) {
+            const key = `${s.connectionId}:${s.surfaceId}`;
+            seenKeys.add(key);
+            const sig = surfaceCardSignature(s);
+            if (surfaceSigs.get(key) !== sig) {
+              surfaceSigs.set(key, sig);
+              // Shallow copy: a new ref forces <For> to rebuild this
+              // item's child, which is the only way a downstream
+              // `props.surface.width` JSX read picks up the fresh value
+              // (SolidJS doesn't track property access on plain objects).
+              all.push({ ...s });
+              anyChanged = true;
+            } else {
+              all.push(s);
+            }
+          }
+        }
+        // Prune sigs for surfaces that no longer exist so stale entries
+        // don't forever block a new surface with the same id from
+        // getting a fresh ref on first frame.
+        if (surfaceSigs.size !== seenKeys.size) {
+          for (const key of surfaceSigs.keys()) {
+            if (!seenKeys.has(key)) {
+              surfaceSigs.delete(key);
+              anyChanged = true;
+            }
+          }
+        }
+        const prev = untrack(() => surfaces());
+        if (!anyChanged && prev.length === all.length) return;
+        setSurfaces(all);
+
+        // If the user just started an app from the switcher, place its new
+        // surface into the active panel as soon as it appears.
+        const pending = untrack(() => pendingAppStart());
+        if (pending) {
+          const match = newlyLaunchedSurface(
+            all,
+            pending.connectionId,
+            pending.appId,
+            pending.existingSurfaceKeys,
+          );
+          if (match) {
+            if (pendingAppStartTimer) {
+              clearTimeout(pendingAppStartTimer);
+              pendingAppStartTimer = undefined;
+            }
+            setPendingAppStart(null);
+            // An application launched while floating owns a new window. The
+            // generic focus path replaces the focused pane unless this flag is
+            // explicit, which can leave the new surface parked until a later
+            // layout remount happens to reconcile it.
+            focusSurface(match.surfaceId, match.connectionId, true);
+          }
+        }
+      };
+      for (const spec of specs) {
         const conn = workspace.getConnection(spec.id);
         if (!conn) continue;
-        for (const s of conn.surfaceStore.getSurfaces().values()) {
-          const key = `${s.connectionId}:${s.surfaceId}`;
-          seenKeys.add(key);
-          const sig = surfaceCardSignature(s);
-          if (surfaceSigs.get(key) !== sig) {
-            surfaceSigs.set(key, sig);
-            // Shallow copy: a new ref forces <For> to rebuild this
-            // item's child, which is the only way a downstream
-            // `props.surface.width` JSX read picks up the fresh value
-            // (SolidJS doesn't track property access on plain objects).
-            all.push({ ...s });
-            anyChanged = true;
-          } else {
-            all.push(s);
-          }
-        }
-      }
-      // Prune sigs for surfaces that no longer exist so stale entries
-      // don't forever block a new surface with the same id from
-      // getting a fresh ref on first frame.
-      if (surfaceSigs.size !== seenKeys.size) {
-        for (const key of surfaceSigs.keys()) {
-          if (!seenKeys.has(key)) {
-            surfaceSigs.delete(key);
-            anyChanged = true;
-          }
-        }
-      }
-      const prev = untrack(() => surfaces());
-      if (!anyChanged && prev.length === all.length) return;
-      setSurfaces(all);
-
-      // If the user just started an app from the switcher, place its new
-      // surface into the active panel as soon as it appears.
-      const pending = untrack(() => pendingAppStart());
-      if (pending) {
-        const match = newlyLaunchedSurface(
-          all,
-          pending.connectionId,
-          pending.appId,
-          pending.existingSurfaceKeys,
+        cleanups.push(conn.surfaceStore.onChange(syncAll));
+        // Activation requests only mark attention; they do not select a surface
+        // or dismiss the viewer's menu.
+        cleanups.push(
+          conn.surfaceStore.onActivated((surfaceId) =>
+            markAttention(surfaceAssignment(spec.id, surfaceId), true),
+          ),
+          conn.onTermAttention(markAttention),
         );
-        if (match) {
-          if (pendingAppStartTimer) {
-            clearTimeout(pendingAppStartTimer);
-            pendingAppStartTimer = undefined;
-          }
-          setPendingAppStart(null);
-          // An application launched while floating owns a new window. The
-          // generic focus path replaces the focused pane unless this flag is
-          // explicit, which can leave the new surface parked until a later
-          // layout remount happens to reconcile it.
-          focusSurface(match.surfaceId, match.connectionId, true);
-        }
       }
-    };
-    for (const spec of props.connectionSpecs()) {
-      const conn = workspace.getConnection(spec.id);
-      if (!conn) continue;
-      cleanups.push(conn.surfaceStore.onChange(syncAll));
-      // Activation requests only mark attention; they do not select a surface
-      // or dismiss the viewer's menu.
-      cleanups.push(
-        conn.surfaceStore.onActivated((surfaceId) =>
-          activateSurface(surfaceId, spec.id),
-        ),
-      );
-    }
-    // Also refresh on workspace state changes (connection status
-    // transitions) so the surface list stays in sync after reconnects
-    // and initial connection setup.  The equality check in syncAll
-    // prevents <For> churn on unrelated snapshot changes (terminal
-    // frames, pacing, ping).
-    cleanups.push(workspace.subscribe(syncAll));
-    syncAll();
-    onCleanup(() => cleanups.forEach((fn) => fn()));
-  });
+      // Also refresh on workspace state changes (connection status
+      // transitions) so the surface list stays in sync after reconnects
+      // and initial connection setup.  The equality check in syncAll
+      // prevents <For> churn on unrelated snapshot changes (terminal
+      // frames, pacing, ping).
+      cleanups.push(workspace.subscribe(syncAll));
+      syncAll();
+      return () => cleanups.forEach((fn) => fn());
+    },
+  );
 
   // Relay state contains presentation metadata only. Connector targets and
   // credentials stay server-side; sessions store only selected route names.
@@ -826,7 +836,6 @@ function WorkspaceScreen(props: {
       }
       return map;
     },
-    undefined,
     {
       equals: (a, b) =>
         a != null &&
@@ -837,6 +846,7 @@ function WorkspaceScreen(props: {
 
   const [palette, setPalette] =
     createSignal<TerminalPalette>(preferredPalette());
+  const theme = () => themeFor(palette());
   const [font, setFont] = createSignal(preferredFont());
   const [fontSize, setFontSize] = createSignal(preferredFontSize());
   const [textGamma, setTextGamma] = createSignal(preferredTextGamma());
@@ -860,9 +870,6 @@ function WorkspaceScreen(props: {
     preferredVideoBandwidth(),
   );
   const [videoSpeed, setVideoSpeed] = createSignal(preferredVideoSpeed());
-  const [surfaceStreaming, setSurfaceStreaming] = createSignal(
-    preferredSurfaceStreaming(),
-  );
   const [surfaceSmoothing, setSurfaceSmoothing] = createSignal(
     preferredSurfaceSmoothing(),
   );
@@ -884,7 +891,7 @@ function WorkspaceScreen(props: {
   const [surfaceCodecs, setSurfaceCodecs] = createSignal(
     preferredSurfaceCodecs(),
   );
-  setAllowedCodecSupport(surfaceCodecs());
+  setAllowedCodecSupport(untrack(surfaceCodecs));
   const [probedSurfaceCodecs, setProbedSurfaceCodecs] = createSignal(
     getProbedCodecSupport(),
   );
@@ -893,12 +900,15 @@ function WorkspaceScreen(props: {
   // it on mount. Kicked when the panel opens rather than at startup, since
   // the probe instantiates real decoders. The promise is cached, so a page
   // that already probed answers immediately.
-  createEffect(() => {
-    if (overlay() !== "media" || probedSurfaceCodecs()) return;
-    void detectCodecSupport().then(() =>
-      setProbedSurfaceCodecs(getProbedCodecSupport()),
-    );
-  });
+  createEffect(
+    () => overlay() === "media" && !probedSurfaceCodecs(),
+    (probe) => {
+      if (!probe) return;
+      void detectCodecSupport().then(() =>
+        setProbedSurfaceCodecs(getProbedCodecSupport()),
+      );
+    },
+  );
   const [previewPanelOpen, setPreviewPanelOpen] = createSignal(
     preferredPreviewPanelOpen(
       initialSessionWorkspace?.panels.previewOpen ?? true,
@@ -964,33 +974,36 @@ function WorkspaceScreen(props: {
     string,
     { generation: number; identity: object | null }
   >();
-  createEffect(() => {
-    const next = new Map(
-      wsState().connections.map((connection) => [
-        connection.id,
-        {
-          generation: connection.generation,
-          identity: workspace.getConnection(connection.id),
-        },
-      ]),
-    );
-    for (const [connectionId, retained] of retainedConnections) {
-      const current = next.get(connectionId);
-      if (
-        current?.generation === retained.generation &&
-        current.identity === retained.identity
-      ) {
-        continue;
+  createEffect(
+    () =>
+      new Map(
+        wsState().connections.map((connection) => [
+          connection.id,
+          {
+            generation: connection.generation,
+            identity: workspace.getConnection(connection.id),
+          },
+        ]),
+      ),
+    (next) => {
+      for (const [connectionId, retained] of retainedConnections) {
+        const current = next.get(connectionId);
+        if (
+          current?.generation === retained.generation &&
+          current.identity === retained.identity
+        ) {
+          continue;
+        }
+        dropServerRoots(connectionId as ConnectionId);
+        dropXdgDesktopCatalog(connectionId as ConnectionId);
+        dropFileIndexes(connectionId);
+        dropCachedCommits(connectionId);
+        dropConnectionTabState(connectionId);
+        dropEditorPositions(connectionId);
       }
-      dropServerRoots(connectionId as ConnectionId);
-      dropXdgDesktopCatalog(connectionId as ConnectionId);
-      dropFileIndexes(connectionId);
-      dropCachedCommits(connectionId);
-      dropConnectionTabState(connectionId);
-      dropEditorPositions(connectionId);
-    }
-    retainedConnections = next;
-  });
+      retainedConnections = next;
+    },
+  );
   onCleanup(() => {
     for (const connectionId of retainedConnections.keys()) {
       dropServerRoots(connectionId as ConnectionId);
@@ -1003,23 +1016,29 @@ function WorkspaceScreen(props: {
     retainedConnections.clear();
   });
   // Each connected KV-capable server owns its `roots` document.
-  createEffect(() => {
-    for (const c of wsState().connections) {
-      if (c.status !== "connected" || !c.supportsKv) continue;
-      ensureServerRoots(workspace, c.id, c.generation);
-      ensureStoredRemotes(workspace, c.id, c.generation);
-    }
-  });
+  createEffect(
+    () => wsState().connections,
+    (connections) => {
+      for (const c of connections) {
+        if (c.status !== "connected" || !c.supportsKv) continue;
+        ensureServerRoots(workspace, c.id, c.generation);
+        ensureStoredRemotes(workspace, c.id, c.generation);
+      }
+    },
+  );
   // Each connected server's application catalog, held open so the switcher can
   // filter it from the first keystroke instead of fetching one when it opens.
   // Armed like the roots watch above, and re-armed on the generation for the
   // same reason: a channel does not survive a re-establish.
-  createEffect(() => {
-    for (const c of wsState().connections) {
-      if (c.status !== "connected") continue;
-      ensureXdgDesktopCatalog(workspace, c.id, c.generation);
-    }
-  });
+  createEffect(
+    () => wsState().connections,
+    (connections) => {
+      for (const c of connections) {
+        if (c.status !== "connected") continue;
+        ensureXdgDesktopCatalog(workspace, c.id, c.generation);
+      }
+    },
+  );
   const roots = createMemo<Root[]>(allServerRoots);
   // A worktree selection is deliberately not a declared root: it is a
   // navigation, not a configured place. It carries its own connection so it
@@ -1122,12 +1141,6 @@ function WorkspaceScreen(props: {
 
   // Sticky: keep the last derivable anchor when focus lands on a rootless pane.
   const [lastAnchor, setLastAnchor] = createSignal<FocusAnchor | null>(null);
-  createEffect(() => {
-    const a = focusedPaneAnchor();
-    if (!a) return;
-    const k = anchorKey(a);
-    setLastAnchor((prev) => (anchorKey(prev) === k ? prev : a));
-  });
 
   // Hoisted declaration: the server-roots memo above runs at component
   // setup, before this point in source order.
@@ -1287,7 +1300,7 @@ function WorkspaceScreen(props: {
     text: string;
   } | null>(null);
 
-  onMount(() => {
+  onSettled(() => {
     const isTouch = () =>
       "ontouchstart" in window ||
       navigator.maxTouchPoints > 0 ||
@@ -1299,25 +1312,21 @@ function WorkspaceScreen(props: {
     const mq = matchMedia("(pointer: coarse)");
     const handler = () => setIsMobileTouch(check());
     mq.addEventListener?.("change", handler);
-    onCleanup(() => {
+    return () => {
       mq.removeEventListener?.("change", handler);
-    });
+    };
   });
 
   // Track visualViewport to detect keyboard open/close on mobile.
   const [vpHeight, setVpHeight] = createSignal<number | null>(null);
   const [vpOffset, setVpOffset] = createSignal(0);
   const [vpBaseHeight, setVpBaseHeight] = createSignal(0);
-  onMount(() => {
-    onCleanup(
-      observeWorkspaceViewport(({ height, offsetTop, baselineHeight }) => {
-        batch(() => {
-          setVpHeight(height);
-          setVpOffset(offsetTop);
-          setVpBaseHeight(baselineHeight);
-        });
-      }),
-    );
+  onSettled(() => {
+    return observeWorkspaceViewport(({ height, offsetTop, baselineHeight }) => {
+      setVpHeight(height);
+      setVpOffset(offsetTop);
+      setVpBaseHeight(baselineHeight);
+    });
   });
 
   // How much of the layout viewport something is parked over: a software
@@ -1367,35 +1376,37 @@ function WorkspaceScreen(props: {
   // them — stamping on focus is too late for the IME decision.
   const stampSelector =
     'textarea[aria-label="Terminal input"], textarea[aria-label="Surface input"]';
-  createEffect(() => {
-    // `suppress` is false when leaving touch mode too (a DevTools device-mode
-    // flip), so that pass strips stale stamps before bailing.
-    const suppress = isMobileTouch() && !keyboardWanted();
-    const stampOne = (el: Element) => {
-      if (suppress) el.setAttribute("inputmode", "none");
-      else {
-        const desired = (el as HTMLElement).dataset.yasInputmode;
-        if (desired) el.setAttribute("inputmode", desired);
-        else el.removeAttribute("inputmode");
-      }
-    };
-    const stamp = (root: ParentNode) => {
-      for (const el of root.querySelectorAll(stampSelector)) stampOne(el);
-    };
-    stamp(document);
-    if (!isMobileTouch()) return;
-    const mo = new MutationObserver((records) => {
-      for (const r of records) {
-        for (const n of r.addedNodes) {
-          if (!(n instanceof HTMLElement)) continue;
-          if (n.matches(stampSelector)) stampOne(n);
-          else stamp(n);
+  createEffect(
+    () => [isMobileTouch(), keyboardWanted()] as const,
+    ([mobile, wanted]) => {
+      // Strip stale stamps when leaving touch mode.
+      const suppress = mobile && !wanted;
+      const stampOne = (el: Element) => {
+        if (suppress) el.setAttribute("inputmode", "none");
+        else {
+          const desired = (el as HTMLElement).dataset.yasInputmode;
+          if (desired) el.setAttribute("inputmode", desired);
+          else el.removeAttribute("inputmode");
         }
-      }
-    });
-    mo.observe(document.body, { childList: true, subtree: true });
-    onCleanup(() => mo.disconnect());
-  });
+      };
+      const stamp = (root: ParentNode) => {
+        for (const el of root.querySelectorAll(stampSelector)) stampOne(el);
+      };
+      stamp(document);
+      if (!mobile) return;
+      const mo = new MutationObserver((records) => {
+        for (const r of records) {
+          for (const n of r.addedNodes) {
+            if (!(n instanceof HTMLElement)) continue;
+            if (n.matches(stampSelector)) stampOne(n);
+            else stamp(n);
+          }
+        }
+      });
+      mo.observe(document.body, { childList: true, subtree: true });
+      return () => mo.disconnect();
+    },
+  );
 
   // The focused pane's terminal or surface input, else the first one on
   // screen that can take focus.  Every fallback matters: a pane holding an
@@ -1462,15 +1473,15 @@ function WorkspaceScreen(props: {
   });
   onCleanup(keyboardFocus.cancel);
   // Read the signal even when there is no pending attempt.
-  createEffect(() => {
-    if (viewportOccluded()) keyboardFocus.land();
+  createEffect(viewportOccluded, (occluded) => {
+    if (occluded) keyboardFocus.land();
   });
 
   // A committed Wayland text-input enable is the remote field asking for an
   // input panel. Only honor it for the surface this viewer already focused;
   // another viewer shares the same Wayland seat and must not pop keyboards on
   // every connected phone. Browser policy still makes showing best-effort.
-  onMount(() => {
+  onSettled(() => {
     const requestGenerations = new WeakMap<HTMLTextAreaElement, number>();
     let disposed = false;
     const handler = (raw: Event) => {
@@ -1501,11 +1512,9 @@ function WorkspaceScreen(props: {
           )
             return;
           automaticKeyboardInput = null;
-          batch(() => {
-            setKeyboardWanted(false);
-            keyboardFocus.cancel();
-            if (document.activeElement === input) input.blur();
-          });
+          setKeyboardWanted(false);
+          keyboardFocus.cancel();
+          if (document.activeElement === input) input.blur();
         });
         return;
       }
@@ -1564,13 +1573,13 @@ function WorkspaceScreen(props: {
     document.addEventListener("touchstart", start, true);
     document.addEventListener("touchend", end);
     document.addEventListener("touchcancel", cancel);
-    onCleanup(() => {
+    return () => {
       disposed = true;
       document.removeEventListener(YAS_SURFACE_TEXT_INPUT_EVENT, handler);
       document.removeEventListener("touchstart", start, true);
       document.removeEventListener("touchend", end);
       document.removeEventListener("touchcancel", cancel);
-    });
+    };
   });
 
   function focusSettledElsewhere(): boolean {
@@ -1595,7 +1604,7 @@ function WorkspaceScreen(props: {
   // stops the icon lying: it tracks intent, and intent now expires when the
   // keyboard does.
   let keyboardSeen = false;
-  createEffect(() => {
+  createTrackedEffect(() => {
     if (!keyboardWanted()) {
       keyboardSeen = false;
       // inputmode="none" means taps no longer raise the IME, but the OS still
@@ -1633,54 +1642,60 @@ function WorkspaceScreen(props: {
   // and runs first, which makes the two agree rather than compete.  Keys
   // still reach the surface because the textarea routes keydown/keyup and
   // composition through the same handlers as the canvas.
-  createEffect(() => {
-    if (!isMobileTouch() || !keyboardWanted()) return;
-    const handler = (e: FocusEvent) => {
-      const t = e.target;
-      if (!(t instanceof HTMLCanvasElement) || !t.closest("section")) return;
-      if (overlayOwnsKeyboard()) return;
-      t.parentElement
-        ?.querySelector<HTMLElement>(surfaceInputSelector)
-        ?.focus({ preventScroll: true });
-    };
-    document.addEventListener("focusin", handler, true);
-    onCleanup(() => document.removeEventListener("focusin", handler, true));
-  });
+  createEffect(
+    () => isMobileTouch() && keyboardWanted(),
+    (active) => {
+      if (!active) return;
+      const handler = (e: FocusEvent) => {
+        const t = e.target;
+        if (!(t instanceof HTMLCanvasElement) || !t.closest("section")) return;
+        if (overlayOwnsKeyboard()) return;
+        t.parentElement
+          ?.querySelector<HTMLElement>(surfaceInputSelector)
+          ?.focus({ preventScroll: true });
+      };
+      document.addEventListener("focusin", handler, true);
+      return () => document.removeEventListener("focusin", handler, true);
+    },
+  );
 
   // Re-focus the keyboard-holding textarea when it blurs while the user
   // wants the keyboard open, unless an overlay is active.
-  createEffect(() => {
-    if (!isMobileTouch() || !keyboardWanted()) return;
-    const timers = new Set<ReturnType<typeof setTimeout>>();
-    const handler = (e: FocusEvent) => {
-      if (!(e.target instanceof HTMLTextAreaElement)) return;
-      if (!e.target.matches(keyboardInputSelector)) return;
-      if (!(e.target as Element).closest?.("section")) return;
-      if (overlayOwnsKeyboard()) return;
-      const source = e.target;
-      // Long enough to outlast the dismiss animation, so the effect above has
-      // cleared `keyboardWanted` and this bails rather than shoving the
-      // keyboard back up.  A tap that merely stole focus never lowers the
-      // keyboard, so nothing is visibly slower for the case this exists for.
-      const timer = setTimeout(() => {
-        timers.delete(timer);
-        if (!keyboardWanted() || overlayOwnsKeyboard()) return;
-        if (!canRestorePaneKeyboardFocus(source)) return;
-        // The iPadOS focus hop owns focus until the keyboard rises or its
-        // fallback expires. Reclaiming it after 300ms aborts a slow show,
-        // especially while terminal output keeps the browser busy.
-        if (keyboardFocus.ownsFocus()) return;
-        if (focusSettledElsewhere()) return;
-        focusedKeyboardInput()?.focus({ preventScroll: true });
-      }, 300);
-      timers.add(timer);
-    };
-    document.addEventListener("focusout", handler, true);
-    onCleanup(() => {
-      document.removeEventListener("focusout", handler, true);
-      for (const timer of timers) clearTimeout(timer);
-    });
-  });
+  createEffect(
+    () => isMobileTouch() && keyboardWanted(),
+    (active) => {
+      if (!active) return;
+      const timers = new Set<ReturnType<typeof setTimeout>>();
+      const handler = (e: FocusEvent) => {
+        if (!(e.target instanceof HTMLTextAreaElement)) return;
+        if (!e.target.matches(keyboardInputSelector)) return;
+        if (!(e.target as Element).closest?.("section")) return;
+        if (overlayOwnsKeyboard()) return;
+        const source = e.target;
+        // Long enough to outlast the dismiss animation, so the effect above has
+        // cleared `keyboardWanted` and this bails rather than shoving the
+        // keyboard back up.  A tap that merely stole focus never lowers the
+        // keyboard, so nothing is visibly slower for the case this exists for.
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          if (!keyboardWanted() || overlayOwnsKeyboard()) return;
+          if (!canRestorePaneKeyboardFocus(source)) return;
+          // The iPadOS focus hop owns focus until the keyboard rises or its
+          // fallback expires. Reclaiming it after 300ms aborts a slow show,
+          // especially while terminal output keeps the browser busy.
+          if (keyboardFocus.ownsFocus()) return;
+          if (focusSettledElsewhere()) return;
+          focusedKeyboardInput()?.focus({ preventScroll: true });
+        }, 300);
+        timers.add(timer);
+      };
+      document.addEventListener("focusout", handler, true);
+      return () => {
+        document.removeEventListener("focusout", handler, true);
+        for (const timer of timers) clearTimeout(timer);
+      };
+    },
+  );
 
   // What held focus just before the current tap.  Whether a tapped button
   // takes focus differs by engine (iPadOS: no; Chromium: yes, during the
@@ -1709,17 +1724,15 @@ function WorkspaceScreen(props: {
       automaticKeyboardInput = null;
       // Clear intent and focus together. Otherwise the viewport effect can
       // observe the still-focused input and immediately latch intent again.
-      batch(() => {
-        setKeyboardWanted(false);
-        keyboardFocus.cancel();
-        // Blur whatever actually holds the keyboard, including an editor.
-        const active = document.activeElement;
-        if (active instanceof HTMLElement && active.closest("section")) {
-          active.blur();
-        } else {
-          focusedKeyboardInput()?.blur();
-        }
-      });
+      setKeyboardWanted(false);
+      keyboardFocus.cancel();
+      // Blur whatever actually holds the keyboard, including an editor.
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && active.closest("section")) {
+        active.blur();
+      } else {
+        focusedKeyboardInput()?.blur();
+      }
     } else {
       const el = focusedKeyboardInput();
       if (!el) return;
@@ -1745,16 +1758,7 @@ function WorkspaceScreen(props: {
   const [focusedSurfaceConnId, setFocusedSurfaceConnId] =
     createSignal<ConnectionId | null>(null);
 
-  // Surfaces that asked to come forward (xdg_activation_v1) and were answered
-  // with a mark rather than the view — see ./surfaceAttention.ts. One set for
-  // every place a mark can appear (dock card, pane, surface count, switcher) and
-  // no timers anywhere: a mark waits until the window is looked at.
-  //
-  // Only the signal lives here. What settles it needs `inLayout` and
-  // `layoutFocusedSurface`, both declared far below, and Solid runs a memo body
-  // eagerly at setup — so a memo reading them from here dies in their temporal
-  // dead zone before the first render finishes. The reader is down beside them
-  // instead; see `frontSurfaceAssignment`.
+  // One per-viewer mark per pane assignment, shared by every indicator.
   const [pendingAttention, setPendingAttention] = createSignal<
     ReadonlySet<string>
   >(new Set());
@@ -1831,7 +1835,7 @@ function WorkspaceScreen(props: {
   // hasFocusedWaylandSurface would then obey for the rest of the session.
   if (pendingStoredSurface != null) {
     let surfaceRestoreCancelled = false;
-    createEffect(() => {
+    createTrackedEffect(() => {
       if (surfaceRestoreCancelled) return;
       if (storedMain && pendingMainRef() !== storedMain) {
         // Explicit navigation supersedes a late native-catalog resolution.
@@ -1890,7 +1894,7 @@ function WorkspaceScreen(props: {
     storedMainRef?.kind === "terminal" ? storedMainRef : null;
   if (pendingStoredTerminal && pendingStoredSurface == null) {
     let terminalRestoreCancelled = false;
-    createEffect(() => {
+    createTrackedEffect(() => {
       if (terminalRestoreCancelled) return;
       if (storedMain && pendingMainRef() !== storedMain) {
         terminalRestoreCancelled = true;
@@ -1936,7 +1940,6 @@ function WorkspaceScreen(props: {
         hashFont: (data) => props.wasm.blake3_hash(data),
       };
     },
-    null,
     {
       equals: (left, right) =>
         left?.key === right?.key &&
@@ -1993,10 +1996,12 @@ function WorkspaceScreen(props: {
   // Switching the focused session changes the active server. If the font
   // picker is open, replace its catalogue immediately rather than leaving the
   // previously focused server's families visible until it is reopened.
-  createEffect(() => {
-    activeFontSource();
-    if (overlay() === "font") loadServerFonts();
-  });
+  createEffect(
+    () => [activeFontSource(), overlay()] as const,
+    ([, current]) => {
+      if (current === "font") loadServerFonts();
+    },
+  );
   const localLayoutState = !initialSessionWorkspace
     ? loadActiveLayoutState()
     : null;
@@ -2032,8 +2037,8 @@ function WorkspaceScreen(props: {
   // null single-view state. Enforce the managed-one-pane invariant in place;
   // requiring a page reload here would leave exactly the newly launched
   // surface that motivated the unification without an owner.
-  createEffect(() => {
-    if (activeLayout() !== null) return;
+  createEffect(activeLayout, (current) => {
+    if (current !== null) return;
     const layout = freshTilingLayout();
     setActiveLayoutSignal(layout);
     saveActiveLayout(layout);
@@ -2083,7 +2088,7 @@ function WorkspaceScreen(props: {
 
   // Keep a resolved main ref live across remote transport generations. The
   // native handle is authoritative; the focused presentation state is replaceable.
-  createEffect(() => {
+  createTrackedEffect(() => {
     const value = pendingMainRef();
     if (!value || inLayout()) return;
     const parsed = parseWorkspaceRef(value);
@@ -2137,7 +2142,7 @@ function WorkspaceScreen(props: {
   // dependencies to the ref alone, so a plain-variable reset in the catch
   // would never re-trigger it (Solid re-tracks per run).
   const [activeTileRetry, setActiveTileRetry] = createSignal(0);
-  createEffect(() => {
+  createTrackedEffect(() => {
     activeTileRetry();
     const ref = pendingActiveTileRef();
     if (!ref || activeTileFetchInFlight) return;
@@ -2259,9 +2264,12 @@ function WorkspaceScreen(props: {
     for (const a of localTabs()) take(a);
     return out.slice(0, BACKGROUND_TILES_MAX);
   });
-  createEffect(() => {
-    closingTabs.reconcile(new Set(openTabs().map((tab) => tab.assignment)));
-  });
+  createEffect(
+    () => new Set(openTabs().map((tab) => tab.assignment)),
+    (assignments) => {
+      closingTabs.reconcile(assignments);
+    },
+  );
   /**
    * Everything open, in the order Ctrl+B [ / ] walks it: terminals, then
    * surfaces, then tabs — the dock's own top-to-bottom order, so the chord
@@ -2278,7 +2286,7 @@ function WorkspaceScreen(props: {
    * that changes it. Solid hands the previous value to the memo, so the order
    * is carried without a signal of its own.
    */
-  const cycleRing = createMemo<string[]>((prev) => {
+  const cycleRing = createMemo<string[]>((prev = []) => {
     const out: string[] = [];
     for (const s of sessions()) if (s.state !== "closed") out.push(s.id);
     // Subsurfaces are composited into their parent — only a top-level window
@@ -2297,7 +2305,7 @@ function WorkspaceScreen(props: {
     for (const a of prev) if (tabs.delete(a)) out.push(a);
     out.push(...tabs);
     return out;
-  }, []);
+  });
   // One prev/next pass over the displayed set (pane assignments plus the
   // single-view active tile) serves two jobs:
   //
@@ -2337,7 +2345,7 @@ function WorkspaceScreen(props: {
   let prevPaneAssignments: Record<string, string | null | undefined> = {};
   let prevActiveTile: string | null = null;
   let prevOpenTiles = new Set<string>();
-  createEffect(() => {
+  createTrackedEffect(() => {
     const la = layoutAssignments();
     const resolved = assignmentsResolved() && !pendingActiveTileRef();
     const next: Record<string, string | null | undefined> =
@@ -2415,7 +2423,7 @@ function WorkspaceScreen(props: {
   // `readyConnectionIds` gate, which is why panes empty on the ack while
   // the main view used to sit on a dead surface for the full grace period.
   let clearFocusedTimer: ReturnType<typeof setTimeout> | null = null;
-  createEffect(() => {
+  createTrackedEffect(() => {
     const fid = focusedSurfaceId();
     const fConnId = focusedSurfaceConnId();
     if (fid == null) {
@@ -2532,13 +2540,15 @@ function WorkspaceScreen(props: {
   // its dock card the only way out. A null focus is not "elsewhere": catalogue
   // reconciliation can report null briefly before restoring the same session,
   // and clearing then would make a successful park immediately resurrect.
-  createEffect(() => {
-    const fid = wsState().focusedSessionId;
-    const parked = untrack(parkedSessionId);
-    if (parked != null && fid != null && fid !== parked) {
-      setParkedSessionId(null);
-    }
-  });
+  createEffect(
+    () => wsState().focusedSessionId,
+    (fid) => {
+      const parked = untrack(parkedSessionId);
+      if (parked != null && fid != null && fid !== parked) {
+        setParkedSessionId(null);
+      }
+    },
+  );
   /** The session the single main view displays: none while parked. */
   const mainViewSessionId = () =>
     mainTerminalParked() ? null : wsState().focusedSessionId;
@@ -2756,6 +2766,18 @@ function WorkspaceScreen(props: {
       if (s.kind === "worktree") return "__worktree__";
       return "__focused__";
     };
+    let picker!: HTMLSelectElement;
+    // Reapply after Solid has installed the options, including the worktree.
+    createEffect(
+      () => {
+        worktreeSel();
+        declared();
+        return value();
+      },
+      (selected) => {
+        picker.value = selected;
+      },
+    );
     return (
       <div
         style={{
@@ -2767,21 +2789,7 @@ function WorkspaceScreen(props: {
         }}
       >
         <select
-          // NOT `value={value()}`: Solid compiles that to a render effect
-          // tracking only `value()`, which runs *before* the `<Show>` below
-          // has added the `__worktree__` option. The browser drops an
-          // assignment naming an option that does not exist yet, and the
-          // select silently falls back to the first one — so navigating to a
-          // worktree changed the root but left the picker reading "Focused
-          // pane". Re-assigning from an effect that reads the option set
-          // explicitly runs after the children exist.
-          ref={(el) => {
-            createEffect(() => {
-              worktreeSel();
-              declared();
-              el.value = value();
-            });
-          }}
+          ref={picker}
           onChange={(e) => {
             const v = e.currentTarget.value;
             if (v === "__focused__") setRootSel({ kind: "focused" });
@@ -3021,7 +3029,7 @@ function WorkspaceScreen(props: {
     };
   };
 
-  onMount(() => {
+  onSettled(() => {
     if (!previewSupported()) {
       setWebUnavailable(
         "previews need a secure context (https, or http on localhost)",
@@ -3033,7 +3041,7 @@ function WorkspaceScreen(props: {
     void ensurePreviewWorker().then(setWebUnavailable);
   });
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     // Locations follow the active server, and are re-read when the picker
     // opens: the first read can land before the connection is ready, and a
     // stale empty list reads as "nothing remembered".
@@ -3173,7 +3181,7 @@ function WorkspaceScreen(props: {
    *  their own, per pane). */
   const [mainViewDragOver, setMainViewDragOver] = createSignal(false);
   const [layoutPaneActions, setLayoutPaneActions] =
-    createSignal<PaneToolActions | null>(null);
+    createSignal<PaneToolActions | null>(null, { ownedWrite: true });
 
   /** True while a pane's own content is being dragged (its grip). The dock
    *  reveals itself as a drop-to-park target for exactly this window — it is
@@ -3207,6 +3215,12 @@ function WorkspaceScreen(props: {
     ),
   );
   const previewPanelVisible = () => previewPanelState().visible;
+  const visiblePreviewIds = createMemo(() =>
+    previewPanelVisible() ? watchedPreviewSessions().map((s) => s.id) : [],
+  );
+  const isTerminalVisible = (id: SessionId) =>
+    visiblePreviewIds().includes(id) ||
+    !offScreenSessions().some((s) => s.id === id);
   let paneDragDepth = 0;
   const paneDragEnter = (e: DragEvent) => {
     if (!isPaneDrag(e)) return;
@@ -3450,8 +3464,7 @@ function WorkspaceScreen(props: {
     stored: () => string | null,
     apply: (raw: string) => void,
   ) => {
-    createEffect(() => {
-      const raw = stored();
+    createEffect(stored, (raw) => {
       if (raw) apply(raw);
     });
   };
@@ -3476,25 +3489,38 @@ function WorkspaceScreen(props: {
   });
 
   // Sync media preferences to all connections so new subscribes use them.
-  createEffect(() => {
-    const bandwidth = videoBandwidth();
-    const speed = videoSpeed();
-    const b = audioBitrate();
-    const streaming = surfaceStreaming();
-    const smoothing = surfaceSmoothing();
-    const maxFps = surfaceMaxFps();
-    for (const snap of allConnections()) {
-      const conn = workspace.getConnection(snap.id);
-      if (conn) {
-        conn.defaultSurfaceBandwidth = bandwidth;
-        conn.defaultSurfaceSpeed = speed;
-        conn.defaultAudioBitrateKbps = b;
-        conn.surfaceStreamingEnabled = streaming;
-        conn.surfaceStore.setPresentationSmoothingEnabled(smoothing);
-        conn.setSurfaceMaxFpsCap(maxFps);
+  createEffect(
+    () => ({
+      connections: allConnections(),
+      bandwidth: videoBandwidth(),
+      speed: videoSpeed(),
+      bitrate: audioBitrate(),
+      streaming: surfaceStreaming(),
+      smoothing: surfaceSmoothing(),
+      maxFps: surfaceMaxFps(),
+    }),
+    ({
+      connections,
+      bandwidth,
+      speed,
+      bitrate,
+      streaming,
+      smoothing,
+      maxFps,
+    }) => {
+      for (const snap of connections) {
+        const conn = workspace.getConnection(snap.id);
+        if (conn) {
+          conn.defaultSurfaceBandwidth = bandwidth;
+          conn.defaultSurfaceSpeed = speed;
+          conn.defaultAudioBitrateKbps = bitrate;
+          conn.surfaceStreamingEnabled = streaming;
+          conn.surfaceStore.setPresentationSmoothingEnabled(smoothing);
+          conn.setSurfaceMaxFpsCap(maxFps);
+        }
       }
-    }
-  });
+    },
+  );
 
   // Reactively sync audio subscriptions to all connections.
   // Subscribes when unmuted and surfaces exist, unsubscribes when muted or
@@ -3505,31 +3531,38 @@ function WorkspaceScreen(props: {
   // native connection's emit chain,
   // so this effect re-runs whenever the subscription is invalidated and can
   // re-subscribe automatically.
-  createEffect(() => {
-    const muted = audioMuted();
-    const bitrate = audioBitrate();
-    // Read surfaces() to re-run when surfaces appear/disappear.
-    surfaces();
-    for (const snap of allConnections()) {
-      if (!snap.supportsAudio) continue;
-      const conn = workspace.getConnection(snap.id);
-      if (!conn) continue;
-      conn.audioPlayer.setMuted(muted);
-      const surfs = conn.surfaceStore.getSurfaces();
-      if (surfs.size === 0) {
-        // No surfaces — unsubscribe if subscribed.
-        if (conn.audioPlayer.subscribed) {
+  createEffect(
+    () => {
+      // Re-evaluate the native stores when surfaces appear or disappear.
+      surfaces();
+      return {
+        connections: allConnections(),
+        muted: audioMuted(),
+        bitrate: audioBitrate(),
+      };
+    },
+    ({ connections, muted, bitrate }) => {
+      for (const snap of connections) {
+        if (!snap.supportsAudio) continue;
+        const conn = workspace.getConnection(snap.id);
+        if (!conn) continue;
+        conn.audioPlayer.setMuted(muted);
+        const surfs = conn.surfaceStore.getSurfaces();
+        if (surfs.size === 0) {
+          // No surfaces — unsubscribe if subscribed.
+          if (conn.audioPlayer.subscribed) {
+            conn.sendAudioUnsubscribe();
+          }
+          continue;
+        }
+        if (!muted && !conn.audioPlayer.subscribed) {
+          conn.sendAudioSubscribe(bitrate);
+        } else if (muted && conn.audioPlayer.subscribed) {
           conn.sendAudioUnsubscribe();
         }
-        continue;
       }
-      if (!muted && !conn.audioPlayer.subscribed) {
-        conn.sendAudioSubscribe(bitrate);
-      } else if (muted && conn.audioPlayer.subscribed) {
-        conn.sendAudioUnsubscribe();
-      }
-    }
-  });
+    },
+  );
 
   const resolvedFontWithFallback = () => {
     const rf = resolvedFont();
@@ -3539,28 +3572,30 @@ function WorkspaceScreen(props: {
 
   // Overlays portal to <body> (Overlay.tsx) to escape <main>'s keyboard-pin
   // transform; give them the font they used to inherit from <main>.
-  createEffect(() => {
-    document.body.style.fontFamily = resolvedFontWithFallback();
+  createEffect(resolvedFontWithFallback, (family) => {
+    document.body.style.fontFamily = family;
   });
 
-  onMount(loadServerFonts);
+  onSettled(loadServerFonts);
 
   let lru: SessionId[] = [];
 
-  createEffect(() => {
-    const fid = wsState().focusedSessionId;
-    if (!fid) return;
-    lru = [fid, ...lru.filter((id) => id !== fid)];
-  });
+  createEffect(
+    () => wsState().focusedSessionId,
+    (fid) => {
+      if (!fid) return;
+      lru = [fid, ...lru.filter((id) => id !== fid)];
+    },
+  );
 
-  createEffect(() => {
-    if (activeLayout()) return;
+  createEffect(activeLayout, (current) => {
+    if (current) return;
     setLayoutAssignments(null);
     setAssignmentsResolved(true);
   });
 
   // Visibility management
-  createEffect(() => {
+  createTrackedEffect(() => {
     const al = activeLayout();
     const ov = overlay();
     if (al && ov !== "expose") return;
@@ -3587,10 +3622,12 @@ function WorkspaceScreen(props: {
   });
 
   // Auth error — trigger if any connection has an auth error.
-  createEffect(() => {
-    const conns = allConnections();
-    if (conns.some((c) => c.error === "auth")) props.onAuthError();
-  });
+  createEffect(
+    () => allConnections().some((c) => c.error === "auth"),
+    (rejected) => {
+      if (rejected) props.onAuthError();
+    },
+  );
 
   // Worst status across all connections.
   const connectionStatus = () => {
@@ -3614,7 +3651,7 @@ function WorkspaceScreen(props: {
   const [remotesAutoOpen, setRemotesAutoOpen] = createSignal<
     "pending" | "open" | "done"
   >("pending");
-  createEffect(() => {
+  createTrackedEffect(() => {
     const status = connectionStatus();
     const phase = remotesAutoOpen();
     if (status === "connected") {
@@ -3643,16 +3680,15 @@ function WorkspaceScreen(props: {
 
   // The document canvas and installed-app status bar are outside this
   // component's painted workspace, but must change with the selected palette.
-  createEffect(() => {
-    applySystemChrome(palette());
+  createEffect(palette, (current) => {
+    applySystemChrome(current);
   });
 
   // Uniform themed scrollbars: a single global rule covering every scrollable
   // element, so nothing falls back to the chunky native bar (containers that
   // forget to spread scrollbarStyle, CodeMirror, xterm, …). Recoloured with the
   // palette.
-  createEffect(() => {
-    const t = theme();
+  createEffect(theme, (t) => {
     const id = "yas-scrollbars";
     let el = document.getElementById(id) as HTMLStyleElement | null;
     if (!el) {
@@ -3679,12 +3715,12 @@ function WorkspaceScreen(props: {
   });
   onCleanup(() => document.getElementById("yas-scrollbars")?.remove());
 
-  onMount(() => {
+  onSettled(() => {
     document.documentElement.style.fontFamily = "system-ui, sans-serif";
   });
 
   // Title
-  createEffect(() => {
+  createTrackedEffect(() => {
     const host = yasHost();
     const parts: string[] = [];
     // In a layout, the workspace's focusedSessionId can be resurrected by
@@ -3754,7 +3790,7 @@ function WorkspaceScreen(props: {
   // Skip when a layout is active — LayoutContainer manages its own DOM
   // focus per-pane. Running here would always focus the first canvas in DOM
   // order (pane 1) because document.querySelector returns the first match.
-  createEffect(() => {
+  createTrackedEffect(() => {
     if (overlay()) return; // overlay is open, skip
     if (activeLayout()) return; // the layout manages its own focus
     const sid = mainViewSessionId();
@@ -4005,11 +4041,9 @@ function WorkspaceScreen(props: {
     const input = automaticKeyboardInput;
     automaticKeyboardInput = null;
     if (!input) return;
-    batch(() => {
-      setKeyboardWanted(false);
-      keyboardFocus.cancel();
-      if (document.activeElement === input) input.blur();
-    });
+    setKeyboardWanted(false);
+    keyboardFocus.cancel();
+    if (document.activeElement === input) input.blur();
   }
 
   let focusBySessionFn: ((sessionId: SessionId) => void) | null = null;
@@ -4165,7 +4199,7 @@ function WorkspaceScreen(props: {
   const initialSurfaceCataloguesComplete = new Set<string>();
   const knownTopLevelSurfacePlacementKeys = new Set<string>();
   const deferredRestoredSurfacePlacements = new Set<string>();
-  createEffect(() => {
+  createTrackedEffect(() => {
     const current = surfaces();
     const restoredAssignmentsResolved = assignmentsResolved();
     const readyConnections = readyConnIds();
@@ -4261,8 +4295,8 @@ function WorkspaceScreen(props: {
   // `inLayout() && activeLayout()`). Whenever we're not in a layout, clear them so a
   // dangling reference to a disposed container can never be called — covers
   // every teardown path (open-tile, clear-layout, multi→single collapse).
-  createEffect(() => {
-    if (!inLayout()) clearLayoutControlFns();
+  createEffect(inLayout, (active) => {
+    if (!active) clearLayoutControlFns();
   });
   const [layoutFocusedPaneId, setLayoutFocusedPaneId] = createSignal<
     string | null
@@ -4273,6 +4307,13 @@ function WorkspaceScreen(props: {
   const activePaneId = createMemo(() =>
     activeLayout() ? layoutFocusedPaneId() : null,
   );
+
+  // Reading the current assignment requires the layout focus signals above.
+  createEffect(focusedPaneAnchor, (a) => {
+    if (!a) return;
+    const k = anchorKey(a);
+    setLastAnchor((prev) => (anchorKey(prev) === k ? prev : a));
+  });
 
   /** Resolve the surface occupying the layout's focused pane (if any). */
   const layoutFocusedSurface = createMemo(() => {
@@ -4300,74 +4341,68 @@ function WorkspaceScreen(props: {
    * object only through that unresolved turn (or a transient catalogue gap),
    * while still clearing immediately for an explicitly focused terminal,
    * tile, web view, or empty pane. */
-  const statusFocusedSurface = createMemo<YasSurface | null>((previous) => {
-    const live = surfaces();
-    if (inLayout()) {
-      const paneId = activePaneId();
-      const assignments = layoutAssignments();
-      if (!paneId || !assignments) return previous;
-      const parsed = parseSurfaceAssignment(
-        assignments.assignments[paneId] ?? null,
-      );
-      if (!parsed) return null;
+  const statusFocusedSurface = createMemo<YasSurface | null>(
+    (previous = null) => {
+      const live = surfaces();
+      if (inLayout()) {
+        const paneId = activePaneId();
+        const assignments = layoutAssignments();
+        if (!paneId || !assignments) return previous;
+        const parsed = parseSurfaceAssignment(
+          assignments.assignments[paneId] ?? null,
+        );
+        if (!parsed) return null;
+        return (
+          live.find(
+            (surface) =>
+              surface.surfaceId === parsed.surfaceId &&
+              surface.connectionId === parsed.connectionId,
+          ) ??
+          (previous?.surfaceId === parsed.surfaceId &&
+          previous.connectionId === parsed.connectionId
+            ? previous
+            : null)
+        );
+      }
+
+      const surfaceId = focusedSurfaceId();
+      if (surfaceId == null) return null;
+      const connectionId = focusedSurfaceConnId();
       return (
         live.find(
           (surface) =>
-            surface.surfaceId === parsed.surfaceId &&
-            surface.connectionId === parsed.connectionId,
+            surface.surfaceId === surfaceId &&
+            (connectionId == null || surface.connectionId === connectionId),
         ) ??
-        (previous?.surfaceId === parsed.surfaceId &&
-        previous.connectionId === parsed.connectionId
+        (previous?.surfaceId === surfaceId &&
+        (connectionId == null || previous.connectionId === connectionId)
           ? previous
           : null)
       );
-    }
+    },
+  );
 
-    const surfaceId = focusedSurfaceId();
-    if (surfaceId == null) return null;
-    const connectionId = focusedSurfaceConnId();
-    return (
-      live.find(
-        (surface) =>
-          surface.surfaceId === surfaceId &&
-          (connectionId == null || surface.connectionId === connectionId),
-      ) ??
-      (previous?.surfaceId === surfaceId &&
-      (connectionId == null || previous.connectionId === connectionId)
-        ? previous
-        : null)
-    );
-  }, null);
-
-  /**
-   * Retire the badge's entries: the surface the viewer is now looking at has
-   * answered its own request, and one that has gone away can no longer make it.
-   *
-   * Lives down here rather than beside `pendingAttention` because it reads
-   * `inLayout` and `layoutFocusedSurface`, and a memo declared above them runs its
-   * body inside their temporal dead zone at setup — an eager
-   * `Cannot access 'inLayout' before initialization` that takes the whole workspace
-   * down to the error screen, with nothing in tsc or the unit tests to catch it.
-   * The same hazard is called out on `parkedSessionId` above.
-   */
-  const frontSurfaceAssignment = createMemo(() => {
-    if (inLayout()) {
-      const f = layoutFocusedSurface();
-      return f ? surfaceAssignment(f.connectionId, f.surfaceId) : null;
-    }
-    const sid = focusedSurfaceId();
-    const connId = focusedSurfaceConnId();
-    return sid != null && connId != null
-      ? surfaceAssignment(connId, sid)
-      : null;
-  });
-  createEffect(() => {
-    const front = frontSurfaceAssignment();
-    const live = new Set(
-      surfaces().map((s) => surfaceAssignment(s.connectionId, s.surfaceId)),
-    );
+  // The core retains terminal focus even under another view. Use the
+  // actual pane assignment, accounting for parked terminals and tiles.
+  const frontAssignment = createMemo(() =>
+    inLayout() && !layoutFocusedPaneId() ? null : focusedAssignment(),
+  );
+  const terminalAttentionCount = createMemo(
+    () =>
+      [...pendingAttention()].filter((id) => !isSurfaceAssignment(id)).length,
+  );
+  createTrackedEffect(() => {
+    const front = frontAssignment();
+    const windows = surfaces();
+    const terminals = sessions();
     setPendingAttention((prev) =>
-      settleAttention(prev, front, (a) => live.has(a)),
+      settleAttention(prev, front, (a) =>
+        isSurfaceAssignment(a)
+          ? windows.some(
+              (s) => surfaceAssignment(s.connectionId, s.surfaceId) === a,
+            )
+          : terminals.some((s) => s.id === a && s.state !== "closed"),
+      ),
     );
   });
 
@@ -4399,8 +4434,8 @@ function WorkspaceScreen(props: {
    *  entering a layout never placed the focused surface in a pane, it simply stopped
    *  rendering it. Leaving the slot set handed every consumer of "is a surface
    *  focused" the wrong answer. */
-  createEffect(() => {
-    if (inLayout()) focusSurfaceById(null);
+  createEffect(inLayout, (active) => {
+    if (active) focusSurfaceById(null);
   });
 
   function switchSession(sessionId: SessionId) {
@@ -4503,47 +4538,9 @@ function WorkspaceScreen(props: {
     if (target) selectSurface(target.surfaceId, target.connectionId, true);
   }
 
-  /**
-   * A Wayland client asked for its own toplevel (xdg_activation_v1 — an
-   * Electron app reacting to a notification click). It is answered with a
-   * highlight where the surface already is, and nothing else: the view is the
-   * user's, and an app that wants it can only ask to be looked at.
-   *
-   * Raising instead is what made the dock unusable next to a talkative client.
-   * Tokens are cheap and their delivery unacknowledged, so a client repeats the
-   * request several times a second, and each repeat landed after whatever the
-   * user had just picked — their choice appearing for an instant and being
-   * dragged back off, with repeated clicking working only when one fell in a
-   * gap. Under a layout it was worse: each repeat re-focused a pane out from
-   * under them. See ./surfaceAttention.ts.
-   */
-  function activateSurface(surfaceId: SurfaceId, connectionId: ConnectionId) {
-    // Already on top: the user is looking straight at it, so lighting it up
-    // would be noise rather than news.
-    //
-    // "On top" is a different slot in each mode: focusedSurfaceId is the
-    // single-view main view, which is left null under a layout, so testing only
-    // that would leave this dead in a layout. There the equivalent question is
-    // whether the surface already occupies the focused pane.
-    if (inLayout()) {
-      const focused = layoutFocusedSurface();
-      if (
-        focused?.surfaceId === surfaceId &&
-        focused?.connectionId === connectionId
-      ) {
-        return;
-      }
-    } else if (
-      focusedSurfaceId() === surfaceId &&
-      focusedSurfaceConnId() === connectionId
-    ) {
-      return;
-    }
-    // Already marked: a repeat is the same request arriving again, and adding it
-    // twice would say nothing new. Returning `prev` keeps it out of the render.
-    const target = surfaceAssignment(connectionId, surfaceId);
+  function markAttention(target: string, requested: boolean) {
     setPendingAttention((prev) =>
-      prev.has(target) ? prev : new Set(prev).add(target),
+      updateAttention(prev, target, requested && frontAssignment() !== target),
     );
   }
 
@@ -4979,7 +4976,7 @@ function WorkspaceScreen(props: {
       })
       .catch(() => {});
   };
-  onMount(() => {
+  onSettled(() => {
     // Paused while the document is hidden — a background tab has nothing to
     // reveal; becoming visible polls immediately and resumes the interval.
     let timer: ReturnType<typeof setInterval> | null = null;
@@ -4999,20 +4996,23 @@ function WorkspaceScreen(props: {
     };
     if (document.visibilityState !== "hidden") start();
     document.addEventListener("visibilitychange", onVisibility);
-    onCleanup(() => {
+    return () => {
       stop();
       document.removeEventListener("visibilitychange", onVisibility);
-    });
+    };
   });
 
   // Set font defaults on connection
-  createEffect(() => {
-    const conn = workspace.getConnection(activeConnectionId());
-    if (!conn) return;
-    const dpr = window.devicePixelRatio || 1;
-    conn.setFontSize(fontSize() * dpr);
-    conn.setFontFamily(resolvedFontWithFallback());
-  });
+  createEffect(
+    () =>
+      [activeConnectionId(), fontSize(), resolvedFontWithFallback()] as const,
+    ([id, size, family]) => {
+      const conn = workspace.getConnection(id);
+      if (!conn) return;
+      conn.setFontSize(size * (window.devicePixelRatio || 1));
+      conn.setFontFamily(family);
+    },
+  );
 
   // Durable ephemeral-session → PTY identities. They let a pane remain
   // serializable across the short connection-removal window before its
@@ -5120,16 +5120,15 @@ function WorkspaceScreen(props: {
   // The controller keeps `restoring` asserted after attach. Release it only
   // once the layout and the single-pane main ref have completed their first remote
   // resolution pass; unresolved refs are already retained in the snapshot.
-  createEffect(() => {
-    const binding = props.workspaceSession;
-    if (
-      binding?.restoring() &&
-      assignmentsResolved() &&
-      mainRestoreResolved()
-    ) {
-      binding.finishRestoring();
-    }
-  });
+  createEffect(
+    () =>
+      assignmentsResolved() && mainRestoreResolved()
+        ? props.workspaceSession
+        : null,
+    (binding) => {
+      if (binding && untrack(binding.restoring)) binding.finishRestoring();
+    },
+  );
 
   // Persist one debounced, field-semantic workspace patch after the UI settles.
   // Name and activeRemotes are deliberately absent, so concurrent CRUD and
@@ -5137,7 +5136,7 @@ function WorkspaceScreen(props: {
   let workspacePatchTimer: ReturnType<typeof setTimeout> | undefined;
   const workspacePatchSequencer = new WorkspaceSessionPatchSequencer();
   let latestWorkspacePatchTarget: WorkspaceSessionBinding | null = null;
-  let latestUiWorkspace = currentStoredWorkspace();
+  let latestUiWorkspace = untrack(currentStoredWorkspace);
   // Hydration may complete before the persistence effect's first run. Seed
   // the queue from the saved document now, not from the first debounced edit:
   // otherwise that edit becomes the baseline and is never sent to the server.
@@ -5145,36 +5144,46 @@ function WorkspaceScreen(props: {
     props.workspaceSession ?? null,
     initialSessionWorkspace ?? latestUiWorkspace,
   );
-  createEffect(() => {
-    const binding = props.workspaceSession;
-    const restoring = binding?.restoring() ?? true;
-    const next = currentStoredWorkspace();
-    latestWorkspacePatchTarget = binding ?? null;
-    latestUiWorkspace = next;
-    clearTimeout(workspacePatchTimer);
-    workspacePatchTimer = undefined;
-    if (!binding) {
-      const layout = activeLayout();
-      if (layout) {
-        saveActiveLayoutState(
-          layout,
-          next.assignments,
-          next.focusedPaneId,
-          next.parkedPlacements,
-        );
-      }
-      workspacePatchSequencer.reset(null, next);
-      return;
-    }
-    if (restoring) {
-      workspacePatchSequencer.stage(binding, binding.current().workspace, next);
-      return;
-    }
-    workspacePatchTimer = setTimeout(() => {
+  createEffect(
+    () => {
+      const binding = props.workspaceSession;
+      const previous = binding?.restoring()
+        ? binding.current().workspace
+        : null;
+      return {
+        binding,
+        previous,
+        next: currentStoredWorkspace(),
+        layout: activeLayout(),
+      };
+    },
+    ({ binding, previous, next, layout }) => {
+      latestWorkspacePatchTarget = binding ?? null;
+      latestUiWorkspace = next;
+      clearTimeout(workspacePatchTimer);
       workspacePatchTimer = undefined;
-      workspacePatchSequencer.submit(binding, next);
-    }, WORKSPACE_SESSION_PATCH_DEBOUNCE_MS);
-  });
+      if (!binding) {
+        if (layout) {
+          saveActiveLayoutState(
+            layout,
+            next.assignments,
+            next.focusedPaneId,
+            next.parkedPlacements,
+          );
+        }
+        workspacePatchSequencer.reset(null, next);
+        return;
+      }
+      if (previous) {
+        workspacePatchSequencer.stage(binding, previous, next);
+        return;
+      }
+      workspacePatchTimer = setTimeout(() => {
+        workspacePatchTimer = undefined;
+        workspacePatchSequencer.submit(binding, next);
+      }, WORKSPACE_SESSION_PATCH_DEBOUNCE_MS);
+    },
+  );
   const flushWorkspacePatch = () => {
     clearTimeout(workspacePatchTimer);
     workspacePatchTimer = undefined;
@@ -5185,15 +5194,20 @@ function WorkspaceScreen(props: {
       );
     }
   };
+  const flushBeforePageHide = () => {
+    // Commit any edits queued in this turn before reading the layout snapshot.
+    flush();
+    flushWorkspacePatch();
+  };
   const flushHiddenWorkspace = () => {
-    if (document.visibilityState === "hidden") flushWorkspacePatch();
+    if (document.visibilityState === "hidden") flushBeforePageHide();
   };
   // A browser refresh does not dispose Solid owners. Send the latest edit
   // before the page goes away rather than relying on the debounce or cleanup.
-  window.addEventListener("pagehide", flushWorkspacePatch);
+  window.addEventListener("pagehide", flushBeforePageHide);
   document.addEventListener("visibilitychange", flushHiddenWorkspace);
   onCleanup(() => {
-    window.removeEventListener("pagehide", flushWorkspacePatch);
+    window.removeEventListener("pagehide", flushBeforePageHide);
     document.removeEventListener("visibilitychange", flushHiddenWorkspace);
     flushWorkspacePatch();
     workspacePatchSequencer.finishAfterDrain();
@@ -5210,18 +5224,26 @@ function WorkspaceScreen(props: {
 
   // Surface timing samples exist solely for the debug pane. Avoid creating
   // and correlating one record per video frame while it is closed.
-  createEffect(() => workspace.setSurfaceDiagnosticsEnabled(debugPanel()));
+  createEffect(debugPanel, (enabled) =>
+    workspace.setSurfaceDiagnosticsEnabled(enabled),
+  );
 
   // Periodically bump a counter while the debug panel is open so that
   // debugStats (which reads from non-reactive Maps) gets re-sampled.
   const [debugTick, setDebugTick] = createSignal(0);
-  createEffect(() => {
-    if (!debugPanel()) return;
+  const debugStats = () => {
+    debugTick();
+    return workspace.getConnectionDebugStats(
+      activeConnectionId(),
+      wsState().focusedSessionId,
+    );
+  };
+  createEffect(debugPanel, (enabled) => {
+    if (!enabled) return;
     const id = setInterval(() => setDebugTick((n) => n + 1), 1000);
-    onCleanup(() => clearInterval(id));
+    return () => clearInterval(id);
   });
 
-  const theme = () => themeFor(palette());
   const chromeScale = () => uiScale(fontSize());
   const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? "Cmd" : "Ctrl";
   // Intent alone isn't enough for the key line: it must vanish the moment the
@@ -5234,13 +5256,11 @@ function WorkspaceScreen(props: {
   );
 
   let keyboardFallback!: HTMLElement;
-  onMount(() => {
-    onCleanup(
-      restoreWorkspaceFocusOnWake(
-        keyboardFallback,
-        focusedKeyboardInput,
-        () => !overlayOwnsKeyboard(),
-      ),
+  onSettled(() => {
+    return restoreWorkspaceFocusOnWake(
+      keyboardFallback,
+      focusedKeyboardInput,
+      () => !overlayOwnsKeyboard(),
     );
   });
 
@@ -5255,7 +5275,7 @@ function WorkspaceScreen(props: {
     >
       <main
         ref={keyboardFallback}
-        tabIndex={-1}
+        tabindex={-1}
         data-yas-keyboard-fallback
         style={{
           ...layout.workspace,
@@ -5538,6 +5558,10 @@ function WorkspaceScreen(props: {
                                           bindTerminalLinks(s);
                                         }}
                                       />
+                                      <TerminalProgress
+                                        progress={focusedSession()?.progress}
+                                        theme={theme()}
+                                      />
                                     </TerminalDropTarget>
                                     <Show
                                       when={
@@ -5698,11 +5722,7 @@ function WorkspaceScreen(props: {
                     )}
                     hasAttention={hasAttention}
                     manageVisibility={overlay() !== "expose"}
-                    extraVisibleSessions={
-                      previewPanelVisible()
-                        ? watchedPreviewSessions().map((s) => s.id)
-                        : []
-                    }
+                    extraVisibleSessions={visiblePreviewIds()}
                     onAssignmentsChange={setLayoutAssignments}
                     storedParkedPlacements={parkedPlacements()}
                     onParkedPlacementsChange={setParkedPlacements}
@@ -5743,8 +5763,7 @@ function WorkspaceScreen(props: {
                     }}
                     onAddFloatingWindow={(fn) => {
                       addFloatingWindowFn = fn;
-                      const layout = activeLayout();
-                      if (layout) {
+                      if (untrack(activeLayout)) {
                         for (const assignment of [
                           ...pendingFloatingPlacements,
                         ]) {
@@ -6154,7 +6173,7 @@ function WorkspaceScreen(props: {
                 const a = s.fileAssignment(relPath);
                 if (a) openTile(a);
               }}
-              symbolSearchWarm={() => activeSession()?.ensureLsp()}
+              symbolSearchWarm={activeSession()?.ensureLsp}
               symbolSearchGeneration={() => {
                 const s = activeSession();
                 // The handle signal catches the initial async attachment;
@@ -6431,7 +6450,8 @@ function WorkspaceScreen(props: {
             activities={activities()}
             sessions={sessions()}
             surfaceCount={surfaces().length}
-            attentionCount={pendingAttention().size}
+            attentionCount={pendingAttention().size - terminalAttentionCount()}
+            terminalAttentionCount={terminalAttentionCount()}
             // Displayed panes plus docked tabs: backgroundTiles already
             // excludes whatever a pane (or the single-view slot) displays, so
             // the two never double count — and a parked editor still shows
@@ -6490,13 +6510,7 @@ function WorkspaceScreen(props: {
             leftDockOpen={leftDockOpen()}
             onToggleLeftDock={toggleLeftDock}
             webPane={focusedWebPane()}
-            debugStats={
-              (debugTick(),
-              workspace.getConnectionDebugStats(
-                activeConnectionId(),
-                wsState().focusedSessionId,
-              ))
-            }
+            debugStats={debugStats()}
             timeline={timeline}
             net={net}
             onSwitcher={() => toggleOverlay("expose")}
@@ -6522,6 +6536,9 @@ function WorkspaceScreen(props: {
                 focusedConnectionId={
                   focusedSurfaceConnId() ?? activeConnectionId()
                 }
+                focusedAssignment={frontAssignment()}
+                isTerminalVisible={isTerminalVisible}
+                onFocusTerminal={switchSession}
                 onRaisePlayer={raiseMediaPlayer}
               />
             )}
@@ -6787,10 +6804,11 @@ function PreviewPanel(props: {
           }}
         >
           {props.backgroundEditors}
-          <Index each={resources().sessions}>
+          <For keyed={false} each={resources().sessions}>
             {(s) => (
               <SessionThumbnail
                 session={s()}
+                attention={props.hasAttention(s().id)}
                 connectionLabel={props.connectionLabels?.get(s().connectionId)}
                 theme={props.theme}
                 scale={props.scale}
@@ -6802,8 +6820,8 @@ function PreviewPanel(props: {
                 onClose={() => props.onCloseSession(s().id)}
               />
             )}
-          </Index>
-          <Index each={resources().surfaces}>
+          </For>
+          <For keyed={false} each={resources().surfaces}>
             {(s) => (
               <SurfaceThumbnail
                 surface={s()}
@@ -6827,7 +6845,7 @@ function PreviewPanel(props: {
                 }
               />
             )}
-          </Index>
+          </For>
           <Show when={resources().muster.length > 0}>
             <div
               data-yas-muster-preview=""
@@ -6839,7 +6857,7 @@ function PreviewPanel(props: {
               <TapButton
                 type="button"
                 data-yas-muster-toggle=""
-                aria-expanded={props.musterExpanded}
+                aria-expanded={props.musterExpanded ? "true" : "false"}
                 aria-controls="yas-muster-preview-body"
                 onClick={props.onToggleMuster}
                 style={mergeStyle(ui.btn, {
@@ -6868,7 +6886,7 @@ function PreviewPanel(props: {
                 hidden={!props.musterExpanded}
               >
                 <Show when={props.musterExpanded}>
-                  <Index each={resources().muster}>
+                  <For keyed={false} each={resources().muster}>
                     {(instance) => (
                       <section
                         data-yas-muster-instance={
@@ -6879,10 +6897,14 @@ function PreviewPanel(props: {
                         <TapButton
                           type="button"
                           data-yas-muster-stack-toggle=""
-                          aria-expanded={musterStackExpanded(
-                            instance().connectionId,
-                            instance().instance,
-                          )}
+                          aria-expanded={
+                            musterStackExpanded(
+                              instance().connectionId,
+                              instance().instance,
+                            )
+                              ? "true"
+                              : "false"
+                          }
                           onClick={() =>
                             props.onToggleMusterStack(
                               musterStackKey(
@@ -6945,7 +6967,7 @@ function PreviewPanel(props: {
                                 "border-left": `1px solid ${props.theme.subtleBorder}`,
                               }}
                             >
-                              <Index each={instance().units}>
+                              <For keyed={false} each={instance().units}>
                                 {(unit) => (
                                   <section data-yas-muster-unit={unit().name}>
                                     <div
@@ -6968,7 +6990,7 @@ function PreviewPanel(props: {
                                         "border-left": `1px solid ${props.theme.subtleBorder}`,
                                       }}
                                     >
-                                      <Index each={unit().runs}>
+                                      <For keyed={false} each={unit().runs}>
                                         {(run) => (
                                           <div
                                             data-yas-muster-terminal={
@@ -7022,6 +7044,9 @@ function PreviewPanel(props: {
                                             <Show when={run().showTerminal}>
                                               <SessionThumbnail
                                                 session={run().session}
+                                                attention={props.hasAttention(
+                                                  run().session.id,
+                                                )}
                                                 titlePrefix={
                                                   run().isSequence
                                                     ? `#${run().label}`
@@ -7060,7 +7085,10 @@ function PreviewPanel(props: {
                                                   "border-left": `1px solid ${props.theme.subtleBorder}`,
                                                 }}
                                               >
-                                                <Index each={run().surfaces}>
+                                                <For
+                                                  keyed={false}
+                                                  each={run().surfaces}
+                                                >
                                                   {(s) => (
                                                     <SurfaceThumbnail
                                                       surface={s()}
@@ -7104,22 +7132,22 @@ function PreviewPanel(props: {
                                                       }
                                                     />
                                                   )}
-                                                </Index>
+                                                </For>
                                               </div>
                                             </Show>
                                           </div>
                                         )}
-                                      </Index>
+                                      </For>
                                     </div>
                                   </section>
                                 )}
-                              </Index>
+                              </For>
                             </div>
                           </Show>
                         </div>
                       </section>
                     )}
-                  </Index>
+                  </For>
                 </Show>
               </div>
             </div>
@@ -7156,7 +7184,7 @@ function Thumbnail(props: {
   closeTitle: string;
   /** Extra header-bar background (e.g. for focused highlight). */
   headerBg?: string;
-  /** Pulse the header: this card's content asked to come forward. */
+  /** Highlight the header until the user visits this card. */
   attention?: boolean;
   /** Inline elements rendered inside the header button. */
   header: () => any;
@@ -7170,21 +7198,20 @@ function Thumbnail(props: {
   const assignment = createMemo(() => props.assignment);
   const [hover, setHover] = createSignal(false);
   const [swipeX, setSwipeX] = createSignal(0);
-  const [swiping, setSwiping] = createSignal(false);
   const [dismissed, setDismissed] = createSignal(false);
   let touchStartX = 0;
   let touchStartY = 0;
-  let locked = false;
+  // Touch events can arrive together before Solid commits a render. Keep
+  // recognition synchronous. Null is undecided, zero yields to drag/scroll.
+  let swipeDistance: number | null = null;
+  const swiping = () => !dismissed() && swipeX() > 0;
   let swipeThreshold = SWIPE_THRESHOLD;
 
-  // <Index> reuses this component instance when the list shifts, so stale
-  // dismiss state from the previous occupant would hide the new card.
-  createEffect(() => {
-    assignment(); // track the occupant, not same-occupant record refreshes
+  // The unkeyed list reuses cards when assignments shift.
+  createEffect(assignment, () => {
     setDismissed(false);
     setSwipeX(0);
-    setSwiping(false);
-    locked = false;
+    swipeDistance = null;
     swipeThreshold = SWIPE_THRESHOLD;
   });
 
@@ -7192,8 +7219,7 @@ function Thumbnail(props: {
     const t = e.touches[0];
     touchStartX = t.clientX;
     touchStartY = t.clientY;
-    locked = false;
-    setSwiping(false);
+    swipeDistance = null;
     setSwipeX(0);
     // Narrow cards (small side panel) need a smaller threshold so the swipe
     // does not have to cross the whole panel width.
@@ -7209,31 +7235,23 @@ function Thumbnail(props: {
     const t = e.touches[0];
     const dx = t.clientX - touchStartX;
     const dy = t.clientY - touchStartY;
-    if (!locked) {
+    if (swipeDistance === null) {
       if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
-      locked = true;
+      swipeDistance = 0;
       // Only a rightward, horizontal-dominant swipe dismisses. A leftward
       // one is the touch-drag bridge's gesture (see onPointerDown), and a
       // vertical one is the list's scroll: neither is claimed here.
       if (dx <= 0 || dx < Math.abs(dy) * SWIPE_RATIO) return;
-      setSwiping(true);
-    }
-    if (!swiping()) return;
+    } else if (swipeDistance === 0) return;
     e.preventDefault();
-    if (dx <= 0) {
-      // Reversed through the origin: the gesture is now a leftward drag,
-      // which the touch-drag bridge claims. Hand the card back to rest and
-      // stay out of the way for the rest of the gesture.
-      setSwiping(false);
-      setSwipeX(0);
-      return;
-    }
-    setSwipeX(dx);
+    // Reversing through the origin yields the rest of the gesture to drag.
+    swipeDistance = Math.max(0, dx);
+    setSwipeX(swipeDistance);
   }
 
   function finishSwipe(e: TouchEvent) {
-    const completed = swiping() && swipeX() >= swipeThreshold;
-    setSwiping(false);
+    const completed = swipeDistance !== null && swipeDistance >= swipeThreshold;
+    swipeDistance = 0;
     if (completed) {
       // Cancel the synthetic click that follows a swipe so it cannot also
       // trigger the card's own close/focus buttons (or another card's).
@@ -7252,8 +7270,8 @@ function Thumbnail(props: {
   }
 
   function cancelSwipe() {
+    swipeDistance = 0;
     setSwipeX(0);
-    setSwiping(false);
   }
 
   return (
@@ -7263,7 +7281,7 @@ function Thumbnail(props: {
     // The pointer bridge handles touch and iPad mouse/trackpad input.
     <div
       data-yas-preview-assignment={props.assignment}
-      draggable={true}
+      draggable="true"
       onDragStart={(e) => startTileDrag(e, props.assignment)}
       // For touch, a leftward swipe starts the drag —
       // the one horizontal gesture the swipe-to-dismiss below does not claim
@@ -7377,6 +7395,7 @@ function Thumbnail(props: {
 
 function SessionThumbnail(props: {
   session: YasSession;
+  attention: boolean;
   titlePrefix?: string;
   connectionLabel?: string;
   theme: Theme;
@@ -7395,6 +7414,7 @@ function SessionThumbnail(props: {
       isMobileTouch={props.isMobileTouch}
       // A terminal's pane assignment is its bare session id.
       assignment={props.session.id}
+      attention={props.attention}
       onFocus={props.onFocus}
       onClose={props.onClose}
       closeTitle={t("workspace.closeTerminal")}
@@ -7418,6 +7438,11 @@ function SessionThumbnail(props: {
             {" \u203A "}
             {sessionName(props.session)}
           </span>
+          <TerminalBadge session={props.session} theme={props.theme} />
+          <TerminalProgress
+            progress={props.session.progress}
+            theme={props.theme}
+          />
           <Show when={props.session.state === "exited"}>
             <mark
               style={{

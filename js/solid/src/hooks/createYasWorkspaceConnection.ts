@@ -1,4 +1,4 @@
-import { onCleanup } from "solid-js";
+import { onSettled } from "solid-js";
 import type {
   YasTransport,
   YasWorkspace,
@@ -8,13 +8,15 @@ import type {
 
 /**
  * Manage a connection's lifecycle within a Solid component.
- * Adds the connection on creation and removes it on cleanup.
+ * Adds the connection after render and removes it on cleanup.
  */
 export function createYasWorkspaceConnection(
   workspace: YasWorkspace,
   connectionId: ConnectionId,
   transport: YasTransport | TransportConfig,
 ): void {
-  workspace.addConnection({ id: connectionId, transport });
-  onCleanup(() => workspace.removeConnection(connectionId));
+  onSettled(() => {
+    workspace.addConnection({ id: connectionId, transport });
+    return () => workspace.removeConnection(connectionId);
+  });
 }

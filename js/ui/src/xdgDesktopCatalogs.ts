@@ -68,7 +68,7 @@ export const XDG_DESKTOP_CATALOG_MAX_CONNECTIONS = 32;
 
 /** Bumped on every message from any supervisor. Readers touch it to become
  *  reactive, exactly as the file index's consumers touch its version. */
-const [version, setVersion] = createSignal(0);
+const [version, setVersion] = createSignal(0, { ownedWrite: true });
 const bump = () => setVersion((n) => n + 1);
 
 /** Detach before closing: a synchronous onClosed callback must never mistake

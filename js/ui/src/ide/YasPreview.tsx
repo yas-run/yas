@@ -21,11 +21,12 @@
  */
 
 import {
-  createEffect,
   createMemo,
   createSignal,
   onCleanup,
   Show,
+  createTrackedEffect,
+  createEffect,
 } from "solid-js";
 import type {
   YasWorkspace,
@@ -118,12 +119,12 @@ export function YasPreview(props: {
     path: props.path,
     onOpenTile: props.onOpenTile,
   };
-  createEffect(() => {
-    setActiveEditorFocused(
-      controller,
-      !props.preview && props.focused !== false,
-    );
-  });
+  createEffect(
+    () => !props.preview && props.focused !== false,
+    (focused) => {
+      setActiveEditorFocused(controller, focused);
+    },
+  );
   onCleanup(() => clearActiveEditor(controller));
 
   /** Fetch one path's bytes through a short-lived single-file sync.
@@ -147,7 +148,7 @@ export function YasPreview(props: {
   }
 
   // The file itself.
-  createEffect(() => {
+  createTrackedEffect(() => {
     const path = props.path;
     connGen();
     if (!connConnected()) return;
@@ -162,21 +163,18 @@ export function YasPreview(props: {
       }
       setBytes(data);
     })();
-    onCleanup(() => {
+    return () => {
       cancelled = true;
-    });
+    };
   });
 
   // Render, once bytes are in hand. Rendering is per-kind and each branch
   // resolves its own embedded assets.
-  createEffect(() => {
+  createTrackedEffect(() => {
     const data = bytes();
     const k = kind();
     if (!data || !k) return;
     let cancelled = false;
-    onCleanup(() => {
-      cancelled = true;
-    });
     void (async () => {
       revokeAll();
       if (k === "image" || k === "svg") {
@@ -196,6 +194,9 @@ export function YasPreview(props: {
         if (!cancelled) setHtml(rendered);
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   });
 
   /** Fetch every relative reference in `paths`, as blob URLs. */
@@ -303,37 +304,37 @@ export function YasPreview(props: {
 
   // Mermaid placeholders are part of the sanitized Markdown HTML. Render them
   // after Solid has installed that HTML in the live preview DOM.
-  createEffect(() => {
-    const renderedHtml = html();
-    const diagrams = markdownDiagrams();
-    const theme = props.theme;
-    if (kind() !== "markdown" || !renderedHtml || diagrams.size === 0) return;
+  createEffect(
+    () => [html(), markdownDiagrams(), props.theme, kind()] as const,
+    ([renderedHtml, diagrams, theme, format]) => {
+      if (format !== "markdown" || !renderedHtml || diagrams.size === 0) return;
 
-    let cancelled = false;
-    onCleanup(() => {
-      cancelled = true;
-    });
-    queueMicrotask(() => {
-      void (async () => {
-        for (const [id, source] of diagrams) {
-          if (cancelled) return;
-          const target = markdownRoot?.querySelector<HTMLElement>(`#${id}`);
-          if (!target) continue;
-          try {
-            const svg = await renderMermaid(`${id}-svg`, source, theme);
-            if (!cancelled) target.innerHTML = svg;
-          } catch (reason) {
+      let cancelled = false;
+      queueMicrotask(() => {
+        void (async () => {
+          for (const [id, source] of diagrams) {
             if (cancelled) return;
-            target.textContent = source;
-            target.setAttribute(
-              "title",
-              reason instanceof Error ? reason.message : String(reason),
-            );
+            const target = markdownRoot?.querySelector<HTMLElement>(`#${id}`);
+            if (!target) continue;
+            try {
+              const svg = await renderMermaid(`${id}-svg`, source, theme);
+              if (!cancelled) target.innerHTML = svg;
+            } catch (reason) {
+              if (cancelled) return;
+              target.textContent = source;
+              target.setAttribute(
+                "title",
+                reason instanceof Error ? reason.message : String(reason),
+              );
+            }
           }
-        }
-      })();
-    });
-  });
+        })();
+      });
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
 
   async function renderHtml(text: string): Promise<string> {
     // Parse rather than regex so attribute rewriting cannot be fooled by

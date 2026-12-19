@@ -1,7 +1,8 @@
 /** Navigation for the focused web pane, for the status bar (docs/design/net.md § Clean paths inside an iframe). */
 
 import { TapButton } from "./TapButton";
-import { Show, createSignal, type JSX } from "solid-js";
+import { Show, createSignal } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import type { WebPaneHandle } from "./WebPane";
 import { normalizeLocation, splitLocation, webLocationLabel } from "./preview";
 import { t, tp } from "./i18n";

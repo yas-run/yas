@@ -35,7 +35,9 @@ export const [searchBusy, setSearchBusy] = createSignal(false);
  * Hiding a pane you were merely looking at — because focus happened to be
  * in the editor — is the annoying case, and this is what distinguishes it.
  */
-export const [searchInputFocused, setSearchInputFocused] = createSignal(false);
+export const [searchInputFocused, setSearchInputFocused] = createSignal(false, {
+  ownedWrite: true,
+});
 
 /**
  * Identity of the search the current results came from — root, query and

@@ -1,11 +1,5 @@
 import { TapButton } from "./TapButton";
-import {
-  createSignal,
-  createEffect,
-  ErrorBoundary,
-  onCleanup,
-  Show,
-} from "solid-js";
+import { createSignal, Errored, onCleanup, Show, onSettled } from "solid-js";
 import {
   YAS_WEBSOCKET_SUBPROTOCOL,
   YasEdgeWebSocketTransport,
@@ -115,12 +109,12 @@ export function App(props: { wasm: YasWasmModule }) {
     discovery.abort();
   });
 
-  createEffect(() => {
+  onSettled(() => {
     const onHashChange = () => {
       setPassphrase(readPassphrase());
     };
     window.addEventListener("hashchange", onHashChange);
-    onCleanup(() => window.removeEventListener("hashchange", onHashChange));
+    return () => window.removeEventListener("hashchange", onHashChange);
   });
 
   function handleAuth(pass: string) {
@@ -143,7 +137,7 @@ export function App(props: { wasm: YasWasmModule }) {
   // page with the reason only in the console. Show it, and offer the one
   // action that reliably helps.
   return (
-    <ErrorBoundary fallback={(err: unknown) => <AppCrash err={err} />}>
+    <Errored fallback={(err) => <AppCrash err={err()} />}>
       <Show
         when={workspaceSessionDeviceError()}
         fallback={
@@ -173,7 +167,7 @@ export function App(props: { wasm: YasWasmModule }) {
       >
         {(error) => <AppCrash err={error()} />}
       </Show>
-    </ErrorBoundary>
+    </Errored>
   );
 }
 
@@ -267,33 +261,37 @@ function ConnectedApp(props: {
   onAuthError: () => void;
 }) {
   const [transport, setTransport] = createSignal<YasTransport>();
-  const useWebSocket = () =>
-    setTransport(new YasEdgeWebSocketTransport(edgeWsUrl(), props.passphrase));
-  if (props.edgeWebTransport) {
-    const preferred = new YasWebTransportTransport(
-      props.edgeWebTransport.url,
-      props.passphrase,
-      { serverCertificateHash: fetchEdgeCertificateHashes },
-    );
-    // Commit to one framing before mounting the workspace. Once the stream is
-    // open, auth verdicts and subsequent reconnects belong to this transport.
-    const select = (status: ConnectionStatus) => {
-      if (status === "authenticating") {
-        preferred.removeEventListener("statuschange", select);
-        setTransport(preferred);
-      } else if (status === "error") {
+  onSettled(() => {
+    const useWebSocket = () =>
+      setTransport(
+        new YasEdgeWebSocketTransport(edgeWsUrl(), props.passphrase),
+      );
+    if (props.edgeWebTransport) {
+      const preferred = new YasWebTransportTransport(
+        props.edgeWebTransport.url,
+        props.passphrase,
+        { serverCertificateHash: fetchEdgeCertificateHashes },
+      );
+      // Commit to one framing before mounting the workspace. Once the stream is
+      // open, auth verdicts and subsequent reconnects belong to this transport.
+      const select = (status: ConnectionStatus) => {
+        if (status === "authenticating") {
+          preferred.removeEventListener("statuschange", select);
+          setTransport(preferred);
+        } else if (status === "error") {
+          preferred.removeEventListener("statuschange", select);
+          preferred.close();
+          useWebSocket();
+        }
+      };
+      preferred.addEventListener("statuschange", select);
+      preferred.connect();
+      return () => {
         preferred.removeEventListener("statuschange", select);
         preferred.close();
-        useWebSocket();
-      }
-    };
-    preferred.addEventListener("statuschange", select);
-    onCleanup(() => {
-      preferred.removeEventListener("statuschange", select);
-      preferred.close();
-    });
-    preferred.connect();
-  } else useWebSocket();
+      };
+    } else useWebSocket();
+  });
   return (
     <Show when={transport()} fallback={<WorkspaceSessionDeviceLoading />}>
       {(selected) => (

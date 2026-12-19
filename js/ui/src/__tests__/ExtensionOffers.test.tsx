@@ -1,5 +1,5 @@
-import { render } from "solid-js/web";
-import { createSignal } from "solid-js";
+import { render } from "@solidjs/web";
+import { flush, createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PALETTES } from "@yas-run/core/palettes";
 import {
@@ -188,6 +188,7 @@ describe("connection-time extension offers", () => {
     await vi.waitFor(() => expect(button("Review")).toBeDefined());
     expect(root.textContent).toContain("1 update");
     button("Review").click();
+    flush();
     const update = root.querySelector('[data-extension="existing"]')!;
     expect(update.textContent).toContain("Update available");
     expect(
@@ -227,6 +228,7 @@ describe("connection-time extension offers", () => {
     const { root, button } = fixture().mount();
     await vi.waitFor(() => expect(button("Review")).toBeDefined());
     button("Review").click();
+    flush();
     const selectedNames = () =>
       Array.from(
         root.querySelectorAll<HTMLInputElement>(
@@ -262,6 +264,7 @@ describe("connection-time extension offers", () => {
     expect(all.indeterminate).toBe(true);
     all.checked = true;
     all.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
     expect(selectedNames()).toHaveLength(4);
   });
 
@@ -286,6 +289,7 @@ describe("connection-time extension offers", () => {
     expect(document.activeElement).toBe(input);
     expect(root.querySelector("[data-extension]")).toBeNull();
     button("Review").click();
+    flush();
     expect(
       Array.from(root.querySelectorAll("[data-extension]")).map((row) =>
         row.getAttribute("data-extension"),
@@ -320,6 +324,7 @@ describe("connection-time extension offers", () => {
     const first = mount();
     await vi.waitFor(() => expect(first.button("Dismiss")).toBeDefined());
     first.button("Dismiss").click();
+    flush();
     expect(first.root.textContent).toBe("");
     first.dispose();
     const second = mount();
@@ -332,6 +337,7 @@ describe("connection-time extension offers", () => {
     const third = mount();
     await vi.waitFor(() => expect(third.button("Review")).toBeDefined());
     third.button("Dismiss").click();
+    flush();
     third.dispose();
     manifest.extensions[0]!.blake3 = "02".repeat(32);
     const fourth = mount();
@@ -370,6 +376,7 @@ describe("connection-time extension offers", () => {
     const offer = mount();
     await vi.waitFor(() => expect(offer.button("Review")).toBeDefined());
     offer.button("Review").click();
+    flush();
     offer.root
       .querySelector<HTMLButtonElement>('[data-extension="ready"] button')!
       .click();

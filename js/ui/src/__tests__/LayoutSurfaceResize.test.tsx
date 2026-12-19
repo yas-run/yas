@@ -1,8 +1,8 @@
 import { PALETTES, type YasWorkspace } from "@yas-run/core";
 import type { LayoutSplit, WorkspaceLayout } from "@yas-run/core/layout";
 import { YasWorkspaceProvider } from "@yas-run/solid";
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LayoutContainer } from "../layout/LayoutContainer";
 import { surfaceWorkspaceRef } from "../layout/store";
@@ -147,6 +147,7 @@ it.each(["horizontal", "vertical", "workspace"] as const)(
           ),
         },
       });
+      flush();
       // Layout may finish after the reactive effects ran. Measure in the
       // next frame, without waiting for an observer or a window resize.
       box = new DOMRect(0, 0, width, 600);

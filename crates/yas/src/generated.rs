@@ -584,6 +584,7 @@ pub const WAIT: u16 = 0x0012;
 pub const COPY_RANGE: u16 = 0x0013;
 pub const CLOSE_VIEW: u16 = 0x0014;
 pub const SEARCH_CATALOG: u16 = 0x0015;
+pub const NOTIFICATION_ACTION: u16 = 0x0016;
 }
 pub mod event {
 pub const STATE: u16 = 0x0000;
@@ -617,6 +618,7 @@ pub const DEADLINE_CLEAR: u64 = 0;
 pub const DEADLINE_SET: u64 = 1;
 pub const SCROLL_ABSOLUTE: u64 = 0;
 pub const SCROLL_RELATIVE: u64 = 1;
+pub const SCROLL_PROMPT: u64 = 2;
 pub const SIGNAL_INTERRUPT: u64 = 0;
 pub const SIGNAL_TERMINATE: u64 = 1;
 pub const SIGNAL_KILL: u64 = 2;
@@ -691,6 +693,23 @@ pub const STATE_DEADLINE_SERVER_NS_EXTENSION: u64 = 5;
 pub const STATE_APP_HANDLE_EXTENSION: u64 = 6;
 pub const STATE_JOURNAL_CURSOR_EXTENSION: u64 = 7;
 pub const STATE_RESOURCE_TAG_EXTENSION: u64 = 8;
+pub const STATE_ATTENTION_REVISION_EXTENSION: u64 = 9;
+pub const STATE_PROGRESS_EXTENSION: u64 = 10;
+pub const STATE_BADGE_EXTENSION: u64 = 11;
+pub const STATE_NOTIFICATIONS_EXTENSION: u64 = 12;
+pub const MAX_BADGE_BYTES: u64 = 256;
+pub const MAX_NOTIFICATIONS: u64 = 4;
+pub const MAX_NOTIFICATION_TEXT_BYTES: u64 = 8192;
+pub const MAX_NOTIFICATION_BUTTONS: u64 = 8;
+pub const NOTIFICATION_FOCUS: u64 = 1;
+pub const NOTIFICATION_UNFOCUSED: u64 = 2;
+pub const NOTIFICATION_INVISIBLE: u64 = 4;
+pub const NOTIFICATION_DISMISS: u64 = 0;
+pub const NOTIFICATION_ACTIVATE: u64 = 1;
+pub const PROGRESS_NORMAL: u64 = 1;
+pub const PROGRESS_ERROR: u64 = 2;
+pub const PROGRESS_INDETERMINATE: u64 = 3;
+pub const PROGRESS_PAUSED: u64 = 4;
 pub const LAUNCH_DEADLINE_AFTER_NS_EXTENSION: u64 = 1;
 pub const LAUNCH_APP_HANDLE_EXTENSION: u64 = 2;
 pub const CREATE_INITIAL_VIEW_EXTENSION: u64 = 1;
@@ -792,6 +811,7 @@ super::OperationMetadata { name: "WAIT", class: 1, kind: 18, direction: 0, sensi
 super::OperationMetadata { name: "COPY_RANGE", class: 1, kind: 19, direction: 0, sensitive: 1, compression: 0, datagram: 0, layout: "terminal_handle:u64,generation:u32,representation:u8,reserved:[u8;3]=0,start_row:i64,start_col:u32,end_row:i64,end_col:u32,max_bytes:u32,initial_receive_credit:u64,Extensions; rows are inclusive oldest-retained coordinates with negative values relative to one-past-tail, end_col is exclusive; ResultPrefix + QueryBody" },
 super::OperationMetadata { name: "CLOSE_VIEW", class: 1, kind: 20, direction: 0, sensitive: 0, compression: 0, datagram: 0, layout: "view_id:u32; ResultPrefix" },
 super::OperationMetadata { name: "SEARCH_CATALOG", class: 1, kind: 21, direction: 0, sensitive: 1, compression: 0, datagram: 0, layout: "max_results:u32 in 1..=MAX_QUERY_RECORDS,query:string_u32 UTF-8 <= MAX_CATALOG_SEARCH_QUERY_BYTES,Extensions; server trims query and performs a case-insensitive regex search across every terminal title, visible grid, and scrollback; invalid or empty regex returns no entries; ResultPrefix + CatalogSearchResult" },
+super::OperationMetadata { name: "NOTIFICATION_ACTION", class: 1, kind: 22, direction: 0, sensitive: 1, compression: 0, datagram: 0, layout: "terminal_handle:u64,generation:u32,revision:u64,action:u8 (0 dismiss, 1 activate, 2..9 button); ResultPrefix" },
 super::OperationMetadata { name: "STATE", class: 0, kind: 0, direction: 1, sensitive: 1, compression: 0, datagram: 0, layout: "StateEvent<TerminalRecord>" },
 super::OperationMetadata { name: "STATE_ACK", class: 0, kind: 1, direction: 0, sensitive: 0, compression: 0, datagram: 0, layout: "StateAck" },
 super::OperationMetadata { name: "WRITE", class: 0, kind: 16, direction: 0, sensitive: 1, compression: 0, datagram: 0, layout: "terminal_handle:u64,data:remaining" },
@@ -857,6 +877,7 @@ super::ConstantMetadata { name: "DEADLINE_CLEAR", value: 0 },
 super::ConstantMetadata { name: "DEADLINE_SET", value: 1 },
 super::ConstantMetadata { name: "SCROLL_ABSOLUTE", value: 0 },
 super::ConstantMetadata { name: "SCROLL_RELATIVE", value: 1 },
+super::ConstantMetadata { name: "SCROLL_PROMPT", value: 2 },
 super::ConstantMetadata { name: "SIGNAL_INTERRUPT", value: 0 },
 super::ConstantMetadata { name: "SIGNAL_TERMINATE", value: 1 },
 super::ConstantMetadata { name: "SIGNAL_KILL", value: 2 },
@@ -931,6 +952,23 @@ super::ConstantMetadata { name: "STATE_DEADLINE_SERVER_NS_EXTENSION", value: 5 }
 super::ConstantMetadata { name: "STATE_APP_HANDLE_EXTENSION", value: 6 },
 super::ConstantMetadata { name: "STATE_JOURNAL_CURSOR_EXTENSION", value: 7 },
 super::ConstantMetadata { name: "STATE_RESOURCE_TAG_EXTENSION", value: 8 },
+super::ConstantMetadata { name: "STATE_ATTENTION_REVISION_EXTENSION", value: 9 },
+super::ConstantMetadata { name: "STATE_PROGRESS_EXTENSION", value: 10 },
+super::ConstantMetadata { name: "STATE_BADGE_EXTENSION", value: 11 },
+super::ConstantMetadata { name: "STATE_NOTIFICATIONS_EXTENSION", value: 12 },
+super::ConstantMetadata { name: "MAX_BADGE_BYTES", value: 256 },
+super::ConstantMetadata { name: "MAX_NOTIFICATIONS", value: 4 },
+super::ConstantMetadata { name: "MAX_NOTIFICATION_TEXT_BYTES", value: 8192 },
+super::ConstantMetadata { name: "MAX_NOTIFICATION_BUTTONS", value: 8 },
+super::ConstantMetadata { name: "NOTIFICATION_FOCUS", value: 1 },
+super::ConstantMetadata { name: "NOTIFICATION_UNFOCUSED", value: 2 },
+super::ConstantMetadata { name: "NOTIFICATION_INVISIBLE", value: 4 },
+super::ConstantMetadata { name: "NOTIFICATION_DISMISS", value: 0 },
+super::ConstantMetadata { name: "NOTIFICATION_ACTIVATE", value: 1 },
+super::ConstantMetadata { name: "PROGRESS_NORMAL", value: 1 },
+super::ConstantMetadata { name: "PROGRESS_ERROR", value: 2 },
+super::ConstantMetadata { name: "PROGRESS_INDETERMINATE", value: 3 },
+super::ConstantMetadata { name: "PROGRESS_PAUSED", value: 4 },
 super::ConstantMetadata { name: "LAUNCH_DEADLINE_AFTER_NS_EXTENSION", value: 1 },
 super::ConstantMetadata { name: "LAUNCH_APP_HANDLE_EXTENSION", value: 2 },
 super::ConstantMetadata { name: "CREATE_INITIAL_VIEW_EXTENSION", value: 1 },
@@ -4926,6 +4964,7 @@ GoldenVector { name: "yas.terminal.request.wait.header", hex: "10001200090100000
 GoldenVector { name: "yas.terminal.request.copy_range.header", hex: "100013000901000000" },
 GoldenVector { name: "yas.terminal.request.close_view.header", hex: "100014000101000000" },
 GoldenVector { name: "yas.terminal.request.search_catalog.header", hex: "100015000901000000" },
+GoldenVector { name: "yas.terminal.request.notification_action.header", hex: "100016000901000000" },
 GoldenVector { name: "yas.terminal.event.state.header", hex: "1000000008" },
 GoldenVector { name: "yas.terminal.event.state_ack.header", hex: "1000010000" },
 GoldenVector { name: "yas.terminal.event.write.header", hex: "1000100008" },
@@ -5141,6 +5180,7 @@ GoldenVector { name: "font.fetch.payload", hex: "0900000000000000aaaaaaaaaaaaaaa
 GoldenVector { name: "terminal.create.payload", hex: "18005000000000001111111111111111111111111111111137000000010101000200020000007368020000002d6c040000002f746d70020004004c414e4700010000004304005445524d01000000000000000000000000" },
 GoldenVector { name: "terminal.frame.byte_budget.payload", hex: "0100000002000000080017004f000100fe0e01000800000000000078000000" },
 GoldenVector { name: "terminal.close_view.payload", hex: "07000000" },
+GoldenVector { name: "terminal.notification_action.payload", hex: "2a0000000000000003000000050000000000000001" },
 GoldenVector { name: "terminal.query_inline.payload", hex: "000000000100000032000000010001000500000068656c6c6f030000000d0000000009000000000000000200000004000000080000000c00000000000000" },
 GoldenVector { name: "terminal.read.payload", hex: "0100000000000000020000000002000003000000000000001400000000100000002000000000000000000000" },
 GoldenVector { name: "terminal.search.payload", hex: "01000000000000000200000003000000000300000000000000040000000a00000003000000666f6f002000000000000000000000" },

@@ -461,7 +461,7 @@
         postPatch = setupBrowserPkgForDeps + ''
           cd js
         '';
-        hash = "sha256-nt/MZLOBYHUuhWUqsyAAw+Y0y+hMuu2r2L0SwurR6bw=";
+        hash = "sha256-Z75sBdk2JDx49bRMFylT0JXj0xQq+AnMnd2EHzUHyIc=";
       };
 
       webAppDist = pkgs.stdenv.mkDerivation {

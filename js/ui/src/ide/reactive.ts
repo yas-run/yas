@@ -6,7 +6,12 @@
  * into Solid — panels and tiles never wire mirror callbacks by hand.
  */
 
-import { createEffect, createSignal, onCleanup, type Accessor } from "solid-js";
+import {
+  createSignal,
+  onCleanup,
+  type Accessor,
+  createTrackedEffect,
+} from "solid-js";
 import type { ReactiveStore, YasWorkspaceSnapshot } from "@yas-run/core";
 
 /**
@@ -106,7 +111,7 @@ export function useOwnedHandle<H extends ReactiveStore>(
   const [retry, setRetry] = createSignal(0);
   let retries = 0;
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     retry();
     const pending = open();
     // Clear any prior handle/error before (re)opening so consumers never read
@@ -138,11 +143,11 @@ export function useOwnedHandle<H extends ReactiveStore>(
         }
         setError(e instanceof Error ? e.message : String(e));
       });
-    onCleanup(() => {
+    return () => {
       disposed = true;
       unsub();
       if (opened) teardown(opened);
-    });
+    };
   });
 
   return { handle, error, version };

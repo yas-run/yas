@@ -78,6 +78,7 @@ describe("device-local preference storage", () => {
     expect(editorPrefs.lineWrap()).toBe(true);
 
     storage.writeStorage(storage.EDITOR_WRAP_KEY, "0");
+    await Promise.resolve();
 
     expect(editorPrefs.lineWrap()).toBe(false);
   });

@@ -15,13 +15,13 @@
  */
 
 import {
-  createEffect,
   createSignal,
   onCleanup,
   Show,
   type Accessor,
-  type JSX,
+  createEffect,
 } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import type {
   YasTerminalSurface,
   YasWorkspace,
@@ -108,15 +108,17 @@ export function TerminalDropTarget(props: {
   // The pane remapped to another session: drop the old session's sync
   // rather than letting one sync accumulate per visited session (the
   // server caps syncs per connection).
-  createEffect(() => {
-    const sid = props.sessionId;
-    for (const [key, h] of handles) {
-      if (key !== sid) {
-        h.stop();
-        handles.delete(key);
+  createEffect(
+    () => props.sessionId,
+    (sid) => {
+      for (const [key, h] of handles) {
+        if (key !== sid) {
+          h.stop();
+          handles.delete(key);
+        }
       }
-    }
-  });
+    },
+  );
 
   onCleanup(() => {
     disposed = true;

@@ -1,6 +1,6 @@
 import type { LayoutNode, WorkspaceLayout } from "@yas-run/core/layout";
 import { PALETTES } from "@yas-run/core";
-import { render } from "solid-js/web";
+import { render } from "@solidjs/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LayoutContainer } from "../layout/LayoutContainer";
 import { terminalWorkspaceRef, type LayoutAssignments } from "../layout/store";

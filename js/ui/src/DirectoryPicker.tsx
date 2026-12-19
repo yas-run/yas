@@ -6,7 +6,7 @@
  */
 
 import { TapButton } from "./TapButton";
-import { createEffect, createSignal, onCleanup, For, Show } from "solid-js";
+import { createSignal, For, Show, createEffect } from "solid-js";
 import type {
   YasWorkspace,
   ConnectionId,
@@ -63,35 +63,37 @@ export function DirectoryPicker(props: {
   };
 
   // Re-open a non-recursive sync whenever the directory changes.
-  createEffect(() => {
-    const dir = cwd();
-    let opened: YasNativeFsSyncHandle | null = null;
-    let disposed = false;
-    setDirs(null);
-    setError(null);
-    props.workspace
-      .syncFs(props.connectionId, dir, {
-        recursive: false,
-        content: false,
-        onSync: () => opened && refresh(opened),
-        onUpdate: () => opened && refresh(opened),
-      })
-      .then((h) => {
-        if (disposed) {
-          h.stop();
-          return;
-        }
-        opened = h;
-        refresh(h);
-      })
-      .catch((e: unknown) =>
-        setError(e instanceof Error ? e.message : String(e)),
-      );
-    onCleanup(() => {
-      disposed = true;
-      opened?.stop();
-    });
-  });
+  createEffect(
+    () => [props.workspace, props.connectionId, cwd()] as const,
+    ([workspace, connectionId, dir]) => {
+      let opened: YasNativeFsSyncHandle | null = null;
+      let disposed = false;
+      setDirs(null);
+      setError(null);
+      workspace
+        .syncFs(connectionId, dir, {
+          recursive: false,
+          content: false,
+          onSync: () => opened && refresh(opened),
+          onUpdate: () => opened && refresh(opened),
+        })
+        .then((h) => {
+          if (disposed) {
+            h.stop();
+            return;
+          }
+          opened = h;
+          refresh(h);
+        })
+        .catch((e: unknown) =>
+          setError(e instanceof Error ? e.message : String(e)),
+        );
+      return () => {
+        disposed = true;
+        opened?.stop();
+      };
+    },
+  );
 
   const rowStyle = {
     display: "flex",

@@ -147,6 +147,12 @@ export type YasSession = {
   id: SessionId;
   connectionId: ConnectionId;
   ptyId: TerminalId;
+  generation?: number;
+  progress?: import("./yas/terminal.js").YasTerminalProgress;
+  badge?: string;
+  notifications?: readonly import("./yas/terminal.js").YasTerminalNotification[];
+  /** Notifications already present on attach belong in the centre only. */
+  initialNotificationRevision?: bigint;
   tag: string;
   title: string | null;
   /** Highest visible terminal row reached since the last terminal reset. */

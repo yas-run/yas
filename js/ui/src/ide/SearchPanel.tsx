@@ -19,18 +19,18 @@
 
 import { TapButton } from "../TapButton";
 import {
-  createEffect,
-  untrack,
   createMemo,
   createSignal,
   For,
   onCleanup,
-  onMount,
+  onSettled,
   Show,
+  createEffect,
+  untrack,
 } from "solid-js";
 import type { FsGrepFile, TerminalPalette } from "@yas-run/core";
 import { editorAssignment } from "@yas-run/core/layout";
-import type { JSX } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { t, tp } from "../i18n";
 import type { Theme, UIScale } from "../theme";
 import { scrollbarStyle } from "../theme";
@@ -156,76 +156,80 @@ export function SearchPanel(props: {
   // search, and a memo over a string only notifies when it really changes.
   const root = createMemo(() => props.session?.root() ?? null);
 
-  createEffect(() => {
-    const q = query().trim();
-    const r = root();
-    // Re-run on toggle changes too.
-    const opts = {
-      caseSensitive: caseSensitive(),
-      regex: regex(),
-      noIgnore: noIgnore(),
-      word: word(),
-    };
-    // Read untracked: which session object carries out the walk is an
-    // implementation detail, and subscribing to it is the bug above.
-    const session = untrack(() => props.session);
-    if (!q || !r || !session) {
-      setFiles([]);
-      setTruncated(false);
-      setError(null);
-      setSearching(false);
-      setSearchKey(null);
-      return;
-    }
-    // Reopening the pane re-runs this effect. If nothing that defines the
-    // search changed, the results on screen are still the answer — don't
-    // pay for the walk again.
-    const key = searchKeyFor(r, q, opts);
-    if (key === searchKey()) {
-      setSearching(false);
-      return;
-    }
-    let cancelled = false;
-    setSearching(true);
-    // Every keystroke is a server walk, so debounce; Solid disposes the
-    // previous run on the next keystroke, which is the cancellation.
-    const timer = setTimeout(() => {
-      session
-        .grep(q, opts)
-        .then((res) => {
-          if (cancelled) return;
-          setFiles(res.files);
-          setTruncated(res.truncated);
-          setError(null);
-          setSearching(false);
-          setSearchKey(key);
-        })
-        .catch((e: unknown) => {
-          if (cancelled) return;
-          setFiles([]);
-          setTruncated(false);
-          // The server's wording, so an uncompilable regex explains itself.
-          setError(e instanceof Error ? e.message : String(e));
-          setSearching(false);
-          setSearchKey(null);
-        });
-    }, 200);
-    onCleanup(() => {
-      cancelled = true;
-      clearTimeout(timer);
-    });
-  });
+  createEffect(
+    () => ({
+      q: query().trim(),
+      r: root(),
+      opts: {
+        caseSensitive: caseSensitive(),
+        regex: regex(),
+        noIgnore: noIgnore(),
+        word: word(),
+      },
+    }),
+    ({ q, r, opts }) => {
+      // Track the root, while allowing the session running the search to change.
+      const session = untrack(() => props.session);
+      if (!q || !r || !session) {
+        setFiles([]);
+        setTruncated(false);
+        setError(null);
+        setSearching(false);
+        setSearchKey(null);
+        return;
+      }
+      // Reopening the pane re-runs this effect. If nothing that defines the
+      // search changed, the results on screen are still the answer — don't
+      // pay for the walk again.
+      const key = searchKeyFor(r, q, opts);
+      if (key === untrack(searchKey)) {
+        setSearching(false);
+        return;
+      }
+      let cancelled = false;
+      setSearching(true);
+      // Every keystroke is a server walk, so debounce; Solid disposes the
+      // previous run on the next keystroke, which is the cancellation.
+      const timer = setTimeout(() => {
+        session
+          .grep(q, opts)
+          .then((res) => {
+            if (cancelled) return;
+            setFiles(res.files);
+            setTruncated(res.truncated);
+            setError(null);
+            setSearching(false);
+            setSearchKey(key);
+          })
+          .catch((e: unknown) => {
+            if (cancelled) return;
+            setFiles([]);
+            setTruncated(false);
+            // The server's wording, so an uncompilable regex explains itself.
+            setError(e instanceof Error ? e.message : String(e));
+            setSearching(false);
+            setSearchKey(null);
+          });
+      }, 200);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+      };
+    },
+  );
 
   // Focus + select on every invoke, so the shortcut lands in the field
   // and a second press replaces the previous query rather than
   // appending to it.
-  createEffect(() => {
-    props.focusNonce;
-    queueMicrotask(() => {
-      inputEl?.focus();
-      inputEl?.select();
-    });
-  });
+  createEffect(
+    () => props.focusNonce,
+    () => {
+      queueMicrotask(() => {
+        inputEl?.focus();
+        inputEl?.select();
+      });
+    },
+  );
 
   const rows = createMemo<Row[]>(() => {
     const out: Row[] = [];
@@ -271,10 +275,8 @@ export function SearchPanel(props: {
   // file headers are labels, not destinations. Reset whenever the result
   // set changes so a new search starts at its first hit.
   const [selected, setSelected] = createSignal(-1);
-  const firstMatch = () => rows().findIndex((r) => r.kind === "match");
-  createEffect(() => {
-    rows();
-    setSelected(firstMatch());
+  createEffect(rows, (results) => {
+    setSelected(results.findIndex((row) => row.kind === "match"));
   });
 
   const moveSelection = (dir: 1 | -1) => {
@@ -422,7 +424,7 @@ export function SearchPanel(props: {
     headerEl = el;
     resizeObs?.observe(el);
   };
-  onMount(() => {
+  onSettled(() => {
     resizeObs = new ResizeObserver(() => {
       setViewH(scrollEl.clientHeight);
       if (headerEl) setHeaderH(headerEl.offsetHeight);
@@ -431,7 +433,7 @@ export function SearchPanel(props: {
     if (headerEl) resizeObs.observe(headerEl);
     setViewH(scrollEl.clientHeight);
     if (headerEl) setHeaderH(headerEl.offsetHeight);
-    onCleanup(() => resizeObs?.disconnect());
+    return () => resizeObs?.disconnect();
   });
   const window_ = createMemo(() => {
     const total = rows().length;
@@ -644,7 +646,7 @@ export function SearchPanel(props: {
             </div>
           ) : (
             <div
-              draggable={true}
+              draggable="true"
               onDragStart={(e) => {
                 // Dragging the row opens the file at its first match.
                 const first = row.spans[0];

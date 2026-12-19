@@ -1,4 +1,4 @@
-import { createEffect, createRoot, createSignal } from "solid-js";
+import { flush, createRoot, createSignal, createTrackedEffect } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   autoFocusPaneTarget,
@@ -66,13 +66,15 @@ describe("layout focus ownership", () => {
     let dispose!: () => void;
     createRoot((cleanup) => {
       dispose = cleanup;
-      createEffect(run);
+      createTrackedEffect(run);
     });
+    flush();
 
     try {
       expect(document.activeElement).toBe(input);
       expect(run).toHaveBeenCalledOnce();
       setRevision(1);
+      flush();
       expect(run).toHaveBeenCalledOnce();
     } finally {
       dispose();

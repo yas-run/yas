@@ -1,5 +1,4 @@
-import type { Accessor } from "solid-js";
-import { createMemo, createSignal } from "solid-js";
+import { type Accessor, createMemo, createSignal } from "solid-js";
 import type {
   StoredWorkspaceSession,
   StoredWorkspaceSessionDevice,
@@ -328,7 +327,9 @@ export function createWorkspaceSessionController(
       );
       if (id) valid.add(id);
     }
-    const invalidIds = attachedIds().filter((id) => !valid.has(id));
+    const invalidIds = (deviceSnapshot.device?.attachedSessionIds ?? []).filter(
+      (id) => !valid.has(id),
+    );
     if (invalidIds.length === 0) {
       pruneAttemptKey = "";
       pruneAttempts = 0;
@@ -371,9 +372,11 @@ export function createWorkspaceSessionController(
     unsubscribeAttachment = null;
     attachment?.detach();
     attachment = null;
-    setCurrent(null);
-    setBinding(null);
-    setRestoring(false);
+    if (!disposed) {
+      setCurrent(null);
+      setBinding(null);
+      setRestoring(false);
+    }
     failedAction = null;
   };
 
@@ -646,7 +649,9 @@ export function createWorkspaceSessionController(
   ) => {
     if (reservedTicket !== operation) return;
     const device = options.deviceStore.getSnapshot().device;
-    const valid = new Set(catalogue().map((session) => session.id));
+    const valid = new Set(
+      options.store.getSnapshot().sessions.map((session) => session.id),
+    );
     const target = device?.attachedSessionIds.find((id) => valid.has(id));
     if (target) {
       await selectSession(target, mode, false, reservedTicket);

@@ -1,7 +1,7 @@
 import { PALETTES } from "@yas-run/core";
 import type { WorkspaceLayout } from "@yas-run/core/layout";
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   LayoutContainer,
@@ -129,6 +129,7 @@ it("measures an existing empty pane before terminal CREATE", async () => {
 
   expect(reservation).toMatchObject({ rows: 20, cols: 80 });
   reservation?.cancel();
+  flush();
   expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(1);
 });
 
@@ -141,6 +142,7 @@ it("measures the final split and rolls it back when CREATE fails", async () => {
   expect(Object.values(mounted.assignments())).toEqual(["old", null]);
 
   reservation?.cancel();
+  flush();
   expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(1);
   expect(mounted.assignments()).toEqual({ "0": "old" });
 });
@@ -150,6 +152,7 @@ it("commits the created terminal into the pane that was measured", async () => {
   const reservation = await mounted.reserve()("0", "split");
 
   expect(reservation?.commit("new")).toBe(true);
+  flush();
   expect(Object.values(mounted.assignments())).toEqual(["old", "new"]);
   expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(2);
 });

@@ -10,11 +10,10 @@
  */
 
 import {
-  batch,
-  createEffect,
   createMemo,
   createSignal,
   type Accessor,
+  createEffect,
 } from "solid-js";
 
 export type LeftPanel = "explorer" | "branches" | "log" | "problems";
@@ -54,17 +53,16 @@ export function createDockSections(options: {
   );
   let previousContext: string | null | undefined;
   let previousGitFolds = "";
-  createEffect(() => {
-    const context = options.context();
-    const inapplicable = options.inapplicable();
-    const gitFolds = LEFT_PANELS.filter(
-      (panel) => isGitPanel(panel) && inapplicable.has(panel),
-    ).join(",");
-    const changed =
-      context !== previousContext || gitFolds !== previousGitFolds;
-    previousContext = context;
-    previousGitFolds = gitFolds;
-    batch(() => {
+  createEffect(
+    () => [options.context(), options.inapplicable()] as const,
+    ([context, inapplicable]) => {
+      const gitFolds = LEFT_PANELS.filter(
+        (panel) => isGitPanel(panel) && inapplicable.has(panel),
+      ).join(",");
+      const changed =
+        context !== previousContext || gitFolds !== previousGitFolds;
+      previousContext = context;
+      previousGitFolds = gitFolds;
       if (changed)
         setUserCollapsed((cur) => {
           const next = persistentCollapsed(cur);
@@ -78,8 +76,8 @@ export function createDockSections(options: {
           for (const panel of next) if (isGitPanel(panel)) next.delete(panel);
         return next.size === cur.size ? cur : next;
       });
-    });
-  });
+    },
+  );
   return {
     collapsed: createMemo(() =>
       foldedSections(userCollapsed(), options.inapplicable(), overridden()),
@@ -94,21 +92,17 @@ export function createDockSections(options: {
         options.inapplicable(),
         overridden(),
       );
-      batch(() => {
-        setUserCollapsed(next.userCollapsed);
-        setOverridden(next.overridden);
-      });
+      setUserCollapsed(next.userCollapsed);
+      setOverridden(next.overridden);
     },
     expand(panel: LeftPanel) {
-      batch(() => {
-        setUserCollapsed((cur) => {
-          const next = new Set(cur);
-          next.delete(panel);
-          return next;
-        });
-        if (options.inapplicable().has(panel))
-          setOverridden((cur) => new Set(cur).add(panel));
+      setUserCollapsed((cur) => {
+        const next = new Set(cur);
+        next.delete(panel);
+        return next;
       });
+      if (options.inapplicable().has(panel))
+        setOverridden((cur) => new Set(cur).add(panel));
     },
   };
 }

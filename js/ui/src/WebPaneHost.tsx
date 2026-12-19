@@ -1,4 +1,5 @@
-import { createEffect, onCleanup, type JSX } from "solid-js";
+import { createEffect } from "solid-js";
+import type { JSX } from "@solidjs/web";
 
 export interface WebPaneHostRegistration {
   element: HTMLDivElement;
@@ -29,17 +30,20 @@ export function WebPaneHost(props: {
 }): JSX.Element {
   let element!: HTMLDivElement;
 
-  createEffect(() => {
-    const assignment = props.assignment;
-    const hostId = props.hostId;
-    props.register(assignment, hostId, {
-      element,
+  createEffect(
+    () => ({
+      assignment: props.assignment,
+      hostId: props.hostId,
+      register: props.register,
       interactive: props.interactive ?? true,
       focused: props.focused ?? false,
       onFocusRequest: props.onFocusRequest,
-    });
-    onCleanup(() => props.register(assignment, hostId, null));
-  });
+    }),
+    ({ assignment, hostId, register, ...options }) => {
+      register(assignment, hostId, { element, ...options });
+      return () => register(assignment, hostId, null);
+    },
+  );
 
   return (
     <div

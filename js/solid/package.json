@@ -59,18 +59,20 @@
     "test:watch": "vitest"
   },
   "peerDependencies": {
+    "@solidjs/web": "^2.0.0",
     "@yas-run/core": "workspace:*",
-    "solid-js": ">=1.8.0"
+    "solid-js": "^2.0.0"
   },
   "devDependencies": {
-    "@solidjs/testing-library": "^0.8.10",
+    "@solidjs/testing-library": "1.0.0-rc.2",
+    "@solidjs/vite-plugin": "^3.0.1",
+    "@solidjs/web": "^2.0.5",
     "@yas-run/browser": "file:../../crates/browser/pkg",
     "@yas-run/core": "workspace:*",
     "jsdom": "^31.3.0",
-    "solid-js": "^1.9.21",
+    "solid-js": "^2.0.5",
     "typescript": "^7.1.2",
     "vite": "^8.4.4",
-    "vite-plugin-solid": "^2.11.17",
     "vitest": "^5.1.2"
   },
   "license": "MIT"

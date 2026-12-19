@@ -1,5 +1,5 @@
-import { onCleanup, splitProps, type JSX } from "solid-js";
-import { Dynamic } from "solid-js/web";
+import { onCleanup, omit } from "solid-js";
+import { type JSX, dynamic } from "@solidjs/web";
 
 /** A swipe starting on a button must still scroll its menu or tab strip. */
 function canScrollFrom(button: HTMLElement): boolean {
@@ -27,19 +27,24 @@ export function TapButton(
     style?: JSX.CSSProperties;
   },
 ) {
-  const [local, rest] = splitProps(props, [
+  const rest = omit(
+    props,
+    "ref",
     "onActivate",
     "onClick",
     "onTouchClick",
     "style",
     "onContextMenu",
-  ]);
+  );
+  const handlers = createTapHandlers<HTMLButtonElement>(props);
   return (
     <button
       {...rest}
-      {...createTapHandlers<HTMLButtonElement>(local)}
-      onContextMenu={local.onContextMenu}
-      style={{ "touch-action": "manipulation", ...local.style }}
+      data-yas-tap=""
+      ref={[props.ref, handlers.ref]}
+      onClick={handlers.onClick}
+      onContextMenu={props.onContextMenu}
+      style={{ "touch-action": "manipulation", ...props.style }}
     />
   );
 }
@@ -53,19 +58,17 @@ export function TapArea(
     style?: JSX.CSSProperties;
   },
 ) {
-  const [local, rest] = splitProps(props, [
-    "as",
-    "onClick",
-    "style",
-    "onContextMenu",
-  ]);
+  const rest = omit(props, "ref", "as", "onClick", "style", "onContextMenu");
+  const handlers = createTapHandlers<HTMLElement>(props);
+  const Area = dynamic(() => props.as ?? "div");
   return (
-    <Dynamic
-      component={local.as ?? "div"}
+    <Area
       {...rest}
-      {...createTapHandlers<HTMLElement>(local)}
-      onContextMenu={local.onContextMenu}
-      style={{ "touch-action": "manipulation", ...local.style }}
+      data-yas-tap=""
+      ref={[props.ref, handlers.ref]}
+      onClick={handlers.onClick}
+      onContextMenu={props.onContextMenu}
+      style={{ "touch-action": "manipulation", ...props.style }}
     />
   );
 }
@@ -123,82 +126,96 @@ function createTapHandlers<T extends HTMLElement>(props: {
   const moved = (touch: Touch) =>
     !press || Math.hypot(touch.clientX - press.x, touch.clientY - press.y) > 10;
   return {
-    "data-yas-tap": "",
-    "on:pointerdown": ((event) => {
-      if (event.pointerType !== "touch") {
-        suppressTouchClick = false;
-        // A real mouse/pen press supersedes the delayed compatibility-click
-        // window from the preceding touch.
-        cancelCompatibilityClick();
-      }
-    }) satisfies JSX.EventHandler<T, PointerEvent>,
-    "on:pointercancel": cancelPress,
-    "on:contextmenu": cancelPress,
-    // The drag bridge can claim a stationary hold before any touchmove
-    // reaches the row. That gesture must never finish as a tap.
-    "on:dragstart": cancelPress,
-    "on:touchstart": ((event) => {
-      // Nested actions own their taps. In particular, a TapButton inside a
-      // row can stop its click without the row later clicking itself.
-      const target = event.target as Element;
-      if (
-        target.closest(
-          "[data-yas-tap], button, a, input, select, textarea, [contenteditable]",
-        ) !== event.currentTarget
-      )
-        return;
-      suppressTouchClick = true;
-      cancelCompatibilityClick();
-      cancelPress();
-      if (
-        event.touches.length !== 1 ||
-        event.currentTarget.matches(":disabled")
-      )
-        return;
-      const touch = event.touches[0];
-      press = { id: touch.identifier, x: touch.clientX, y: touch.clientY };
-      // The second finger may land outside this button and lift first.
-      touchDocument = event.currentTarget.ownerDocument;
-      touchDocument.addEventListener("touchstart", cancelMultitouch, {
-        passive: true,
+    // Keep these on the element so preventDefault works and we don't replace
+    // the caller's pointer, drag or context menu handlers.
+    ref(element: T) {
+      element.addEventListener("pointerdown", (event) => {
+        if (event.pointerType !== "touch") {
+          suppressTouchClick = false;
+          // A real mouse/pen press supersedes the delayed compatibility-click
+          // window from the preceding touch.
+          cancelCompatibilityClick();
+        }
       });
-      // Keep the keyboard stable, except where native scrolling or a long
-      // press context menu must remain available.
-      if (!canScrollFrom(event.currentTarget) && !props.onContextMenu)
-        event.preventDefault();
-    }) satisfies JSX.EventHandler<T, TouchEvent>,
-    "on:touchmove": ((event) => {
-      const touch = Array.from(event.touches).find(
-        (t) => t.identifier === press?.id,
+      element.addEventListener("pointercancel", cancelPress);
+      element.addEventListener("contextmenu", cancelPress);
+      // The drag bridge can claim a stationary hold before any touchmove
+      // reaches the row. That gesture must never finish as a tap.
+      element.addEventListener("dragstart", cancelPress);
+      element.addEventListener(
+        "touchstart",
+        (event) => {
+          // Nested actions own their taps. In particular, a TapButton inside a
+          // row can stop its click without the row later clicking itself.
+          const target = event.target as Element;
+          if (
+            target.closest(
+              "[data-yas-tap], button, a, input, select, textarea, [contenteditable]",
+            ) !== element
+          )
+            return;
+          suppressTouchClick = true;
+          cancelCompatibilityClick();
+          cancelPress();
+          if (event.touches.length !== 1 || element.matches(":disabled"))
+            return;
+          const touch = event.touches[0];
+          press = { id: touch.identifier, x: touch.clientX, y: touch.clientY };
+          // The second finger may land outside this button and lift first.
+          touchDocument = element.ownerDocument;
+          touchDocument.addEventListener("touchstart", cancelMultitouch, {
+            passive: true,
+          });
+          // Keep the keyboard stable, except where native scrolling or a long
+          // press context menu must remain available.
+          if (!canScrollFrom(element) && !props.onContextMenu)
+            event.preventDefault();
+        },
+        { passive: false },
       );
-      if (event.touches.length !== 1 || !touch || moved(touch)) cancelPress();
-    }) satisfies JSX.EventHandler<T, TouchEvent>,
-    "on:touchcancel": cancelPress,
-    "on:touchend": ((event) => {
-      const touch = Array.from(event.changedTouches).find(
-        (t) => t.identifier === press?.id,
+      element.addEventListener(
+        "touchmove",
+        (event) => {
+          const touch = Array.from(event.touches).find(
+            (t) => t.identifier === press?.id,
+          );
+          if (event.touches.length !== 1 || !touch || moved(touch))
+            cancelPress();
+        },
+        { passive: false },
       );
-      const isTap = touch && !moved(touch);
-      cancelPress();
-      const button = event.currentTarget;
-      if (!isTap || event.touches.length || button.matches(":disabled")) return;
-      const box = button.getBoundingClientRect();
-      if (
-        touch.clientX < box.left ||
-        touch.clientX > box.right ||
-        touch.clientY < box.top ||
-        touch.clientY > box.bottom
-      )
-        return;
-      event.preventDefault();
-      dispatchingTouchClick = true;
-      try {
-        button.click();
-      } finally {
-        dispatchingTouchClick = false;
-      }
-      suppressCompatibilityClickAt(button.ownerDocument, touch);
-    }) satisfies JSX.EventHandler<T, TouchEvent>,
+      element.addEventListener("touchcancel", cancelPress);
+      element.addEventListener(
+        "touchend",
+        (event) => {
+          const touch = Array.from(event.changedTouches).find(
+            (t) => t.identifier === press?.id,
+          );
+          const isTap = touch && !moved(touch);
+          cancelPress();
+          const button = element;
+          if (!isTap || event.touches.length || button.matches(":disabled"))
+            return;
+          const box = button.getBoundingClientRect();
+          if (
+            touch.clientX < box.left ||
+            touch.clientX > box.right ||
+            touch.clientY < box.top ||
+            touch.clientY > box.bottom
+          )
+            return;
+          event.preventDefault();
+          dispatchingTouchClick = true;
+          try {
+            button.click();
+          } finally {
+            dispatchingTouchClick = false;
+          }
+          suppressCompatibilityClickAt(button.ownerDocument, touch);
+        },
+        { passive: false },
+      );
+    },
     onClick: ((event) => {
       if (suppressTouchClick && !dispatchingTouchClick && event.detail !== 0) {
         event.preventDefault();

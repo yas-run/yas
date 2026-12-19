@@ -86,19 +86,20 @@ Read-only terminals use the same sizing behavior as writable terminals; `readOnl
 
 ### Solid API
 
+Install `solid-js@^2` and `@solidjs/web@^2` alongside `@yas-run/solid`.
+Set `jsxImportSource` to `@solidjs/web` in your TypeScript configuration.
+
 ```tsx
 import {
   YasTerminal,
   YasWorkspaceProvider,
   createYasWorkspace,
   createYasWorkspaceState,
-  createYasSessions,
-  useYasFocusedSession,
 } from "@yas-run/solid";
-import { YasWorkspace } from "@yas-run/core";
-import { createSignal, onCleanup, createEffect } from "solid-js";
+import { YasWorkspace, type YasWasmModule } from "@yas-run/core";
+import { createEffect, createMemo, onCleanup } from "solid-js";
 
-function EmbeddedYas(props: { wasm: any; passphrase: string }) {
+function EmbeddedYas(props: { wasm: YasWasmModule; passphrase: string }) {
   const workspace = new YasWorkspace({
     wasm: props.wasm,
     connections: [
@@ -123,17 +124,20 @@ function EmbeddedYas(props: { wasm: any; passphrase: string }) {
 
 function TerminalScreen() {
   const workspace = createYasWorkspace();
-  const sessions = createYasSessions();
-  const focusedSession = () => useYasFocusedSession(workspace);
+  const snapshot = createYasWorkspaceState(workspace);
 
-  createEffect(() => {
-    if (sessions().length > 0) return;
-    workspace.createSession({ connectionId: "default", rows: 24, cols: 80 });
+  const needsTerminal = createMemo(
+    () => snapshot().ready && snapshot().sessions.length === 0,
+  );
+  createEffect(needsTerminal, (needed) => {
+    if (needed) {
+      void workspace.createSession({ connectionId: "default", rows: 24, cols: 80 });
+    }
   });
 
   return (
     <YasTerminal
-      sessionId={focusedSession()?.id ?? null}
+      sessionId={snapshot().focusedSessionId}
       style={{ width: "100%", height: "100vh" }}
     />
   );
@@ -150,7 +154,7 @@ function TerminalScreen() {
 | `useYasSession(workspace, sessionId)`                    | Look up a single terminal by ID (non-reactive)           |
 | `useYasFocusedSession(workspace)`                        | Look up the focused terminal (non-reactive)              |
 | `useYasConnection(workspace, sessionId)`                 | Look up a connection snapshot (non-reactive)             |
-| `createYasWorkspaceConnection(workspace, id, transport)` | Manage a connection lifecycle with `onCleanup`           |
+| `createYasWorkspaceConnection(workspace, id, transport)` | Add a connection after render and remove it on cleanup   |
 | `YasTerminal`                                            | Render one terminal by `sessionId`                       |
 
 ### Wayland surface rendering (experimental)

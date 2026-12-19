@@ -1,4 +1,4 @@
-import { onMount, onCleanup } from "solid-js";
+import { onSettled } from "solid-js";
 import type {
   YasWorkspace,
   YasSession,
@@ -454,10 +454,10 @@ export function nextCycleTarget(
 
 /**
  * Installs global keyboard shortcuts for the workspace.
- * Must be called inside a Solid component (uses onMount/onCleanup).
+ * Must be called inside a Solid component (uses onSettled).
  */
 export function createKeyboardShortcuts(h: KeyboardShortcutHandlers): void {
-  onMount(() => {
+  onSettled(() => {
     const handleMacDeadKey = createMacDeadKeyHandler();
     const eventElement = (target: EventTarget | null): Element | null => {
       if (target instanceof Element) return target;
@@ -572,6 +572,14 @@ export function createKeyboardShortcuts(h: KeyboardShortcutHandlers): void {
       h.seedSwitcher(mode);
       h.toggleOverlay("expose");
     };
+    const scrollPrompt = (direction: 1 | -1) => {
+      const assignment = h.focusedAssignment();
+      const session = assignment && h.workspace.getSession(assignment);
+      if (session)
+        h.workspace
+          .getConnection(session.connectionId)
+          ?.scrollToPrompt(session.id, direction);
+    };
     const bindings: [string, () => void, string][] = [
       ["prefix", h.forwardPrefix, t("help.sendPrefix")],
       ["?", () => h.toggleOverlay("help"), t("help.title")],
@@ -608,15 +616,14 @@ export function createKeyboardShortcuts(h: KeyboardShortcutHandlers): void {
       ["n", h.createWorkspaceTab, t("help.newWorkspace")],
       ["a", h.openWorkspaceManager, t("help.attachWorkspace")],
       ["d", h.detachWorkspaceTab, t("help.detachWorkspace")],
+      ["PageUp", () => scrollPrompt(1), t("help.previousPrompt")],
+      ["PageDown", () => scrollPrompt(-1), t("help.nextPrompt")],
       ["ArrowLeft", h.navigateBack, t("help.navBack")],
       ["ArrowRight", h.navigateForward, t("help.navForward")],
     ];
     const unbind = bindings.map(([token, run, label]) =>
       registerPrefixAction(token, run, label),
     );
-    onCleanup(() => {
-      for (const drop of unbind) drop();
-    });
 
     const handler = (e: KeyboardEvent) => {
       if (handleMacDeadKey(e)) return;
@@ -724,9 +731,10 @@ export function createKeyboardShortcuts(h: KeyboardShortcutHandlers): void {
 
     window.addEventListener("keydown", handler, true);
     window.addEventListener("beforeinput", inputHandler, true);
-    onCleanup(() => {
+    return () => {
+      for (const drop of unbind) drop();
       window.removeEventListener("keydown", handler, true);
       window.removeEventListener("beforeinput", inputHandler, true);
-    });
+    };
   });
 }

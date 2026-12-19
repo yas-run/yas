@@ -13,7 +13,8 @@
  */
 
 import { TapButton } from "./TapButton";
-import { For, Show, createSignal, onMount, type JSX } from "solid-js";
+import { For, Show, createSignal, onSettled } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import {
   normalizeLocation,
   parsePlainLocation,
@@ -65,7 +66,7 @@ export function WebOverlay(props: WebOverlayProps): JSX.Element {
     stageOverride() ?? (props.remotes.length > 1 ? "remote" : "url");
   let input: HTMLInputElement | undefined;
 
-  onMount(() => input?.focus());
+  onSettled(() => input?.focus());
 
   /** Filtered remotes for step one, matching id or label. */
   const remoteMatches = () => {

@@ -84,7 +84,7 @@ export function ExtensionRowView(props: {
       class="yas-extension-row"
       data-extension={props.row.label}
       data-tone={tone()}
-      data-busy={busy()}
+      data-busy={busy() ? "true" : "false"}
     >
       <div class="yas-extension-main">
         <div class="yas-extension-select">
@@ -126,7 +126,7 @@ export function ExtensionRowView(props: {
               class="yas-extension-progress"
               role="status"
               aria-live="polite"
-              data-error={props.operation?.error || undefined}
+              data-error={props.operation?.error ? "true" : undefined}
             >
               <Show when={busy()}>
                 <span class="yas-extension-spinner" aria-hidden="true" />
@@ -135,7 +135,10 @@ export function ExtensionRowView(props: {
             </div>
           </Show>
         </div>
-        <div class="yas-extension-actions" aria-busy={busy()}>
+        <div
+          class="yas-extension-actions"
+          aria-busy={busy() ? "true" : "false"}
+        >
           <Show when={pending()}>
             <TapButton
               type="button"
@@ -170,7 +173,7 @@ export function ExtensionRowView(props: {
             class="yas-ext-button icon quiet"
             title={t("extensions.details")}
             aria-label={tp("extensions.detailsFor", { name: props.row.label })}
-            aria-expanded={details()}
+            aria-expanded={details() ? "true" : "false"}
             onClick={() => setDetails((value) => !value)}
           >
             <svg

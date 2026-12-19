@@ -1,5 +1,5 @@
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KeyboardToggle } from "../KeyboardToggle";
 
@@ -44,6 +44,7 @@ function touch(button: HTMLButtonElement, type: string, x = 20) {
     changedTouches: { value: [point] },
   });
   button.dispatchEvent(event);
+  flush();
   return event;
 }
 

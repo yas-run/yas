@@ -1,5 +1,5 @@
 import { defineConfig } from "vite";
-import solid from "vite-plugin-solid";
+import solid from "@solidjs/vite-plugin";
 import { resolve } from "path";
 
 export default defineConfig({
@@ -16,6 +16,7 @@ export default defineConfig({
       external: [
         "solid-js",
         /^solid-js\//,
+        "@solidjs/web",
         "@yas-run/core",
         /^@yas-run\/core\//,
         "@yas-run/browser",

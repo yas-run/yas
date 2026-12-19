@@ -1,7 +1,7 @@
 import { PALETTES } from "@yas-run/core";
 import type { WorkspaceLayout } from "@yas-run/core/layout";
-import { createEffect, createSignal, onCleanup } from "solid-js";
-import { render } from "solid-js/web";
+import { createSignal, onCleanup, createEffect } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LayoutContainer } from "../layout/LayoutContainer";
 import {
@@ -19,8 +19,7 @@ vi.mock("@yas-run/solid", () => {
     const seen = new Set<string>();
     bindings.set(canvas, seen);
     onCleanup(() => retired.add(canvas));
-    createEffect(() => {
-      const id = resource();
+    createEffect(resource, (id) => {
       seen.add(id);
       canvas.dataset.resource = id;
     });

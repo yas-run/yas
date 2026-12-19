@@ -1,4 +1,4 @@
-import { createSignal, createEffect, onCleanup } from "solid-js";
+import { createSignal, onCleanup, untrack, createEffect } from "solid-js";
 import {
   YAS_FONT_FAMILY_MONOSPACE,
   YAS_FONT_FAMILY_FETCHABLE,
@@ -264,7 +264,7 @@ export function createFontLoader(
   fontLoading: () => boolean;
   advanceRatio: () => number | undefined;
 } {
-  const [resolvedFont, setResolvedFont] = createSignal(font());
+  const [resolvedFont, setResolvedFont] = createSignal(untrack(font));
   const [fontLoading, setFontLoading] = createSignal(false);
   const [advanceRatio, setAdvanceRatio] = createSignal<number | undefined>(
     undefined,
@@ -284,106 +284,133 @@ export function createFontLoader(
   };
 
   let requestVersion = 0;
-  createEffect(() => {
-    const requestedFont = font().trim() || defaultFont;
-    const source = protocolSource?.() ?? null;
-    const families = splitFontFamilies(requestedFont).filter(
-      (family) => !CSS_GENERIC.has(family.toLowerCase()),
-    );
-    const version = ++requestVersion;
-    let cancelled = false;
+  createEffect(
+    () => ({
+      requestedFont: font().trim() || defaultFont,
+      source: protocolSource?.() ?? null,
+    }),
+    ({ requestedFont, source }) => {
+      const families = splitFontFamilies(requestedFont).filter(
+        (family) => !CSS_GENERIC.has(family.toLowerCase()),
+      );
+      const version = ++requestVersion;
+      let cancelled = false;
 
-    // Faces from another preference can no longer participate in rendering.
-    // The same preference changing servers is intentionally retained until a
-    // replacement is completely loaded below.
-    if (installedFont !== null && installedFont !== requestedFont) {
-      replaceInstalledFaces(null, []);
-    }
-    const retainingInstalledFaces =
-      installedFont === requestedFont && installedFaces.length > 0;
+      // Faces from another preference can no longer participate in rendering.
+      // The same preference changing servers is intentionally retained until a
+      // replacement is completely loaded below.
+      if (installedFont !== null && installedFont !== requestedFont) {
+        replaceInstalledFaces(null, []);
+      }
+      const retainingInstalledFaces =
+        installedFont === requestedFont && installedFaces.length > 0;
 
-    if (families.length === 0) {
-      setResolvedFont(requestedFont);
-      setAdvanceRatio(undefined);
-      setFontLoading(false);
-      onCleanup(() => {
-        cancelled = true;
-      });
-      return;
-    }
+      if (families.length === 0) {
+        setResolvedFont(requestedFont);
+        setAdvanceRatio(undefined);
+        setFontLoading(false);
+        return;
+      }
 
-    setFontLoading(true);
-    if (!retainingInstalledFaces) setAdvanceRatio(undefined);
+      setFontLoading(true);
+      if (!retainingInstalledFaces) setAdvanceRatio(undefined);
 
-    // A supplied connection that has not completed HELLO is not evidence that
-    // the server lacks FONT. Wait for capability negotiation instead of racing
-    // an obsolete HTTP route against it.
-    if (protocolSource && (!source || !source.connected)) {
-      setResolvedFont(requestedFont);
-      setFontLoading(false);
-      onCleanup(() => {
-        cancelled = true;
-      });
-      return;
-    }
+      // A supplied connection that has not completed HELLO is not evidence that
+      // the server lacks FONT. Wait for capability negotiation instead of racing
+      // an obsolete HTTP route against it.
+      if (protocolSource && (!source || !source.connected)) {
+        setResolvedFont(requestedFont);
+        setFontLoading(false);
+        return;
+      }
 
-    const useProtocol = source?.connection !== null && source !== null;
+      const useProtocol = source?.connection !== null && source !== null;
 
-    const ownedFaces: FontFace[] = [];
-    let facesCommitted = false;
+      const ownedFaces: FontFace[] = [];
+      let facesCommitted = false;
 
-    const load = async () => {
-      let ratio: number | undefined;
+      const load = async () => {
+        let ratio: number | undefined;
 
-      if (useProtocol && source?.connection) {
-        let loadedFaceCount = 0;
-        let loadedFaceBytes = 0;
-        for (const family of families) {
-          if (cancelled || version !== requestVersion) return;
-          let description: FontDescription;
-          try {
-            description = await source.connection.describeFont(family);
-          } catch {
-            continue;
-          }
-          if (cancelled || version !== requestVersion) return;
-          ratio ??= fontAdvanceRatio(description);
-
-          for (const face of description.faces) {
+        if (useProtocol && source?.connection) {
+          let loadedFaceCount = 0;
+          let loadedFaceBytes = 0;
+          for (const family of families) {
             if (cancelled || version !== requestVersion) return;
-            if (
-              loadedFaceCount >= FONT_RUNTIME_MAX_FACES ||
-              loadedFaceBytes >= FONT_RUNTIME_MAX_TOTAL_FACE_BYTES
-            ) {
-              break;
-            }
-            if ((face.flags & YAS_FONT_FACE_FETCHABLE) === 0) continue;
-            const faceBytes = Number(face.byteLength);
-            if (
-              !Number.isSafeInteger(faceBytes) ||
-              faceBytes <= 0 ||
-              faceBytes > FONT_RUNTIME_MAX_FACE_BYTES ||
-              loadedFaceCount >= FONT_RUNTIME_MAX_FACES ||
-              loadedFaceBytes + faceBytes > FONT_RUNTIME_MAX_TOTAL_FACE_BYTES
-            ) {
+            let description: FontDescription;
+            try {
+              description = await source.connection.describeFont(family);
+            } catch {
               continue;
             }
-            loadedFaceCount++;
-            loadedFaceBytes += faceBytes;
-            try {
-              const loaded = await loadProtocolFace(source, family, face);
-              if (!loaded || cancelled || version !== requestVersion) continue;
-              document.fonts.add(loaded);
-              ownedFaces.push(loaded);
-            } catch {
-              // A family can still render from another face (or the next
-              // family in its stack); one corrupt/restricted face is local.
+            if (cancelled || version !== requestVersion) return;
+            ratio ??= fontAdvanceRatio(description);
+
+            for (const face of description.faces) {
+              if (cancelled || version !== requestVersion) return;
+              if (
+                loadedFaceCount >= FONT_RUNTIME_MAX_FACES ||
+                loadedFaceBytes >= FONT_RUNTIME_MAX_TOTAL_FACE_BYTES
+              ) {
+                break;
+              }
+              if ((face.flags & YAS_FONT_FACE_FETCHABLE) === 0) continue;
+              const faceBytes = Number(face.byteLength);
+              if (
+                !Number.isSafeInteger(faceBytes) ||
+                faceBytes <= 0 ||
+                faceBytes > FONT_RUNTIME_MAX_FACE_BYTES ||
+                loadedFaceCount >= FONT_RUNTIME_MAX_FACES ||
+                loadedFaceBytes + faceBytes > FONT_RUNTIME_MAX_TOTAL_FACE_BYTES
+              ) {
+                continue;
+              }
+              loadedFaceCount++;
+              loadedFaceBytes += faceBytes;
+              try {
+                const loaded = await loadProtocolFace(source, family, face);
+                if (!loaded || cancelled || version !== requestVersion)
+                  continue;
+                document.fonts.add(loaded);
+                ownedFaces.push(loaded);
+              } catch {
+                // A family can still render from another face (or the next
+                // family in its stack); one corrupt/restricted face is local.
+              }
             }
+
+            try {
+              if (typeof document.fonts?.load === "function") {
+                await document.fonts.load(`16px "${family}"`, "BESbswy");
+              } else if (document.fonts?.ready) {
+                await document.fonts.ready;
+              }
+            } catch {}
           }
 
+          if (cancelled || version !== requestVersion) return;
+          if (ownedFaces.length > 0) {
+            replaceInstalledFaces(requestedFont, ownedFaces);
+            facesCommitted = true;
+            setAdvanceRatio(ratio);
+          } else if (!retainingInstalledFaces) {
+            setAdvanceRatio(ratio);
+          }
+          setResolvedFont(requestedFont);
+          setFontLoading(false);
+          return;
+        }
+
+        // A page or embedder may provide its own @font-face. Without the native
+        // FONT family, asking the browser to resolve that local stack is the
+        // complete fallback; server HTTP routes are not part of YAS.
+        for (const family of families) {
+          if (cancelled || version !== requestVersion) return;
+
+          const loadSpec = `16px "${family}"`;
           try {
             if (typeof document.fonts?.load === "function") {
-              await document.fonts.load(`16px "${family}"`, "BESbswy");
+              await document.fonts.load(loadSpec, "BESbswy");
             } else if (document.fonts?.ready) {
               await document.fonts.ready;
             }
@@ -391,51 +418,23 @@ export function createFontLoader(
         }
 
         if (cancelled || version !== requestVersion) return;
-        if (ownedFaces.length > 0) {
-          replaceInstalledFaces(requestedFont, ownedFaces);
-          facesCommitted = true;
-          setAdvanceRatio(ratio);
-        } else if (!retainingInstalledFaces) {
-          setAdvanceRatio(ratio);
-        }
+        // A retained face keeps its metrics even while FONT is unavailable.
+        if (!retainingInstalledFaces) setAdvanceRatio(ratio);
         setResolvedFont(requestedFont);
         setFontLoading(false);
-        return;
-      }
+      };
 
-      // A page or embedder may provide its own @font-face. Without the native
-      // FONT family, asking the browser to resolve that local stack is the
-      // complete fallback; server HTTP routes are not part of YAS.
-      for (const family of families) {
-        if (cancelled || version !== requestVersion) return;
-
-        const loadSpec = `16px "${family}"`;
-        try {
-          if (typeof document.fonts?.load === "function") {
-            await document.fonts.load(loadSpec, "BESbswy");
-          } else if (document.fonts?.ready) {
-            await document.fonts.ready;
-          }
-        } catch {}
-      }
-
-      if (cancelled || version !== requestVersion) return;
-      // A retained face keeps its metrics even while FONT is unavailable.
-      if (!retainingInstalledFaces) setAdvanceRatio(ratio);
-      setResolvedFont(requestedFont);
-      setFontLoading(false);
-    };
-
-    void load();
-    onCleanup(() => {
-      cancelled = true;
-      // Partial loads never become the selected face set. Committed faces are
-      // owned by the loader and survive source-only reruns.
-      if (!facesCommitted) {
-        for (const face of ownedFaces) document.fonts?.delete(face);
-      }
-    });
-  });
+      void load();
+      return () => {
+        cancelled = true;
+        // Partial loads never become the selected face set. Committed faces are
+        // owned by the loader and survive source-only reruns.
+        if (!facesCommitted) {
+          for (const face of ownedFaces) document.fonts?.delete(face);
+        }
+      };
+    },
+  );
 
   onCleanup(() => replaceInstalledFaces(null, []));
 

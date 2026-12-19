@@ -7,7 +7,7 @@
     "allowImportingTsExtensions": true,
     "skipLibCheck": true,
     "jsx": "preserve",
-    "jsxImportSource": "solid-js",
+    "jsxImportSource": "@solidjs/web",
     "noEmit": true,
     "types": ["vite/client"]
   },

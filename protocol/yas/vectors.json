@@ -174,6 +174,10 @@
       "hex": "100015000901000000"
     },
     {
+      "name": "yas.terminal.request.notification_action.header",
+      "hex": "100016000901000000"
+    },
+    {
       "name": "yas.terminal.event.state.header",
       "hex": "1000000008"
     },
@@ -1032,6 +1036,10 @@
     {
       "name": "terminal.close_view.payload",
       "hex": "07000000"
+    },
+    {
+      "name": "terminal.notification_action.payload",
+      "hex": "2a0000000000000003000000050000000000000001"
     },
     {
       "name": "terminal.query_inline.payload",

@@ -1,6 +1,6 @@
 import { PALETTES } from "@yas-run/core";
-import { render } from "solid-js/web";
-import { createSignal } from "solid-js";
+import { render } from "@solidjs/web";
+import { flush, createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkspaceSessionTabs } from "../WorkspaceSessionTabs";
 import { WorkspaceSessionOverlay } from "../WorkspaceSessionOverlay";
@@ -66,6 +66,7 @@ function touch(button: HTMLButtonElement, type: string, x = 20, count = 1) {
     changedTouches: { value: points },
   });
   button.dispatchEvent(event);
+  flush();
   return event;
 }
 
@@ -116,6 +117,7 @@ describe("sessions manager touch activation", () => {
     viewport.offsetTop = 96;
     viewport.pageTop = 96;
     viewport.dispatchEvent(new Event("resize"));
+    flush();
 
     expect(backdrop.style.top).toBe("96px");
     expect(backdrop.style.height).toBe(`${viewport.height}px`);
@@ -165,6 +167,7 @@ describe("sessions manager touch activation", () => {
       (b) => b.textContent === t("sessions.rename"),
     )!;
     rename.click();
+    flush();
     const input = document.querySelector("input")!;
     input.focus();
     input.setSelectionRange(1, 2);
@@ -174,6 +177,7 @@ describe("sessions manager touch activation", () => {
     );
     touch(tab, "touchstart");
     setSessions([{ ...initial, updatedAtUnixMs: 1 }]);
+    flush();
     expect(document.querySelector("input")).toBe(input);
     expect(document.activeElement).toBe(input);
     expect(input.selectionStart).toBe(1);
@@ -239,6 +243,7 @@ describe("sessions manager touch activation", () => {
     const input = document.querySelector("input")!;
     input.value = "Renamed";
     input.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
     tap(t("sessions.save"));
     await settle();
     expect(rename).toHaveBeenCalledExactlyOnceWith(session.id, "Renamed");

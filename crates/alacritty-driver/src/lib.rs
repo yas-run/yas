@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -312,6 +313,7 @@ impl alacritty_terminal::vte::ansi::Timeout for NoSyncTimeout {
 struct YasEventProxy {
     title: Arc<Mutex<Option<String>>>,
     keyboard_replies: Arc<Mutex<Vec<u8>>>,
+    bell: Arc<AtomicBool>,
 }
 
 impl YasEventProxy {
@@ -319,6 +321,7 @@ impl YasEventProxy {
         Self {
             title: Arc::new(Mutex::new(None)),
             keyboard_replies: Arc::new(Mutex::new(Vec::new())),
+            bell: Arc::default(),
         }
     }
     fn take_title(&self) -> Option<String> {
@@ -329,6 +332,7 @@ impl YasEventProxy {
 impl EventListener for YasEventProxy {
     fn send_event(&self, event: Event) {
         match event {
+            Event::Bell => self.bell.store(true, Ordering::Relaxed),
             Event::Title(t) => {
                 *self.title.lock().unwrap() = Some(t);
             }
@@ -562,6 +566,12 @@ impl TerminalDriver {
             self.history_len().saturating_sub(history_before) as u64
         };
         self.rotated_lines += probed.max(grown);
+    }
+
+    /// The parser distinguishes a ringing BEL from an OSC terminator, even
+    /// when the introducer and terminator arrive in different reads.
+    pub fn take_bell(&mut self) -> bool {
+        self.event_proxy.bell.swap(false, Ordering::Relaxed)
     }
 
     pub fn take_keyboard_replies(&mut self) -> Vec<u8> {

@@ -11,14 +11,14 @@
 
 import { TapArea, TapButton } from "../TapButton";
 import {
-  createEffect,
   createMemo,
   createSignal,
   onCleanup,
-  onMount,
+  onSettled,
   untrack,
   For,
   Show,
+  createEffect,
 } from "solid-js";
 import { gitOidHex } from "@yas-run/core";
 import { commitAssignment } from "@yas-run/core/layout";
@@ -71,10 +71,10 @@ export function LogPanel(props: {
 
   // Hold the commit-log watch's lease while this panel is mounted: the dock
   // unmounts a collapsed section, and a log watch re-walks on every ref move.
-  createEffect(() => {
-    const release = props.session?.ensureLog();
-    if (release) onCleanup(release);
-  });
+  createEffect(
+    () => props.session,
+    (session) => session?.ensureLog(),
+  );
   const emptyText = (): string => {
     const s = props.session;
     if (!s) return t("ide.noRoot");
@@ -309,7 +309,7 @@ export function LogPanel(props: {
     headerEl = el;
     resizeObs?.observe(el);
   };
-  onMount(() => {
+  onSettled(() => {
     resizeObs = new ResizeObserver(() => {
       setViewH(scrollEl.clientHeight);
       if (headerEl) setHeaderH(headerEl.offsetHeight);
@@ -318,7 +318,7 @@ export function LogPanel(props: {
     if (headerEl) resizeObs.observe(headerEl);
     setViewH(scrollEl.clientHeight);
     if (headerEl) setHeaderH(headerEl.offsetHeight);
-    onCleanup(() => resizeObs?.disconnect());
+    return () => resizeObs?.disconnect();
   });
 
   const window_ = createMemo(() => {
@@ -347,7 +347,7 @@ export function LogPanel(props: {
   const commitRow = (c: IdeCommitRow, rowIdx: () => number) => (
     <TapArea
       onClick={() => openCommit(c.oid)}
-      draggable={true}
+      draggable="true"
       onDragStart={(e) => {
         const a = commitTile(c.oid);
         if (a) startTileDrag(e, a);

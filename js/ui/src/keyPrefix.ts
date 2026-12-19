@@ -19,10 +19,20 @@
 
 import { createSignal } from "solid-js";
 
-const [armed, setArmed] = createSignal(false);
+// Keyboard and beforeinput events can share a batch. Consume a chord
+// immediately while publishing the resulting state to the shortcut map.
+let armed = false;
+const [readArmed, publishArmed] = createSignal(false, { ownedWrite: true });
+function setArmed(next: boolean) {
+  armed = next;
+  publishArmed(next);
+}
 
 /** True while the prefix is waiting for the key that chooses an action. */
-export const prefixArmed = armed;
+export function prefixArmed(): boolean {
+  readArmed();
+  return armed;
+}
 
 /** Open the same shortcut map from pointer or touch activation. */
 export function armPrefix(): void {
@@ -199,7 +209,7 @@ export function prefixToken(event: PrefixChord): string | null {
  * is swallowed rather than arriving somewhere as a surprise.
  */
 export function handlePrefixKey(event: PrefixChord): boolean {
-  if (!armed()) {
+  if (!armed) {
     if (!isPrefixChord(event)) return false;
     armPrefix();
     return true;

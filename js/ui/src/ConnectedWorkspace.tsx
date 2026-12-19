@@ -1,4 +1,10 @@
-import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import {
+  untrack,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onSettled,
+} from "solid-js";
 import {
   YAS_FAMILY_RELAY,
   YasConnection,
@@ -34,7 +40,7 @@ export function ConnectedWorkspace(props: {
   workspaceSessionDeviceId: string;
   onAuthError: () => void;
 }) {
-  const transport = props.transport;
+  const transport = untrack(() => props.transport);
   const homeYas = new YasConnection(transport, yasBrowserConnectionOptions());
   const homeConnection = new YasNativeWorkspaceConnection(
     "local",
@@ -71,7 +77,7 @@ export function ConnectedWorkspace(props: {
   transport.addEventListener("statuschange", onHomeStatus);
   onCleanup(() => transport.removeEventListener("statuschange", onHomeStatus));
 
-  createEffect(() => {
+  onSettled(() => {
     let stopped = false;
     let stopRouteWatch: (() => void) | undefined;
     let routeWatchRetryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -135,16 +141,16 @@ export function ConnectedWorkspace(props: {
     };
 
     void refresh();
-    onCleanup(() => {
+    return () => {
       stopped = true;
       stopWatching();
-    });
+    };
   });
 
   const sessionStore = new WorkspaceSessionStore(homeYas);
   const sessionDeviceStore = new WorkspaceSessionDeviceStore(
     homeYas,
-    props.workspaceSessionDeviceId,
+    untrack(() => props.workspaceSessionDeviceId),
   );
   const sessionController = createWorkspaceSessionController({
     store: sessionStore,
@@ -152,11 +158,13 @@ export function ConnectedWorkspace(props: {
     initialHash: location.hash,
   });
 
-  void sessionController.start();
+  onSettled(() => {
+    void sessionController.start();
+  });
 
   // Only wake a dropped transport: reconnecting a live session interrupts
   // background audio and every nested Relay session.
-  createEffect(() => {
+  onSettled(() => {
     const wake = () => {
       if (document.visibilityState === "hidden") return;
       if (transport.status === "disconnected" || transport.status === "error") {
@@ -165,10 +173,10 @@ export function ConnectedWorkspace(props: {
     };
     window.addEventListener("online", wake);
     document.addEventListener("visibilitychange", wake);
-    onCleanup(() => {
+    return () => {
       window.removeEventListener("online", wake);
       document.removeEventListener("visibilitychange", wake);
-    });
+    };
   });
 
   const connections = createMemo<ConnectionSpec[]>(() => {

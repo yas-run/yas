@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { createSignal, Show, createEffect } from "solid-js";
 import type { MusterDiagram } from "./muster";
 import { renderMermaid } from "./mermaid";
 import { PanelEmpty } from "./panelKit";
@@ -15,31 +15,32 @@ export function MusterGraph(props: {
   const [svg, setSvg] = createSignal("");
   const [error, setError] = createSignal<string | null>(null);
 
-  createEffect(() => {
-    const diagram = props.diagram;
-    const theme = props.theme;
-    setSvg("");
-    setError(null);
-    if (diagram.nodes === 0) return;
+  createEffect(
+    () => [props.diagram, props.theme] as const,
+    ([diagram, theme]) => {
+      setSvg("");
+      setError(null);
+      if (diagram.nodes === 0) return;
 
-    let cancelled = false;
-    onCleanup(() => {
-      cancelled = true;
-    });
-    const id = `yas-muster-graph-${++renderSerial}`;
-    void renderMermaid(id, diagram.source, theme, {
-      useMaxWidth: false,
-    }).then(
-      (rendered) => {
-        if (!cancelled) setSvg(rendered);
-      },
-      (reason) => {
-        if (!cancelled) {
-          setError(reason instanceof Error ? reason.message : String(reason));
-        }
-      },
-    );
-  });
+      let cancelled = false;
+      const id = `yas-muster-graph-${++renderSerial}`;
+      void renderMermaid(id, diagram.source, theme, {
+        useMaxWidth: false,
+      }).then(
+        (rendered) => {
+          if (!cancelled) setSvg(rendered);
+        },
+        (reason) => {
+          if (!cancelled) {
+            setError(reason instanceof Error ? reason.message : String(reason));
+          }
+        },
+      );
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
 
   return (
     <Show

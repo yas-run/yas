@@ -1,6 +1,6 @@
 import { PALETTES } from "@yas-run/core";
 import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { render } from "@solidjs/web";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PaneToolActions } from "../PaneTools";
 import { LayoutContainer } from "../layout/LayoutContainer";

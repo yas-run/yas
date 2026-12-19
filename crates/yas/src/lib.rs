@@ -331,6 +331,9 @@ mod generated_artifact_tests {
             ("terminal.close_view.payload", true, |bytes| {
                 terminal::CloseView::decode(bytes).map(|_| ())
             }),
+            ("terminal.notification_action.payload", true, |bytes| {
+                terminal::NotificationAction::decode(bytes).map(|_| ())
+            }),
             ("terminal.query_inline.payload", true, |bytes| {
                 terminal::QueryBody::decode(bytes).map(|_| ())
             }),

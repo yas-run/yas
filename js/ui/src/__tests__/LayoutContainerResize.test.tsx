@@ -1,7 +1,7 @@
 import { PALETTES } from "@yas-run/core";
 import type { LayoutNode, LayoutSplit } from "@yas-run/core/layout";
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LayoutContainer } from "../layout/LayoutContainer";
 import type { WorkspaceLayout } from "../layout/store";
@@ -115,6 +115,7 @@ describe.each(["horizontal", "vertical"] as const)(
           expect(layout()).toBe(beforeMouse);
 
           document.dispatchEvent(pointer("pointermove", origin + movement));
+          flush();
           const currentRoot = layout().root as LayoutSplit;
           const current = nested
             ? (currentRoot.children[1].node as LayoutSplit)

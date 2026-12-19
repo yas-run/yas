@@ -18,7 +18,7 @@
  * and two tiles onto one server would run two of each.
  */
 
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { createSignal, onCleanup, Show, createEffect } from "solid-js";
 import { createYasWorkspaceState } from "@yas-run/solid";
 import type {
   YasSurface,
@@ -90,20 +90,24 @@ export function ManageTile(props: {
   // the panels filter by connection anyway, so aggregating every server's would
   // be work thrown away.
   const [surfaces, setSurfaces] = createSignal<readonly YasSurface[]>([]);
-  createEffect(() => {
-    // Re-run on reconnect: the store is per YasConnection, and a connection
-    // that was absent when this first ran has one now.
-    void snapshot().connections.length;
-    const conn = props.workspace.getConnection(props.connectionId);
-    if (!conn) {
-      setSurfaces([]);
-      return;
-    }
-    const sync = () =>
-      setSurfaces([...conn.surfaceStore.getSurfaces().values()]);
-    sync();
-    onCleanup(conn.surfaceStore.onChange(sync));
-  });
+  createEffect(
+    () => {
+      // Re-run on reconnect: the store is per YasConnection, and a connection
+      // that was absent when this first ran has one now.
+      snapshot();
+      return props.workspace.getConnection(props.connectionId);
+    },
+    (conn) => {
+      if (!conn) {
+        setSurfaces([]);
+        return;
+      }
+      const sync = () =>
+        setSurfaces([...conn.surfaceStore.getSurfaces().values()]);
+      sync();
+      return conn.surfaceStore.onChange(sync);
+    },
+  );
 
   // The bar's identity for this pane. Same contract every other tile follows:
   // A layout keeps background panes mounted, so ownership tracks focus rather than
@@ -116,12 +120,12 @@ export function ManageTile(props: {
       return name ? t(TAB_LABELS[name]) : null;
     },
   };
-  createEffect(() => {
-    setActiveEditorFocused(
-      controller,
-      !props.preview && props.focused !== false,
-    );
-  });
+  createEffect(
+    () => !props.preview && props.focused !== false,
+    (focused) => {
+      setActiveEditorFocused(controller, focused);
+    },
+  );
   onCleanup(() => clearActiveEditor(controller));
 
   const canListClients = () => {
@@ -139,7 +143,7 @@ export function ManageTile(props: {
     <div
       // Hand DOM focus off from the previous terminal without focusing a
       // panel's first editable field (which would raise the software keyboard).
-      tabIndex={props.preview ? undefined : -1}
+      tabindex={props.preview ? undefined : -1}
       style={{
         width: "100%",
         height: "100%",

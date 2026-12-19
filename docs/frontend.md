@@ -233,6 +233,12 @@ Ctrl+M, and Ctrl+[ become distinct from Tab, Enter, and Escape. Key releases
 are sent only for forwarded presses; blur releases held keys. Enhanced mode
 forwards Shift+PageUp/PageDown/Home/End to the application.
 
+Use `Ctrl+B PageUp` and `Ctrl+B PageDown` to scroll the focused terminal
+between [shell prompts](shell-integration.md#prompt-navigation). These
+shortcuts use the server's OSC 133 or 633 markers. They are listed in
+`Ctrl+B ?`. A terminal can also [request attention, report progress or
+post a notification](shell-integration.md#terminal-indicators-and-notifications).
+
 Browser layout metadata supplies alternate identities when available; missing
 metadata is omitted. Browser and OS shortcuts can intercept keys before YAS
 receives them. Ctrl+Shift+V remains paste; Ctrl+V preserves image clipboard

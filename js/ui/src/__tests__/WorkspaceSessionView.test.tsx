@@ -1,5 +1,5 @@
-import { createSignal, onCleanup } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal, onCleanup } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkspaceSessionView } from "../WorkspaceSessionView";
 import type {
@@ -66,12 +66,14 @@ describe("workspace session rendering", () => {
 
     const saved = { id: "saved-layout" } as WorkspaceSessionBinding;
     state.setSelected(saved);
+    flush();
     expect(state.mounted).toHaveBeenCalledExactlyOnceWith(saved);
     expect(document.querySelector("[data-workspace-screen]")?.textContent).toBe(
       "saved-layout",
     );
     const screen = document.querySelector("[data-workspace-screen]");
     state.setLoading(false);
+    flush();
     expect(document.querySelector("[data-workspace-screen]")).toBe(screen);
     expect(state.unmounted).not.toHaveBeenCalled();
   });
@@ -79,6 +81,7 @@ describe("workspace session rendering", () => {
   it("leaves an empty attachment list without an unbound workspace", () => {
     const state = mount();
     state.setLoading(false);
+    flush();
     expect(state.mounted).not.toHaveBeenCalled();
     expect(document.querySelector('[aria-busy="true"]')).toBeNull();
     expect(
@@ -89,13 +92,16 @@ describe("workspace session rendering", () => {
   it("keeps store failures recoverable without mounting fallback panes", () => {
     const state = mount();
     state.setError("Cannot load workspace");
+    flush();
     state.setLoading(false);
+    flush();
     expect(state.mounted).not.toHaveBeenCalled();
     document
       .querySelector<HTMLButtonElement>(
         'button[aria-label^="Open workspace manager"]',
       )!
       .click();
+    flush();
     expect(document.querySelector('[role="alert"]')?.textContent).toBe(
       "Cannot load workspace",
     );
@@ -112,11 +118,15 @@ describe("workspace session rendering", () => {
     const first = { id: "first" } as WorkspaceSessionBinding;
     const second = { id: "second" } as WorkspaceSessionBinding;
     state.setSelected(first);
+    flush();
     state.setLoading(false);
+    flush();
     state.setSelected(null);
+    flush();
     expect(state.unmounted).toHaveBeenCalledExactlyOnceWith(first);
     expect(document.querySelector("[data-workspace-screen]")).toBeNull();
     state.setSelected(second);
+    flush();
     expect(state.mounted.mock.calls).toEqual([[first], [second]]);
   });
 

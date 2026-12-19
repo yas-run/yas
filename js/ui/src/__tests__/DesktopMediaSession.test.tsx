@@ -8,8 +8,8 @@ import {
   type YasConnectionSnapshot,
   type YasWorkspace,
 } from "@yas-run/core";
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DesktopChrome } from "../DesktopChrome";
 import { darkTheme, uiScale } from "../theme";
@@ -145,6 +145,7 @@ function mountMediaSession() {
       connection.mprisStore.players.clear();
       if (next) connection.mprisStore.players.set(next.playerId, next);
       refresh();
+      flush();
     },
   };
 }
@@ -162,6 +163,7 @@ describe("desktop Media Session", () => {
     session.setActionHandler.mockClear();
 
     for (let index = 0; index < 10; index++) refresh();
+    flush();
 
     expect(metadataWrites).not.toHaveBeenCalled();
     expect(playbackWrites).not.toHaveBeenCalled();
@@ -226,6 +228,7 @@ describe("desktop Media Session", () => {
       dispose?.();
       dispose = undefined;
     }
+    flush();
     expect(metadataWrites).toHaveBeenCalledExactlyOnceWith(null);
     expect(playbackWrites).toHaveBeenCalledExactlyOnceWith("none");
     expect(session.setPositionState).toHaveBeenLastCalledWith();

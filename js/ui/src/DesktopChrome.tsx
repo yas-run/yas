@@ -1,18 +1,22 @@
 import { TapButton } from "./TapButton";
 import {
   For,
-  Index,
   Show,
-  createEffect,
   createMemo,
   createSignal,
   onCleanup,
-  onMount,
+  onSettled,
   type Accessor,
-  type JSX,
+  createTrackedEffect,
+  createEffect,
 } from "solid-js";
-import { Portal } from "solid-js/web";
+import { type JSX, Portal } from "@solidjs/web";
 import {
+  YAS_TERMINAL_NOTIFICATION_ACTIVATE,
+  YAS_TERMINAL_NOTIFICATION_DISMISS,
+  YAS_TERMINAL_NOTIFICATION_FOCUS,
+  YAS_TERMINAL_NOTIFICATION_INVISIBLE,
+  YAS_TERMINAL_NOTIFICATION_UNFOCUSED,
   MENU_NODE_CHECKMARK,
   MENU_NODE_ENABLED,
   MENU_NODE_RADIO,
@@ -82,6 +86,7 @@ type NotificationEntry = {
   bootGeneration: bigint | null;
   readOnly: boolean;
   item: DesktopNotification;
+  terminal?: { id: string; generation: number; focus: boolean };
 };
 
 type Toast = NotificationEntry & { key: string };
@@ -190,11 +195,11 @@ function Popup(props: {
       ),
     );
   };
-  onMount(() => {
+  onSettled(() => {
     reposition();
     // Rotating a phone changes both the anchor and the width available.
     window.addEventListener("resize", reposition);
-    onCleanup(() => window.removeEventListener("resize", reposition));
+    return () => window.removeEventListener("resize", reposition);
   });
   return (
     <div
@@ -268,7 +273,7 @@ function MprisChrome(props: {
         compareResourceId(a.player.playerId, b.player.playerId),
     );
   });
-  createEffect(() => {
+  createTrackedEffect(() => {
     const live = new Set<string>();
     let changed = false;
     for (const entry of players()) {
@@ -318,7 +323,7 @@ function MprisChrome(props: {
   });
 
   const mprisSubscriptions = new Set<MprisSubscriptionTarget>();
-  createEffect(() => {
+  createTrackedEffect(() => {
     const stores = props.connections
       .filter((snapshot) => snapshot.supportsDesktopMedia)
       .map((snapshot) => props.workspace.getConnection(snapshot.id)?.mprisStore)
@@ -372,11 +377,14 @@ function MprisChrome(props: {
   const anyPlaying = createMemo(() =>
     players().some((entry) => entry.player.playbackStatus === "playing"),
   );
-  createEffect(() => {
-    if (!open() || !anyPlaying()) return;
-    const timer = setInterval(() => setTick((value) => value + 1), 250);
-    onCleanup(() => clearInterval(timer));
-  });
+  createEffect(
+    () => open() && anyPlaying(),
+    (playing) => {
+      if (!playing) return;
+      const timer = setInterval(() => setTick((value) => value + 1), 250);
+      return () => clearInterval(timer);
+    },
+  );
 
   // WebKit picks Now Playing artwork out of the array by `sizes` and shows
   // nothing when no entry declares one, so a cover without it reaches iPadOS as
@@ -494,7 +502,7 @@ function MprisChrome(props: {
   // owns teardown; clearing between snapshots makes iPad Now Playing blink.
   onCleanup(clearMediaSession);
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     const entry = mediaSessionActive();
     if (!session) return;
     if (!entry) {
@@ -686,7 +694,7 @@ function MprisChrome(props: {
               onClick={togglePopup}
               title={t("desktop.mediaPlayers")}
               aria-haspopup="menu"
-              aria-expanded={open()}
+              aria-expanded={open() ? "true" : "false"}
               style={{
                 ...ui.btn,
                 "max-width": "14em",
@@ -706,7 +714,7 @@ function MprisChrome(props: {
               title={t("desktop.mediaPlayers")}
               aria-label={t("desktop.mediaPlayers")}
               aria-haspopup="menu"
-              aria-expanded={open()}
+              aria-expanded={open() ? "true" : "false"}
               style={{
                 ...ui.btn,
                 "font-size": `${props.scale.md}px`,
@@ -736,7 +744,7 @@ function MprisChrome(props: {
                   </div>
                 )}
               </Show>
-              <Index each={players()}>
+              <For keyed={false} each={players()}>
                 {(entry) => {
                   const art = () => artworkUrl(entry().player.artwork);
                   // Keep the row alive across metadata updates. Replacing its
@@ -912,7 +920,7 @@ function MprisChrome(props: {
                     </article>
                   );
                 }}
-              </Index>
+              </For>
             </Popup>
           </Show>
         </span>
@@ -953,14 +961,11 @@ function PortalChrome(props: {
     }
     return entries;
   });
-  const active = createMemo<PortalEntry | undefined>(
-    () => requests()[0],
-    undefined,
-    { equals: samePortalPresentationEntry },
-  );
+  const active = createMemo<PortalEntry | undefined>(() => requests()[0], {
+    equals: samePortalPresentationEntry,
+  });
 
-  createEffect(() => {
-    const entry = active();
+  createEffect(active, (entry) => {
     if (!entry) return;
     setSelected(new Set<bigint>());
     setChoiceValues(
@@ -975,9 +980,9 @@ function PortalChrome(props: {
     );
     restoreFocus = document.activeElement;
     queueMicrotask(() => dialog?.focus());
-    onCleanup(() => {
+    return () => {
       if (restoreFocus instanceof HTMLElement) restoreFocus.focus();
-    });
+    };
   });
 
   const reply = (entry: PortalEntry, decision: "deny" | "grant") => {
@@ -1018,7 +1023,7 @@ function PortalChrome(props: {
               role="dialog"
               aria-modal="true"
               aria-labelledby="yas-portal-title"
-              tabIndex={-1}
+              tabindex={-1}
               onKeyDown={(event) => {
                 if (event.key === "Escape") {
                   event.preventDefault();
@@ -1453,6 +1458,8 @@ function MenuNodes(props: {
                 aria-checked={
                   node.flags & (MENU_NODE_RADIO | MENU_NODE_CHECKMARK)
                     ? checked()
+                      ? "true"
+                      : "false"
                     : undefined
                 }
                 aria-haspopup={submenu() ? "menu" : undefined}
@@ -1506,6 +1513,9 @@ function MenuNodes(props: {
 }
 
 export function DesktopChrome(props: {
+  focusedAssignment?: string | null;
+  isTerminalVisible?: (id: string) => boolean;
+  onFocusTerminal?: (id: string) => void;
   workspace: YasWorkspace;
   connections: readonly YasConnectionSnapshot[];
   connectionLabels: ReadonlyMap<string, string>;
@@ -1583,8 +1593,7 @@ export function DesktopChrome(props: {
   // detach the finger's target or discard TapButton's gesture tracking.
   const currentTrayEntry = (key: string) =>
     createMemo<TrayEntry>(
-      (previous) => trayByKey().get(key) ?? previous,
-      trayByKey().get(key)!,
+      (previous = trayByKey().get(key)!) => trayByKey().get(key) ?? previous,
     );
   const overflowTray = createMemo(() => {
     const shown = new Set(
@@ -1605,8 +1614,11 @@ export function DesktopChrome(props: {
   const desktopEnabled = createMemo(() =>
     props.connections.some((connection) => connection.supportsDesktop),
   );
+  const [terminalEntries, setTerminalEntries] = createSignal<
+    NotificationEntry[]
+  >([]);
   const notifications = createMemo<NotificationEntry[]>(() => {
-    const entries: NotificationEntry[] = [];
+    const entries = [...terminalEntries()];
     for (const snapshot of props.connections) {
       const connection = props.workspace.getConnection(snapshot.id);
       if (!snapshot.supportsDesktop || !connection) continue;
@@ -1623,8 +1635,45 @@ export function DesktopChrome(props: {
     return entries;
   });
 
+  const actOnTerminal = async (entry: NotificationEntry, action: number) => {
+    const origin = entry.terminal;
+    const connection = props.workspace.getConnection(entry.connectionId);
+    if (
+      !origin ||
+      !connection ||
+      connection.getSnapshot().bootGeneration !== entry.bootGeneration
+    )
+      return;
+    try {
+      await connection.terminalNotificationAction(
+        origin.id,
+        origin.generation,
+        entry.item.revision,
+        action,
+      );
+      if (
+        action !== YAS_TERMINAL_NOTIFICATION_DISMISS &&
+        origin.focus &&
+        connection.getSession(origin.id)?.generation === origin.generation
+      ) {
+        setBellOpen(false);
+        props.onFocusTerminal?.(origin.id);
+      }
+    } catch {
+      // A replacement, restart or action from another viewer won the race.
+      // Never focus a different generation or replay an action after reconnect.
+    }
+  };
+
   const invoke = (entry: NotificationEntry, key: string | null) => {
     if (entry.readOnly) return;
+    if (entry.terminal) {
+      void actOnTerminal(
+        entry,
+        key === null ? YAS_TERMINAL_NOTIFICATION_ACTIVATE : Number(key),
+      );
+      return;
+    }
     const store = props.workspace.getConnection(
       entry.connectionId,
     )?.desktopStore;
@@ -1636,6 +1685,10 @@ export function DesktopChrome(props: {
   };
   const dismiss = (entry: NotificationEntry) => {
     if (entry.readOnly) return;
+    if (entry.terminal) {
+      void actOnTerminal(entry, YAS_TERMINAL_NOTIFICATION_DISMISS);
+      return;
+    }
     props.workspace
       .getConnection(entry.connectionId)
       ?.desktopStore.dismiss(entry.item.notificationId, entry.item.revision);
@@ -1701,7 +1754,98 @@ export function DesktopChrome(props: {
     }
   };
 
-  createEffect(() => {
+  // Catalogue replacement and unrelated grid updates must not re-toast an
+  // old entry. Remember suppressed occasions too, until their revision retires.
+  let seen = new Map<string, NotificationEntry | null>();
+  const pendingDelivery = new WeakSet<NotificationEntry>();
+  const emptyImage = { width: 0, height: 0, png: new Uint8Array() };
+  createTrackedEffect(() => {
+    const next = new Map<string, NotificationEntry | null>();
+    const entries: NotificationEntry[] = [];
+    for (const snapshot of props.connections) {
+      for (const session of snapshot.sessions ?? []) {
+        if (session.state === "closed" || !session.generation) continue;
+        for (const notice of session.notifications ?? []) {
+          // Native Desktop handles are positive u64s. A negative composite
+          // keeps terminal identities distinct even in service-worker clicks.
+          const notificationId = -(
+            (session.ptyId << 96n) |
+            (BigInt(session.generation) << 64n) |
+            notice.revision
+          );
+          const key =
+            notificationKey(snapshot.id, notificationId) +
+            "/" +
+            snapshot.bootGeneration;
+          let entry = seen.get(key);
+          if (entry === undefined) {
+            const visible = document.visibilityState === "visible";
+            const suppressed =
+              visible &&
+              ((notice.flags & YAS_TERMINAL_NOTIFICATION_UNFOCUSED &&
+                props.focusedAssignment === session.id &&
+                document.hasFocus()) ||
+                (notice.flags & YAS_TERMINAL_NOTIFICATION_INVISIBLE &&
+                  props.isTerminalVisible?.(session.id)));
+            entry = suppressed
+              ? null
+              : {
+                  connectionId: snapshot.id,
+                  connectionLabel:
+                    props.connectionLabels.get(snapshot.id) ?? "",
+                  bootGeneration: snapshot.bootGeneration,
+                  readOnly: props.readOnlyConnections.has(snapshot.id),
+                  terminal: {
+                    id: session.id,
+                    generation: session.generation,
+                    focus: !!(notice.flags & YAS_TERMINAL_NOTIFICATION_FOCUS),
+                  },
+                  item: {
+                    notificationId,
+                    revision: notice.revision,
+                    urgency: notice.urgency,
+                    flags: 0,
+                    timeoutMs: 0,
+                    appName: "Terminal " + session.ptyId,
+                    desktopEntry: "",
+                    summary: notice.title,
+                    body: notice.body,
+                    icon: emptyImage,
+                    image: emptyImage,
+                    actions: [
+                      { key: "default", label: "" },
+                      ...notice.buttons.map((label, index) => ({
+                        key: String(
+                          YAS_TERMINAL_NOTIFICATION_ACTIVATE + index + 1,
+                        ),
+                        label,
+                      })),
+                    ],
+                  },
+                };
+            if (
+              entry &&
+              snapshot.ready &&
+              !entry.readOnly &&
+              notice.revision > (session.initialNotificationRevision ?? 0n)
+            )
+              pendingDelivery.add(entry);
+          }
+          next.set(key, entry);
+          if (entry) entries.push(entry);
+        }
+      }
+    }
+    seen = next;
+    setTerminalEntries((old) =>
+      old.length === entries.length &&
+      old.every((item, i) => item === entries[i])
+        ? old
+        : entries,
+    );
+  });
+
+  createTrackedEffect(() => {
     const cleanups: (() => void)[] = [];
     for (const snapshot of props.connections) {
       const connection = props.workspace.getConnection(snapshot.id);
@@ -1743,10 +1887,10 @@ export function DesktopChrome(props: {
         }),
       );
     }
-    onCleanup(() => cleanups.forEach((cleanup) => cleanup()));
+    return () => cleanups.forEach((cleanup) => cleanup());
   });
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     const active = new Set(
       notifications().map(
         (entry) =>
@@ -1760,6 +1904,10 @@ export function DesktopChrome(props: {
         ),
       ),
     );
+    // Deliver only after the new catalogue is visible to the toast filter.
+    for (const entry of terminalEntries()) {
+      if (pendingDelivery.delete(entry)) raise(entry);
+    }
     for (const [key, shown] of nativeShown) {
       const current = notifications().find(
         (entry) =>
@@ -1803,7 +1951,7 @@ export function DesktopChrome(props: {
     }
   };
 
-  onMount(() => {
+  onSettled(() => {
     const pressStart = (event: PointerEvent | TouchEvent) => {
       if (root && !root.contains(event.target as Node)) {
         setBellOpen(false);
@@ -1847,13 +1995,13 @@ export function DesktopChrome(props: {
     document.addEventListener("touchstart", pressStart, true);
     document.addEventListener("keydown", key, true);
     navigator.serviceWorker?.addEventListener("message", worker);
-    onCleanup(() => {
+    return () => {
       document.removeEventListener("pointerdown", pressStart, true);
       document.removeEventListener("touchstart", pressStart, true);
       document.removeEventListener("keydown", key, true);
       navigator.serviceWorker?.removeEventListener("message", worker);
       toastTimers.forEach(clearTimeout);
-    });
+    };
   });
 
   const trayButton = (entry: Accessor<TrayEntry>): JSX.Element => {
@@ -1956,7 +2104,7 @@ export function DesktopChrome(props: {
           <img
             src={icon()}
             alt=""
-            draggable={false}
+            draggable="false"
             style={{
               // Percentage dimensions follow the wider hit area and can
               // make the image's intrinsic grid size overflow the bar.
@@ -2023,7 +2171,7 @@ export function DesktopChrome(props: {
           title={t("desktop.trayOverflow")}
           aria-label={t("desktop.trayOverflow")}
           aria-haspopup="menu"
-          aria-expanded={trayOpen()}
+          aria-expanded={trayOpen() ? "true" : "false"}
           style={{ ...ui.btn, "font-size": `${props.scale.md}px` }}
         >
           ◉{overflowTray().length}
@@ -2070,8 +2218,8 @@ export function DesktopChrome(props: {
       </Show>
       <Show
         when={
-          desktopEnabled() &&
-          (notifications().length > 0 || permission() !== "granted")
+          notifications().length > 0 ||
+          (desktopEnabled() && permission() !== "granted")
         }
       >
         <TapButton
@@ -2082,7 +2230,7 @@ export function DesktopChrome(props: {
           title={t("desktop.notifications")}
           aria-label={t("desktop.notifications")}
           aria-haspopup="menu"
-          aria-expanded={bellOpen()}
+          aria-expanded={bellOpen() ? "true" : "false"}
           style={{ ...ui.btn, "font-size": `${props.scale.md}px` }}
         >
           ♢

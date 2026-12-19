@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { batch, createRoot, createSignal } from "solid-js";
+import { flush, createRoot, createSignal } from "solid-js";
 import { createDefaultStoredWorkspaceSession } from "@yas-run/core";
 import type { LeftPanel } from "../LeftDock";
 import {
@@ -89,8 +89,8 @@ describe("Git sections follow the repository", () => {
     initialCollapsed = firstRun(),
     initialRoot: string | null = "/plain",
     noRepo = true,
-  ) =>
-    createRoot((cleanup) => {
+  ) => {
+    const mounted = createRoot((cleanup) => {
       dispose = cleanup;
       const [context, setContext] = createSignal(initialRoot);
       const [inapplicable, setInapplicable] = createSignal<
@@ -105,13 +105,14 @@ describe("Git sections follow the repository", () => {
         ...dock,
         setInapplicable,
         visit(root: string | null, noRepo: boolean) {
-          batch(() => {
-            setContext(root);
-            setInapplicable(noRepo ? set("branches", "log") : none);
-          });
+          setContext(root);
+          setInapplicable(noRepo ? set("branches", "log") : none);
         },
       };
     });
+    flush();
+    return mounted;
+  };
 
   const expectGitFolded = (
     collapsed: ReadonlySet<LeftPanel>,
@@ -142,45 +143,60 @@ describe("Git sections follow the repository", () => {
     const dock = mount();
     expectGitFolded(dock.collapsed(), true);
     dock.visit("/repo", false);
+    flush();
     expectGitFolded(dock.collapsed(), false);
     dock.visit("/plain", true);
+    flush();
     expectGitFolded(dock.collapsed(), true);
     dock.visit("/other-repo", false);
+    flush();
     expectGitFolded(dock.collapsed(), false);
   });
 
   it("keeps manual collapses only for the current repository", () => {
     const dock = mount(firstRun(), "/repo", false);
     dock.toggle("branches");
+    flush();
     dock.toggle("log");
+    flush();
     expectGitFolded(dock.collapsed(), true);
     // Unrelated status refreshes must not undo the user's action.
     dock.setInapplicable(new Set<LeftPanel>());
+    flush();
     expectGitFolded(dock.collapsed(), true);
     // Local-storage and workspace snapshots must not seed a global collapse.
     expectGitFolded(dock.persistedCollapsed(), false);
     dock.visit("/other-repo", false);
+    flush();
     expectGitFolded(dock.collapsed(), false);
     dock.visit("/repo", false);
+    flush();
     expectGitFolded(dock.collapsed(), false);
   });
 
   it("does not carry a manually expanded empty section to another plain directory", () => {
     const dock = mount();
     dock.toggle("branches");
+    flush();
     dock.toggle("log");
+    flush();
     expectGitFolded(dock.collapsed(), false);
     dock.visit("/other-plain", true);
+    flush();
     expectGitFolded(dock.collapsed(), true);
   });
 
   it("resets overrides when Git availability changes without changing the root", () => {
     const dock = mount(firstRun(), "/repo", false);
     dock.toggle("branches");
+    flush();
     dock.toggle("log");
+    flush();
     dock.setInapplicable(set("branches", "log"));
+    flush();
     expectGitFolded(dock.collapsed(), true);
     dock.setInapplicable(none);
+    flush();
     expectGitFolded(dock.collapsed(), false);
   });
 
@@ -188,10 +204,14 @@ describe("Git sections follow the repository", () => {
     const dock = mount();
     expect(dock.collapsed().has("problems")).toBe(true);
     dock.toggle("explorer");
+    flush();
     dock.visit("/repo", false);
+    flush();
     expect(dock.persistedCollapsed()).toEqual(set("explorer", "problems"));
     dock.visit("/plain", true);
+    flush();
     dock.expand("log");
+    flush();
     expect(dock.collapsed().has("log")).toBe(false);
     expect(dock.collapsed().has("branches")).toBe(true);
     expect(dock.persistedCollapsed()).toEqual(set("explorer", "problems"));
@@ -201,6 +221,7 @@ describe("Git sections follow the repository", () => {
     const dock = mount(new Set(LEFT_PANELS), null);
     expectGitFolded(dock.collapsed(), true);
     dock.visit("/repo", false);
+    flush();
     expectGitFolded(dock.collapsed(), false);
   });
 });

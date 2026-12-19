@@ -1,16 +1,18 @@
+import { TerminalBadge, TerminalProgress } from "./TerminalIndicators";
 import { TapArea, TapButton } from "./TapButton";
 import {
   createSignal,
   createEffect,
   createMemo,
-  on,
-  onMount,
-  onCleanup,
+  onSettled,
   Show,
   For,
-  type JSX,
+  createTrackedEffect,
+  createStore,
+  reconcile,
+  untrack,
 } from "solid-js";
-import { createStore, reconcile } from "solid-js/store";
+import type { JSX } from "@solidjs/web";
 import {
   YasTerminal,
   YasSurfaceView,
@@ -585,7 +587,9 @@ export function SwitcherOverlay(props: {
   const chrome = () => overlayChromeStyles(theme(), dark(), scale());
   // A mode prefix Ctrl+B # / @ / > typed for the viewer. Read once, at mount:
   // the field is theirs from the first keystroke after that.
-  const [query, setQuery] = createSignal(props.initialQuery ?? "");
+  const [query, setQuery] = createSignal(
+    untrack(() => props.initialQuery) ?? "",
+  );
   const [searchResults, setSearchResults] = createSignal<
     YasSearchResult[] | null
   >(null);
@@ -594,7 +598,7 @@ export function SwitcherOverlay(props: {
   // mouseenter events (from keyboard navigation) don't hijack selection.
   let pointerMovedSinceKey = true;
   const [newTerminalMode, setNewTerminalMode] = createSignal(
-    props.initialNewTerminalMode ?? false,
+    untrack(() => props.initialNewTerminalMode) ?? false,
   );
   const [killPickerSessionId, setKillPickerSessionId] =
     createSignal<SessionId | null>(null);
@@ -610,8 +614,8 @@ export function SwitcherOverlay(props: {
   const [fileResults, setFileResults] = createSignal<string[]>([]);
   // Warm the local index cache so the list is usually in hand by the
   // first "@" keystroke.
-  onMount(() => props.fileSearchWarm?.());
-  createEffect(() => {
+  onSettled(() => props.fileSearchWarm?.());
+  createTrackedEffect(() => {
     if (!isFileSearch()) {
       setFileResults([]);
       return;
@@ -634,44 +638,49 @@ export function SwitcherOverlay(props: {
   const [symbolPending, setSymbolPending] = createSignal(false);
   // Reactive because the active IDE session can change while the switcher is
   // open. Release the old root's lease and warm the new one in that case.
-  createEffect(() => {
-    const release = props.symbolSearchWarm?.();
-    if (release) onCleanup(release);
-  });
-  createEffect(() => {
-    if (!isSymbolSearch() || !props.symbolSearch) {
-      setSymbolResults([]);
-      setSymbolPending(false);
-      return;
-    }
-    // The async search itself runs from a timer and cannot establish Solid
-    // dependencies. Track readiness here so a query attempted before the LSP
-    // attached (or while it returned WARMING) is not permanently empty.
-    props.symbolSearchGeneration?.();
-    const q = symbolQuery();
-    const search = props.symbolSearch;
-    let cancelled = false;
-    setSymbolPending(true);
-    const timer = setTimeout(() => {
-      search(q)
-        .then((hits) => {
-          if (!cancelled) {
-            setSymbolResults(hits);
-            setSymbolPending(false);
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setSymbolResults([]);
-            setSymbolPending(false);
-          }
-        });
-    }, 120);
-    onCleanup(() => {
-      cancelled = true;
-      clearTimeout(timer);
-    });
-  });
+  createEffect(
+    () => props.symbolSearchWarm,
+    (warm) => warm?.(),
+  );
+  createEffect(
+    () => {
+      if (!isSymbolSearch() || !props.symbolSearch) return null;
+      // The async search itself runs from a timer and cannot establish Solid
+      // dependencies. Track readiness here so a query attempted before the LSP
+      // attached (or while it returned WARMING) is not permanently empty.
+      props.symbolSearchGeneration?.();
+      return { q: symbolQuery(), search: props.symbolSearch };
+    },
+    (request) => {
+      if (!request) {
+        setSymbolResults([]);
+        setSymbolPending(false);
+        return;
+      }
+      const { q, search } = request;
+      let cancelled = false;
+      setSymbolPending(true);
+      const timer = setTimeout(() => {
+        search(q)
+          .then((hits) => {
+            if (!cancelled) {
+              setSymbolResults(hits);
+              setSymbolPending(false);
+            }
+          })
+          .catch(() => {
+            if (!cancelled) {
+              setSymbolResults([]);
+              setSymbolPending(false);
+            }
+          });
+      }, 120);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+      };
+    },
+  );
   const inlineCmd = () =>
     !isCommand() && query().includes(">")
       ? query()
@@ -732,31 +741,32 @@ export function SwitcherOverlay(props: {
     },
   );
 
-  createEffect(() => {
-    if (!searching()) {
-      setSearchResults(null);
-      return;
-    }
+  createEffect(
+    () => (searching() ? searchPart() : null),
+    (part) => {
+      if (part === null) {
+        setSearchResults(null);
+        return;
+      }
+      let cancelled = false;
+      workspace
+        .search(part)
+        .then((results) => {
+          if (!cancelled) setSearchResults(results);
+        })
+        .catch(() => {
+          if (!cancelled) setSearchResults([]);
+        });
 
-    const part = searchPart();
-    let cancelled = false;
-    workspace
-      .search(part)
-      .then((results) => {
-        if (!cancelled) setSearchResults(results);
-      })
-      .catch(() => {
-        if (!cancelled) setSearchResults([]);
-      });
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
 
-    onCleanup(() => {
-      cancelled = true;
-    });
-  });
-
-  onMount(() => {
+  onSettled(() => {
     if (!wrapperRef || !searchRef) return;
-    onCleanup(retainSwitcherFocus(wrapperRef, searchRef));
+    return retainSwitcherFocus(wrapperRef, searchRef);
   });
 
   const sessionsById = createMemo(
@@ -844,6 +854,7 @@ export function SwitcherOverlay(props: {
       if (
         session.tag.toLowerCase().includes(needle) ||
         (session.title ?? "").toLowerCase().includes(needle) ||
+        (session.badge ?? "").toLowerCase().includes(needle) ||
         (session.command ?? "").toLowerCase().includes(needle) ||
         labelConnIds.has(session.connectionId)
       ) {
@@ -1391,13 +1402,16 @@ export function SwitcherOverlay(props: {
   const [sectionStore, setSectionStore] = createStore<StoredSwitcherSection[]>(
     [],
   );
-  createEffect(() => {
-    const next = buildSections().map((section) => ({
-      ...section,
-      key: `section:${section.title}`,
-    }));
-    setSectionStore(reconcile(next, { key: "key" }));
-  });
+  createEffect(
+    () =>
+      buildSections().map((section) => ({
+        ...section,
+        key: `section:${section.title}`,
+      })),
+    (next) => {
+      setSectionStore(reconcile(next, "key"));
+    },
+  );
   const sections = () => sectionStore;
 
   const flatItems = createMemo(() =>
@@ -1416,60 +1430,62 @@ export function SwitcherOverlay(props: {
   });
 
   // Clamp selected index when flatItems changes.
-  createEffect(() => {
-    const len = flatItems().length;
-    setSelectedIdx((current) => {
-      if (len === 0) return 0;
-      return Math.min(current, len - 1);
-    });
-  });
+  createEffect(
+    () => flatItems().length,
+    (len) => {
+      setSelectedIdx((current) => {
+        if (len === 0) return 0;
+        return Math.min(current, len - 1);
+      });
+    },
+  );
 
   // Resolve the launcher's application shelf as soon as it exists. Icons are
   // small catalog metadata, not video frames; making each row wait for viewport
   // admission left the menu visibly filling for seconds.
-  createEffect(() => {
-    const tokens = flatItems()
-      .filter((item): item is AppItem => item.type === "app")
-      .map((item) => `${item.connectionId} ${item.appId}`);
-    if (tokens.length > 0) requestIconTokens(tokens);
-  });
+  createEffect(
+    () =>
+      flatItems()
+        .filter((item): item is AppItem => item.type === "app")
+        .map((item) => `${item.connectionId} ${item.appId}`),
+    (tokens) => {
+      if (tokens.length > 0) requestIconTokens(tokens);
+    },
+  );
 
   // Reset selection when query changes.
-  createEffect(() => {
-    void query();
+  createEffect(query, () => {
     setSelectedIdx(0);
     setKillPickerSessionId(null);
   });
 
   // When the "New terminal on…" picker opens, pre-select the default remote.
-  // `on` limits this to the open transition: flatItems rebuilds on every
+  // Track only the open transition: flatItems rebuilds on every
   // workspace snapshot (remote statuses), and re-running here would snap the
   // selection back to the default while the user is arrow-keying away.
-  createEffect(
-    on(newTerminalMode, (open) => {
-      if (!open) return;
-      const dflt = props.defaultRemote;
-      if (!dflt) return;
-      const idx = flatItems().findIndex(
-        (i) => i.type === "remote" && (i as RemoteItem).remoteName === dflt,
-      );
-      if (idx >= 0) setSelectedIdx(idx);
-    }),
-  );
+  createEffect(newTerminalMode, (open) => {
+    if (!open) return;
+    const dflt = props.defaultRemote;
+    if (!dflt) return;
+    const idx = flatItems().findIndex(
+      (i) => i.type === "remote" && (i as RemoteItem).remoteName === dflt,
+    );
+    if (idx >= 0) setSelectedIdx(idx);
+  });
 
   // Narrow viewport: hide preview sidebar, shrink thumbnails.
   const [narrow, setNarrow] = createSignal(window.innerWidth < 640);
   let itemsScrollerRef!: HTMLDivElement;
-  onMount(() => {
+  onSettled(() => {
     const mq = matchMedia("(max-width: 639px)");
     const handler = () => setNarrow(mq.matches);
     mq.addEventListener?.("change", handler);
-    onCleanup(() => mq.removeEventListener?.("change", handler));
+    return () => mq.removeEventListener?.("change", handler);
   });
 
   // Keep keyboard selection in view.
-  createEffect(() => {
-    const el = itemRefs[selectedIdx()];
+  createEffect(selectedIdx, (index) => {
+    const el = itemRefs[index];
     if (el && itemsScrollerRef) revealSwitcherItem(itemsScrollerRef, el);
   });
 
@@ -2013,6 +2029,7 @@ export function SwitcherOverlay(props: {
                                   setSelectedIdx(index());
                               }}
                               style={{
+                                position: "relative",
                                 display: "flex",
                                 "align-items": "stretch",
                                 gap: `${scale().tightGap}px`,
@@ -2033,6 +2050,19 @@ export function SwitcherOverlay(props: {
                               }}
                             >
                               <ItemSquare item={item} selected={selected()} />
+                              <Show
+                                when={
+                                  item.type === "session" &&
+                                  sessionsById().get(item.sessionId)
+                                }
+                              >
+                                {(session) => (
+                                  <TerminalProgress
+                                    progress={session().progress}
+                                    theme={theme()}
+                                  />
+                                )}
+                              </Show>
 
                               <div
                                 style={{
@@ -2090,6 +2120,19 @@ export function SwitcherOverlay(props: {
                                   </span>
                                   <Show
                                     when={
+                                      item.type === "session" &&
+                                      sessionsById().get(item.sessionId)
+                                    }
+                                  >
+                                    {(session) => (
+                                      <TerminalBadge
+                                        session={session()}
+                                        theme={theme()}
+                                      />
+                                    )}
+                                  </Show>
+                                  <Show
+                                    when={
                                       (item.type === "session" &&
                                         (item as SessionItem).focused) ||
                                       (item.type === "surface" &&
@@ -2106,8 +2149,10 @@ export function SwitcherOverlay(props: {
                                       reads as decoration. */}
                                   <Show
                                     when={
-                                      item.type === "surface" &&
-                                      (item as SurfaceItem).attention
+                                      (item.type === "surface" &&
+                                        item.attention) ||
+                                      (item.type === "session" &&
+                                        props.hasAttention?.(item.sessionId))
                                     }
                                   >
                                     {/* ui.badge's metrics written out rather

@@ -1,3 +1,4 @@
+import { TerminalProgress } from "../TerminalIndicators";
 /**
  * A sway-like container workspace. Horizontal, vertical, tabbed, and stacking
  * containers compose freely; floating windows share that workspace through a
@@ -9,15 +10,14 @@ import {
   createSignal,
   createEffect,
   createMemo,
-  on,
-  onMount,
+  onSettled,
   onCleanup,
   untrack,
-  batch,
   Show,
   For,
-  type JSX,
+  createTrackedEffect,
 } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import {
   YasTerminal,
   YasSurfaceView,
@@ -363,20 +363,23 @@ export function LayoutContainer(props: {
     liveSessions().map((session) => session.id),
   );
   const [surfaceTitleRevision, setSurfaceTitleRevision] = createSignal(0);
-  createEffect(() => {
-    const releases: (() => void)[] = [];
-    for (const snapshot of workspaceState().connections) {
-      const connection = workspace.getConnection(snapshot.id);
-      if (connection) {
-        releases.push(
-          connection.surfaceStore.onChange(() =>
-            setSurfaceTitleRevision((revision) => revision + 1),
-          ),
-        );
+  createEffect(
+    () => workspaceState().connections,
+    (connections) => {
+      const releases: (() => void)[] = [];
+      for (const snapshot of connections) {
+        const connection = workspace.getConnection(snapshot.id);
+        if (connection) {
+          releases.push(
+            connection.surfaceStore.onChange(() =>
+              setSurfaceTitleRevision((revision) => revision + 1),
+            ),
+          );
+        }
       }
-    }
-    onCleanup(() => releases.forEach((release) => release()));
-  });
+      return () => releases.forEach((release) => release());
+    },
+  );
 
   function assignmentTitle(assignment: string): string {
     if (isTileAssignment(assignment) || isWebAssignment(assignment)) {
@@ -399,7 +402,7 @@ export function LayoutContainer(props: {
     return session ? floatingWindowTitle(assignment, [session], null) : "";
   }
 
-  const [root, setRoot] = createSignal(props.layout.root);
+  const [root, setRoot] = createSignal(untrack(() => props.layout.root));
   const panes = createMemo(() => enumeratePanes(root()));
   const paneIds = createMemo(() => panes().map((pane) => pane.id));
   // A terminal is created only after its destination has real browser
@@ -414,8 +417,8 @@ export function LayoutContainer(props: {
   // ephemeral live assignments as their remotes arrive, while retaining every
   // unresolved ref separately so a detached remote cannot erase session state.
   let pendingRefs: Record<string, string> = uniquePaneValues(
-    props.storedAssignments ?? {},
-    paneIds(),
+    untrack(() => props.storedAssignments) ?? {},
+    untrack(paneIds),
   );
   const [pendingRefsRevision, setPendingRefsRevision] = createSignal(0);
   const [resolvingRefs, setResolvingRefs] = createSignal(
@@ -430,7 +433,7 @@ export function LayoutContainer(props: {
   // compaction runs. A microtask is intentional: connection snapshots,
   // surface placement, and this component's assignment callbacks all settle
   // synchronously from the same catalogue publication.
-  createEffect(() => {
+  createTrackedEffect(() => {
     if (initialPlacementPassComplete()) return;
     const connections = workspaceState().connections;
     if (connections.length === 0 || connections.some((conn) => !conn.ready))
@@ -449,7 +452,7 @@ export function LayoutContainer(props: {
   }
 
   const [layoutState, setLayoutState] = createSignal<LayoutAssignments>(
-    (() => {
+    untrack(() => {
       // The effect below resolves saved stable refs as sessions arrive. An
       // empty record means every window is parked; only a fresh layout without
       // a saved assignment record may auto-fill.
@@ -466,13 +469,13 @@ export function LayoutContainer(props: {
         lruSessionIds: props.lruSessionIds,
       });
       return assignSessionsToPanes(panes(), orderedSessionIds);
-    })(),
+    }),
   );
 
-  let lastLayout = props.layout;
+  let lastLayout = untrack(() => props.layout);
 
   // React to external layout changes.
-  createEffect(() => {
+  createTrackedEffect(() => {
     const layout = props.layout;
     if (layout === lastLayout) return;
 
@@ -528,7 +531,7 @@ export function LayoutContainer(props: {
     }
   }
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     pendingRefsRevision();
     const entries = Object.entries(pendingRefs);
     if (entries.length === 0) {
@@ -619,7 +622,7 @@ export function LayoutContainer(props: {
   // Capture identities for assignments created after hydration as soon as
   // their native mapping is available. This closes the reconnect window
   // between a user's pane edit and the next backend patch.
-  createEffect(() => {
+  createTrackedEffect(() => {
     pendingRefsRevision();
     const liveById = new Map(
       liveSessions().map((session) => [session.id, session]),
@@ -709,7 +712,7 @@ export function LayoutContainer(props: {
     return { replacements, connectionIds };
   });
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     if (!connected()) return;
     // Skip reconciliation while the initial backend-session restore is still
     // waiting on a present remote's first catalogue.
@@ -760,7 +763,7 @@ export function LayoutContainer(props: {
     return stored && ids.length > 1 && ids.includes(stored) ? stored : null;
   }
   const [focusedPaneId, setFocusedPaneId] = createSignal<string | null>(
-    (() => {
+    untrack(() => {
       const solo = restoredSoloedPaneId();
       if (solo) return solo;
       const stored = props.storedFocusedPaneId;
@@ -773,7 +776,7 @@ export function LayoutContainer(props: {
         paneIds()[0] ??
         null
       );
-    })(),
+    }),
   );
   let layoutElement!: HTMLDivElement;
   let recentPaneIds: string[] = [];
@@ -781,7 +784,9 @@ export function LayoutContainer(props: {
   const [nextSplitDirection, setNextSplitDirection] =
     createSignal<TiledLayout | null>(null);
   const [parkedPlacements, setParkedPlacements] =
-    createSignal<WorkspacePanePlacements>(props.storedParkedPlacements ?? {});
+    createSignal<WorkspacePanePlacements>(
+      untrack(() => props.storedParkedPlacements) ?? {},
+    );
 
   function placementRef(assignment: string): string | null {
     const surface = parseSurfaceAssignment(assignment);
@@ -813,11 +818,13 @@ export function LayoutContainer(props: {
       : placement;
   }
 
-  createEffect(() => props.onParkedPlacementsChange?.(parkedPlacements()));
+  createEffect(parkedPlacements, (value) => {
+    props.onParkedPlacementsChange?.(value);
+  });
 
   // Any explicit placement consumes the remembered slot, including a drag
   // into a different container. Parking publishes both changes in one batch.
-  createEffect(() => {
+  createTrackedEffect(() => {
     const shown = new Set(
       Object.values(layoutState().assignments)
         .filter((value): value is string => value != null)
@@ -832,8 +839,7 @@ export function LayoutContainer(props: {
     });
   });
 
-  createEffect(() => {
-    const paneId = focusedPaneId();
+  createEffect(focusedPaneId, (paneId) => {
     if (!paneId) return;
     recentPaneIds = [
       paneId,
@@ -844,8 +850,8 @@ export function LayoutContainer(props: {
   // A new attached workspace can reuse the same component instance.
   // Reset its ephemeral assignments atomically and begin a fresh resolution
   // generation so a late tab lookup from the previous session cannot land.
-  let lastRestoreKey = props.restoreKey;
-  createEffect(() => {
+  let lastRestoreKey = untrack(() => props.restoreKey);
+  createTrackedEffect(() => {
     const restoreKey = props.restoreKey;
     if (restoreKey === lastRestoreKey) return;
     lastRestoreKey = restoreKey;
@@ -861,15 +867,11 @@ export function LayoutContainer(props: {
     const ids = paneIds();
     const assignments: Record<string, null> = {};
     for (const id of ids) assignments[id] = null;
-    batch(() => {
-      setLayoutState({ assignments });
-      const storedFocus = restoredSoloedPaneId() ?? props.storedFocusedPaneId;
-      setFocusedPaneId(
-        storedFocus && ids.includes(storedFocus)
-          ? storedFocus
-          : (ids[0] ?? null),
-      );
-    });
+    setLayoutState({ assignments });
+    const storedFocus = restoredSoloedPaneId() ?? props.storedFocusedPaneId;
+    setFocusedPaneId(
+      storedFocus && ids.includes(storedFocus) ? storedFocus : (ids[0] ?? null),
+    );
   });
 
   /**
@@ -884,17 +886,17 @@ export function LayoutContainer(props: {
    * Stored alongside the tree in the backend workspace's KV record.
    */
   const [soloedPaneId, setSoloedPaneId] = createSignal<string | null>(
-    restoredSoloedPaneId(),
+    untrack(restoredSoloedPaneId),
   );
   // Surface components survive weight/rect changes. Remeasure their final
   // boxes after every layout update, including updates that leave visibility
   // unchanged and therefore do not rerun the binding's visibility effect.
-  const surfaceResizeRevision = createMemo<number>((revision) => {
+  const surfaceResizeRevision = createMemo<number>((revision = 0) => {
     root();
     soloedPaneId();
     props.fontSize;
     return revision + 1;
-  }, 0);
+  });
   function toggleSolo(paneId: string) {
     // Nothing to solo against in a single-pane layout.
     if (paneIds().length < 2) return;
@@ -904,32 +906,34 @@ export function LayoutContainer(props: {
   // A pane id only means something against the tree that minted it, so any
   // change of shape drops the solo rather than soloing whatever now sits at
   // that path.
-  let soloRoot = root();
-  let soloRestoreKey = props.restoreKey;
-  createEffect(() => {
-    const currentRoot = root();
-    const ids = paneIds();
-    const solo = untrack(soloedPaneId);
-    const treeChanged = currentRoot !== soloRoot;
-    soloRoot = currentRoot;
-    const restoreKey = props.restoreKey;
-    if (restoreKey !== soloRestoreKey) {
-      soloRestoreKey = restoreKey;
-      setSoloedPaneId(untrack(restoredSoloedPaneId));
-      return;
-    }
-    if (solo && (treeChanged || !ids.includes(solo) || ids.length < 2)) {
-      setSoloedPaneId(null);
-    }
+  let soloRoot = untrack(root);
+  let soloRestoreKey = untrack(() => props.restoreKey);
+  createEffect(
+    () => [root(), paneIds(), props.restoreKey] as const,
+    ([currentRoot, ids, restoreKey]) => {
+      const solo = untrack(soloedPaneId);
+      const treeChanged = currentRoot !== soloRoot;
+      soloRoot = currentRoot;
+      if (restoreKey !== soloRestoreKey) {
+        soloRestoreKey = restoreKey;
+        setSoloedPaneId(untrack(restoredSoloedPaneId));
+        return;
+      }
+      if (solo && (treeChanged || !ids.includes(solo) || ids.length < 2)) {
+        setSoloedPaneId(null);
+      }
+    },
+  );
+  createEffect(soloedPaneId, (value) => {
+    props.onSoloedPaneChange?.(value);
   });
-  createEffect(() => props.onSoloedPaneChange?.(soloedPaneId()));
 
   // An empty leaf is not a reusable slot. Once restore has had a chance to
   // resolve stable identities, remove every unoccupied branch before any new
   // surface placement is released by onAssignmentsResolved. The sole exception
   // is one plain leaf when the workspace has no content at all: that is the
   // empty-workspace launcher, never a gap beside a real window.
-  createEffect(() => {
+  createTrackedEffect(() => {
     pendingTerminalRevision();
     if (resolvingRefs() || !initialPlacementPassComplete()) return;
     const previous = layoutState();
@@ -969,14 +973,12 @@ export function LayoutContainer(props: {
       nextPanes.find(({ id }) => compacted.assignments[id] != null)?.id ??
       nextPanes[0]?.id ??
       null;
-    batch(() => {
-      pendingRefs = nextPending;
-      touchPendingRefs();
-      setSoloedPaneId(null);
-      setLayoutState({ assignments: compacted.assignments });
-      updateRoot(compacted.root);
-      setFocusedPaneId(nextFocus);
-    });
+    pendingRefs = nextPending;
+    touchPendingRefs();
+    setSoloedPaneId(null);
+    setLayoutState({ assignments: compacted.assignments });
+    updateRoot(compacted.root);
+    setFocusedPaneId(nextFocus);
   });
 
   // Derive the focused session from the focused pane.
@@ -989,22 +991,24 @@ export function LayoutContainer(props: {
   });
 
   // Keep focusedPaneId valid when panes change.
-  createEffect(() => {
-    const fpId = focusedPaneId();
-    if (fpId != null && !paneIds().includes(fpId)) {
-      setFocusedPaneId(paneIds()[0] ?? null);
-    }
-  });
+  createEffect(
+    () => [focusedPaneId(), paneIds()] as const,
+    ([focused, ids]) => {
+      if (focused != null && !ids.includes(focused))
+        setFocusedPaneId(ids[0] ?? null);
+    },
+  );
 
   // Push our derived session up to Workspace.
-  createEffect(() => {
-    if (resolvingRefs()) return;
-    const request = terminalFocusRequest(
-      focusedPaneSessionId(),
-      props.focusedSessionId,
-    );
-    if (request) props.onFocusSession(request);
-  });
+  createEffect(
+    () =>
+      resolvingRefs()
+        ? null
+        : terminalFocusRequest(focusedPaneSessionId(), props.focusedSessionId),
+    (request) => {
+      if (request) props.onFocusSession(request);
+    },
+  );
 
   // Allow Workspace to focus a specific session's pane (e.g. from menu).
   // If the session is already visible in a pane, focus that pane.
@@ -1026,9 +1030,12 @@ export function LayoutContainer(props: {
     }
   }
 
-  createEffect(() => {
-    props.onFocusBySession?.(focusBySession);
-  });
+  createEffect(
+    () => props.onFocusBySession,
+    (register) => {
+      register?.(focusBySession);
+    },
+  );
 
   function moveToPane(
     value: string,
@@ -1088,39 +1095,40 @@ export function LayoutContainer(props: {
     // pane's focus effect can also re-assert DOM focus before focus moves,
     // stealing the caret on every cross-pane open (Explorer click, dock
     // restore). Publish the ref edit, assignment and focus as one state.
-    batch(() => {
-      forgetPendingRef(pane);
-      if (effectiveSource && sourcePending) {
-        pendingRefs[pane] = sourcePending;
-        if (targetPending) pendingRefs[effectiveSource] = targetPending;
-        else delete pendingRefs[effectiveSource];
-        touchPendingRefs();
-      }
-      setLayoutState((prev) => {
-        const assignments = assignmentsAfterDrop(
-          prev.assignments,
-          value,
-          pane,
-          fromPaneId,
-          valid,
-        );
-        return assignments ? { ...prev, assignments } : prev;
-      });
-      setFocusedPaneId(pane);
+    forgetPendingRef(pane);
+    if (effectiveSource && sourcePending) {
+      pendingRefs[pane] = sourcePending;
+      if (targetPending) pendingRefs[effectiveSource] = targetPending;
+      else delete pendingRefs[effectiveSource];
+      touchPendingRefs();
+    }
+    setLayoutState((prev) => {
+      const assignments = assignmentsAfterDrop(
+        prev.assignments,
+        value,
+        pane,
+        fromPaneId,
+        valid,
+      );
+      return assignments ? { ...prev, assignments } : prev;
     });
+    setFocusedPaneId(pane);
   }
 
   function moveSessionToPane(sessionId: SessionId, targetPaneId: string) {
     moveToPane(sessionId, targetPaneId);
   }
 
-  createEffect(() => {
-    props.onMoveSessionToPane?.(moveSessionToPane);
-  });
-  createEffect(() => {
-    const unregister = props.onMoveToPane?.(moveToPane);
-    if (unregister) onCleanup(unregister);
-  });
+  createEffect(
+    () => props.onMoveSessionToPane,
+    (register) => {
+      register?.(moveSessionToPane);
+    },
+  );
+  createEffect(
+    () => props.onMoveToPane,
+    (register) => register?.(moveToPane),
+  );
 
   /** Add one view tab. Root + assignment rekeying is one batch so no
    * intermediate frame can duplicate or lose either surface. */
@@ -1144,25 +1152,23 @@ export function LayoutContainer(props: {
     if (!inserted) return false;
 
     const sourcePending = pendingRefs[sourcePaneId];
-    batch(() => {
-      forgetPendingRef(inserted.newPaneId);
-      if (sourcePending && inserted.sourcePaneId !== sourcePaneId) {
-        delete pendingRefs[sourcePaneId];
-        pendingRefs[inserted.sourcePaneId] = sourcePending;
-        touchPendingRefs();
+    forgetPendingRef(inserted.newPaneId);
+    if (sourcePending && inserted.sourcePaneId !== sourcePaneId) {
+      delete pendingRefs[sourcePaneId];
+      pendingRefs[inserted.sourcePaneId] = sourcePending;
+      touchPendingRefs();
+    }
+    setLayoutState((state) => {
+      const assignments = { ...state.assignments };
+      if (inserted.sourcePaneId !== sourcePaneId) {
+        delete assignments[sourcePaneId];
+        assignments[inserted.sourcePaneId] = sourceValue;
       }
-      setLayoutState((state) => {
-        const assignments = { ...state.assignments };
-        if (inserted.sourcePaneId !== sourcePaneId) {
-          delete assignments[sourcePaneId];
-          assignments[inserted.sourcePaneId] = sourceValue;
-        }
-        assignments[inserted.newPaneId] = value;
-        return { ...state, assignments };
-      });
-      updateRoot(inserted.root);
-      setFocusedPaneId(activate ? inserted.newPaneId : inserted.sourcePaneId);
+      assignments[inserted.newPaneId] = value;
+      return { ...state, assignments };
     });
+    updateRoot(inserted.root);
+    setFocusedPaneId(activate ? inserted.newPaneId : inserted.sourcePaneId);
     return true;
   }
 
@@ -1176,10 +1182,10 @@ export function LayoutContainer(props: {
     return addTabToPane(value, sourcePaneId, true);
   }
 
-  createEffect(() => {
-    const unregister = props.onTabIntoPane?.(tabIntoPane);
-    if (unregister) onCleanup(unregister);
-  });
+  createEffect(
+    () => props.onTabIntoPane,
+    (register) => register?.(tabIntoPane),
+  );
 
   /** Ordinary opens add a child using the container layout the user selected.
    * A lone root defaults to a geometric split. Tabs are therefore only made by
@@ -1238,14 +1244,14 @@ export function LayoutContainer(props: {
     return true;
   }
 
-  createEffect(() => {
-    const unregister = props.onOpenInContainer?.(openInContainer);
-    if (unregister) onCleanup(unregister);
-  });
-  createEffect(() => {
-    const unregister = props.onOpenTabInPane?.(openTabInPane);
-    if (unregister) onCleanup(unregister);
-  });
+  createEffect(
+    () => props.onOpenInContainer,
+    (register) => register?.(openInContainer),
+  );
+  createEffect(
+    () => props.onOpenTabInPane,
+    (register) => register?.(openTabInPane),
+  );
 
   // Open a populated container beside the target. The pure engine extends a
   // matching parent (sway's flat split containers) and nests only when the
@@ -1294,9 +1300,12 @@ export function LayoutContainer(props: {
     applyLayoutMutation(mutation);
   }
 
-  createEffect(() => {
-    props.onSplitPane?.(splitPane);
-  });
+  createEffect(
+    () => props.onSplitPane,
+    (register) => {
+      register?.(splitPane);
+    },
+  );
 
   let terminalReservationSequence = 0;
 
@@ -1423,16 +1432,14 @@ export function LayoutContainer(props: {
       settled = true;
       if (!layoutAlive) return;
       const currentPaneId = paneId();
-      batch(() => {
-        pendingTerminalLeaves.delete(leaf);
-        touchPendingTerminals();
-        if (
-          inserted &&
-          currentPaneId &&
-          layoutState().assignments[currentPaneId] == null
-        )
-          removePaneWithPlacement(currentPaneId, false);
-      });
+      pendingTerminalLeaves.delete(leaf);
+      touchPendingTerminals();
+      if (
+        inserted &&
+        currentPaneId &&
+        layoutState().assignments[currentPaneId] == null
+      )
+        removePaneWithPlacement(currentPaneId, false);
     };
     const size = terminalPaneSize(leaf);
     if (!size) {
@@ -1449,21 +1456,19 @@ export function LayoutContainer(props: {
         const canCommit =
           currentPaneId != null &&
           layoutState().assignments[currentPaneId] == null;
-        batch(() => {
-          pendingTerminalLeaves.delete(leaf);
-          touchPendingTerminals();
-          if (canCommit) moveToPane(assignment, currentPaneId);
-        });
+        pendingTerminalLeaves.delete(leaf);
+        touchPendingTerminals();
+        if (canCommit) moveToPane(assignment, currentPaneId);
         return canCommit;
       },
       cancel,
     };
   }
 
-  createEffect(() => {
-    const unregister = props.onReserveTerminalPane?.(reserveTerminalPane);
-    if (unregister) onCleanup(unregister);
-  });
+  createEffect(
+    () => props.onReserveTerminalPane,
+    (register) => register?.(reserveTerminalPane),
+  );
 
   /** Restoring a parked item as floating adds an independent window. */
   function addFloatingWindow(
@@ -1492,27 +1497,25 @@ export function LayoutContainer(props: {
       );
       if (paneId) {
         const index = Number(paneId);
-        batch(() => {
-          setLayoutState((previous) => ({
-            ...previous,
-            assignments: {
-              ...previous.assignments,
-              [paneId]: value,
-            },
-          }));
-          if (requestedRect && Number.isInteger(index)) {
-            updateRoot({
-              ...current,
-              children: current.children.map((child, childIndex) =>
-                childIndex === index
-                  ? { ...child, rect: clampRect(requestedRect) }
-                  : child,
-              ),
-            });
-          }
-          setFocusedPaneId(paneId);
-          raisePane(paneId);
-        });
+        setLayoutState((previous) => ({
+          ...previous,
+          assignments: {
+            ...previous.assignments,
+            [paneId]: value,
+          },
+        }));
+        if (requestedRect && Number.isInteger(index)) {
+          updateRoot({
+            ...current,
+            children: current.children.map((child, childIndex) =>
+              childIndex === index
+                ? { ...child, rect: clampRect(requestedRect) }
+                : child,
+            ),
+          });
+        }
+        setFocusedPaneId(paneId);
+        raisePane(paneId);
         return true;
       }
     }
@@ -1579,9 +1582,12 @@ export function LayoutContainer(props: {
     removePane(paneId, false);
   }
 
-  createEffect(() => {
-    props.onClearPaneAssignment?.(clearPaneAssignment);
-  });
+  createEffect(
+    () => props.onClearPaneAssignment,
+    (register) => {
+      register?.(clearPaneAssignment);
+    },
+  );
 
   /** Close one assignment using the same resource-specific dispatch as the
    * global close action. Surface removal waits for the catalogue. */
@@ -1613,7 +1619,7 @@ export function LayoutContainer(props: {
    * before dispatch and removed by the common compaction effect.
    */
   function removePane(paneId: string, closeContent: boolean) {
-    batch(() => removePaneWithPlacement(paneId, closeContent));
+    removePaneWithPlacement(paneId, closeContent);
   }
 
   function removePaneWithPlacement(paneId: string, closeContent: boolean) {
@@ -1662,13 +1668,11 @@ export function LayoutContainer(props: {
             pendingTerminalLeaves.has(pane.leaf)),
       );
       if (retained.length === 0) {
-        batch(() => {
-          forgetPendingRef(paneId);
-          setLayoutState((state) => ({
-            ...state,
-            assignments: { ...state.assignments, [paneId]: null },
-          }));
-        });
+        forgetPendingRef(paneId);
+        setLayoutState((state) => ({
+          ...state,
+          assignments: { ...state.assignments, [paneId]: null },
+        }));
         props.onCollapseToSingle?.(null);
         if (closeContent) closeAssignment(removed);
         return;
@@ -1684,16 +1688,14 @@ export function LayoutContainer(props: {
               ?.id ??
             retained[0]?.id ??
             null);
-      batch(() => {
-        forgetPendingRef(paneId);
-        if (untrack(soloedPaneId) === paneId) setSoloedPaneId(null);
-        setRaiseOrder((order) => order.filter((id) => id !== paneId));
-        setLayoutState((state) => ({
-          ...state,
-          assignments: { ...state.assignments, [paneId]: null },
-        }));
-        setFocusedPaneId(nextFocus);
-      });
+      forgetPendingRef(paneId);
+      if (untrack(soloedPaneId) === paneId) setSoloedPaneId(null);
+      setRaiseOrder((order) => order.filter((id) => id !== paneId));
+      setLayoutState((state) => ({
+        ...state,
+        assignments: { ...state.assignments, [paneId]: null },
+      }));
+      setFocusedPaneId(nextFocus);
       // Publish the stable visual state before a synchronous catalogue/focus
       // update from the close can arrive.
       if (closeContent) closeAssignment(removed);
@@ -1705,14 +1707,12 @@ export function LayoutContainer(props: {
     // With no other content, retain one launcher leaf. It is the empty
     // workspace itself, not a structural gap next to another pane.
     if (currentPanes.length <= 1) {
-      batch(() => {
-        forgetPendingRef(paneId);
-        setLayoutState((state) => ({
-          ...state,
-          assignments: { ...state.assignments, [paneId]: null },
-        }));
-        setFocusedPaneId(paneId);
-      });
+      forgetPendingRef(paneId);
+      setLayoutState((state) => ({
+        ...state,
+        assignments: { ...state.assignments, [paneId]: null },
+      }));
+      setFocusedPaneId(paneId);
       return;
     }
 
@@ -1767,15 +1767,13 @@ export function LayoutContainer(props: {
       const depth = raisedPaneId.split(".").length;
       return [target.id.split(".").slice(0, depth).join(".")];
     });
-    batch(() => {
-      pendingRefs = nextPending;
-      touchPendingRefs();
-      setSoloedPaneId(null);
-      setRaiseOrder([...new Set(nextRaiseOrder)]);
-      setLayoutState(nextAssignments);
-      updateRoot(nextRoot);
-      setFocusedPaneId(nextFocus);
-    });
+    pendingRefs = nextPending;
+    touchPendingRefs();
+    setSoloedPaneId(null);
+    setRaiseOrder([...new Set(nextRaiseOrder)]);
+    setLayoutState(nextAssignments);
+    updateRoot(nextRoot);
+    setFocusedPaneId(nextFocus);
   }
 
   function closePane(paneId: string) {
@@ -1834,26 +1832,24 @@ export function LayoutContainer(props: {
       const newPaneId = movement.paneIdMap.get(oldPaneId);
       if (newPaneId) nextPending[newPaneId] = ref;
     }
-    batch(() => {
-      pendingRefs = nextPending;
-      touchPendingRefs();
-      recentPaneIds = recentPaneIds.flatMap((paneId) => {
+    pendingRefs = nextPending;
+    touchPendingRefs();
+    recentPaneIds = recentPaneIds.flatMap((paneId) => {
+      const mapped = movement.paneIdMap.get(paneId);
+      return mapped ? [mapped] : [];
+    });
+    setLayoutState((previous) => ({
+      ...previous,
+      assignments: movement.assignments,
+    }));
+    updateRoot(movement.root);
+    setFocusedPaneId(movement.focusedPaneId);
+    setRaiseOrder((order) =>
+      order.flatMap((paneId) => {
         const mapped = movement.paneIdMap.get(paneId);
         return mapped ? [mapped] : [];
-      });
-      setLayoutState((previous) => ({
-        ...previous,
-        assignments: movement.assignments,
-      }));
-      updateRoot(movement.root);
-      setFocusedPaneId(movement.focusedPaneId);
-      setRaiseOrder((order) =>
-        order.flatMap((paneId) => {
-          const mapped = movement.paneIdMap.get(paneId);
-          return mapped ? [mapped] : [];
-        }),
-      );
-    });
+      }),
+    );
   }
 
   function suggestedFloatingRect(paneId: string): LayoutRect {
@@ -2079,11 +2075,11 @@ export function LayoutContainer(props: {
   }
 
   // Report focused pane changes.
-  createEffect(() => {
-    props.onFocusedPaneChange?.(focusedPaneId());
+  createEffect(focusedPaneId, (value) => {
+    props.onFocusedPaneChange?.(value);
   });
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     const paneId = focusedPaneId();
     const assignment = paneId
       ? (layoutState().assignments[paneId] ?? null)
@@ -2112,19 +2108,22 @@ export function LayoutContainer(props: {
 
   onCleanup(() => props.onFocusedPaneActionsChange?.(null));
 
-  createEffect(() => {
-    props.onFocusPane?.(focusPane);
-  });
+  createEffect(
+    () => props.onFocusPane,
+    (register) => {
+      register?.(focusPane);
+    },
+  );
 
-  createEffect(() => {
-    const unregister = props.onAddFloatingWindow?.(addFloatingWindow);
-    if (unregister) onCleanup(unregister);
-  });
+  createEffect(
+    () => [props.onAddFloatingWindow, props.layout] as const,
+    ([register]) => register?.(addFloatingWindow),
+  );
 
-  createEffect(() => {
-    const unregister = props.onAddManagedWindow?.(addManagedWindow);
-    if (unregister) onCleanup(unregister);
-  });
+  createEffect(
+    () => props.onAddManagedWindow,
+    (register) => register?.(addManagedWindow),
+  );
 
   function restoreParkedWindow(value: string): boolean {
     const placement = parkedPlacement(value);
@@ -2141,17 +2140,17 @@ export function LayoutContainer(props: {
     return true;
   }
 
-  createEffect(() => {
-    const unregister = props.onRestoreParkedWindow?.(restoreParkedWindow);
-    if (unregister) onCleanup(unregister);
-  });
+  createEffect(
+    () => props.onRestoreParkedWindow,
+    (register) => register?.(restoreParkedWindow),
+  );
 
   // Remember last active tab per tabs container so switching away doesn't reset.
   const tabMemory: Record<string, number> = {};
 
   // Stack keys are registered only while a layout is mounted. This keeps the
   // action map honest: spatial commands do not appear without a tree to walk.
-  createEffect(() => {
+  createTrackedEffect(() => {
     const ids = paneIds().filter(
       (paneId) => layoutState().assignments[paneId] != null,
     );
@@ -2288,13 +2287,12 @@ export function LayoutContainer(props: {
         ),
     ];
     const unbind = bindings.map((binding) => registerPrefixAction(...binding));
-    onCleanup(() => {
+    return () => {
       for (const drop of unbind) drop();
-    });
+    };
   });
 
-  createEffect(() => {
-    const state = layoutState();
+  createEffect(layoutState, (state) => {
     // Always report assignments so that Workspace can derive the focused
     // surface (for the status bar) and filter offScreenSurfaces even
     // while workspace-session reference resolution is in progress. Workspace
@@ -2302,26 +2300,28 @@ export function LayoutContainer(props: {
     props.onAssignmentsChange?.(state);
   });
 
-  createEffect(() => {
-    pendingRefsRevision();
+  createEffect(pendingRefsRevision, () => {
     props.onUnresolvedAssignmentsChange?.({ ...pendingRefs });
   });
 
-  createEffect(() => {
-    props.onAssignmentsResolved?.(!resolvingRefs());
-  });
+  createEffect(
+    () => !resolvingRefs(),
+    (value) => {
+      props.onAssignmentsResolved?.(value);
+    },
+  );
 
-  createEffect(() => {
-    const manageVisibility = props.manageVisibility ?? true;
-    if (!manageVisibility) return;
-    const ids = assignedInPaneOrder();
-    const extra = props.extraVisibleSessions;
-    if (extra && extra.length > 0) {
-      workspace.setVisibleSessions([...ids, ...extra]);
-    } else {
-      workspace.setVisibleSessions(ids);
-    }
-  });
+  createEffect(
+    () => {
+      if (props.manageVisibility === false) return null;
+      const ids = assignedInPaneOrder();
+      const extra = props.extraVisibleSessions;
+      return extra?.length ? [...ids, ...extra] : ids;
+    },
+    (ids) => {
+      if (ids) workspace.setVisibleSessions(ids);
+    },
+  );
 
   // Floating stacking order, most recently raised last. Ephemeral by design
   // (see LayoutTreeCtx.floatingDepth).
@@ -2428,7 +2428,7 @@ export function LayoutContainer(props: {
     updateRoot(replaceNode(root()), true);
   }
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     const live = liveSessions();
     const fpId = focusedPaneId();
     const fsId = fpId ? (layoutState().assignments[fpId] ?? null) : null;
@@ -2464,7 +2464,7 @@ export function LayoutContainer(props: {
       }
     };
     window.addEventListener("keydown", handler);
-    onCleanup(() => window.removeEventListener("keydown", handler));
+    return () => window.removeEventListener("keydown", handler);
   });
 
   const multiPane = () => leafCount(root()) > 1;
@@ -2565,7 +2565,7 @@ export function LayoutContainer(props: {
     onAddFloatingWindow: addFloatingWindow,
   };
   return (
-    <LayoutTreeContext.Provider value={ctxValue}>
+    <LayoutTreeContext value={ctxValue}>
       <div
         ref={layoutElement}
         style={{
@@ -2621,7 +2621,7 @@ export function LayoutContainer(props: {
           )}
         </Show>
       </div>
-    </LayoutTreeContext.Provider>
+    </LayoutTreeContext>
   );
 }
 
@@ -2652,9 +2652,8 @@ function PaneNode(props: {
   );
   const split = () => retainedSplit()!;
   const identifiedChildren = createMemo<IdentifiedLayoutChild[]>(
-    (previous) =>
+    (previous = []) =>
       identifyLayoutChildren(previous, retainedSplit()?.children ?? []),
-    [],
   );
   const childKeys = createMemo(() =>
     identifiedChildren().map((child) => child.key),
@@ -2916,7 +2915,7 @@ function PaneNode(props: {
                       return (
                         <button
                           title={label()}
-                          draggable={assignment() != null}
+                          draggable={assignment() != null ? "true" : "false"}
                           onDragStart={(event) => {
                             const value = assignment();
                             if (value)
@@ -3034,6 +3033,8 @@ function LeafPane(props: PaneContentProps) {
   const [termSurface, setTermSurface] = createSignal<YasTerminalSurface | null>(
     null,
   );
+  const terminalReadOnly = () =>
+    props.sessionId !== null && !!ctx.isSessionReadOnly?.(props.sessionId);
   const surfaceConnectionId = () =>
     surfaceParsed()?.connectionId ?? ctx.connectionId;
 
@@ -3088,7 +3089,7 @@ function LeafPane(props: PaneContentProps) {
     return { inset: "18%" };
   }
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     // Tabs keep their bodies mounted so web panes can materialize eagerly, but
     // an inactive command leaf should retain the old lazy-start behavior.
     if (!props.visible) return;
@@ -3105,16 +3106,14 @@ function LeafPane(props: PaneContentProps) {
   // PersistentPanes tracks these fields separately. Focus follows ownership,
   // content replacement, and visibility, never incidental reads in handlers.
   createEffect(
-    on(
-      [() => props.isFocused, () => props.sessionId, () => props.visible],
-      () => {
-        if (!paneContainer) return;
-        autoFocusPaneTarget(
-          () => props.isFocused && props.visible,
-          () => paneKeyboardTarget(paneContainer),
-        );
-      },
-    ),
+    () => [props.isFocused, props.sessionId, props.visible],
+    () => {
+      if (!paneContainer) return;
+      autoFocusPaneTarget(
+        () => untrack(() => props.isFocused && props.visible),
+        () => paneKeyboardTarget(paneContainer),
+      );
+    },
   );
 
   return (
@@ -3283,11 +3282,7 @@ function LeafPane(props: PaneContentProps) {
               >
                 <YasTerminal
                   sessionId={props.sessionId}
-                  readOnly={
-                    (props.sessionId !== null &&
-                      ctx.isSessionReadOnly?.(props.sessionId)) ||
-                    false
-                  }
+                  readOnly={terminalReadOnly()}
                   resizable={props.visible}
                   fontSize={resolveLeafFontSize(props.leaf, ctx.fontSize)}
                   fontFamily={ctx.fontFamily}
@@ -3299,6 +3294,10 @@ function LeafPane(props: PaneContentProps) {
                     setTermSurface(s);
                     ctx.onTerminalSurface?.(s);
                   }}
+                />
+                <TerminalProgress
+                  progress={session()?.progress}
+                  theme={theme()}
                 />
               </TerminalDropTarget>
               <Show when={session()?.state === "exited"}>
@@ -3440,10 +3439,9 @@ function WorkspaceScene(props: {
       .join("\u0000"),
   );
   const [surfaceRevision, setSurfaceRevision] = createSignal(0);
-  createEffect(() => {
-    connectionKey();
+  createEffect(connectionKey, () => {
     const releases: (() => void)[] = [];
-    for (const connection of untrack(() => workspaceState().connections)) {
+    for (const connection of workspaceState().connections) {
       const live = workspace.getConnection(connection.id);
       if (live) {
         releases.push(
@@ -3453,7 +3451,7 @@ function WorkspaceScene(props: {
         );
       }
     }
-    onCleanup(() => releases.forEach((release) => release()));
+    return () => releases.forEach((release) => release());
   });
   const surfaceFor = (assignment: string): YasSurface | null => {
     surfaceRevision();
@@ -3488,7 +3486,7 @@ function WorkspaceScene(props: {
   } | null>(null);
   let previousLayerBox: DOMRect | null = null;
   let layerResizeFrame = 0;
-  onMount(() => {
+  onSettled(() => {
     previousLayerBox = layer.getBoundingClientRect();
     const observer = new ResizeObserver(() => {
       cancelAnimationFrame(layerResizeFrame);
@@ -3521,10 +3519,10 @@ function WorkspaceScene(props: {
       });
     });
     observer.observe(layer);
-    onCleanup(() => {
+    return () => {
       observer.disconnect();
       cancelAnimationFrame(layerResizeFrame);
-    });
+    };
   });
 
   const rectOf = (child: LayoutChild, index: number): LayoutRect => {
@@ -3579,7 +3577,7 @@ function WorkspaceScene(props: {
   // Sway's floating_modifier applies over the whole window, not just its
   // decoration. Capture before the surface/terminal sees the press so an
   // Alt-drag moves the frame without also clicking the remote application.
-  onMount(() => {
+  onSettled(() => {
     const modifierDrag = (event: PointerEvent) => {
       if (
         !event.altKey ||
@@ -3619,9 +3617,7 @@ function WorkspaceScene(props: {
       );
     };
     layer.addEventListener("pointerdown", modifierDrag, true);
-    onCleanup(() =>
-      layer.removeEventListener("pointerdown", modifierDrag, true),
-    );
+    return () => layer.removeEventListener("pointerdown", modifierDrag, true);
   });
 
   return (
@@ -3918,17 +3914,21 @@ export function EmptyPane(props: {
   let paneRef!: HTMLDivElement;
   const scale = () => uiScale(props.fontSize);
 
-  createEffect(() => {
-    autoFocusPaneTarget(
-      () => props.isFocused,
-      () => paneRef ?? null,
-    );
-  });
+  createEffect(
+    () => props.isFocused,
+    (focused) => {
+      if (!focused) return;
+      autoFocusPaneTarget(
+        () => untrack(() => props.isFocused),
+        () => paneRef ?? null,
+      );
+    },
+  );
 
   return (
     <div
       ref={paneRef}
-      tabIndex={0}
+      tabindex={0}
       style={{
         width: "100%",
         height: "100%",

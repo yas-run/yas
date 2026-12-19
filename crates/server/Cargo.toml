@@ -23,6 +23,7 @@ x264 = ["dep:x264-sys"]
 openh264 = ["dep:openh264"]
 
 [dependencies]
+base64 = "0.23"
 yas-guest.workspace = true
 yas-fssync = { workspace = true }
 yas-git = { workspace = true }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { settleAttention } from "../surfaceAttention";
+import { settleAttention, updateAttention } from "../surfaceAttention";
 
 /** Assignment strings are opaque here; these are shaped like the real ones so
  *  the tests read the way the workspace does. */
@@ -44,4 +44,16 @@ describe("settleAttention", () => {
     const none: ReadonlySet<string> = new Set();
     expect(settleAttention(none, S1, alive)).toBe(none);
   });
+});
+
+it("coalesces repeated terminal bells independently of Wayland requests", () => {
+  const pending = updateAttention(new Set([S1]), "terminal-1", true);
+  expect(updateAttention(pending, "terminal-1", true)).toBe(pending);
+  expect(settleAttention(pending, S1, () => true)).toEqual(
+    new Set(["terminal-1"]),
+  );
+  expect(settleAttention(pending, "terminal-1", () => true)).toEqual(
+    new Set([S1]),
+  );
+  expect(updateAttention(pending, "terminal-1", false)).toEqual(new Set([S1]));
 });

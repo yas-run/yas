@@ -12,7 +12,7 @@
  */
 
 import { TapButton } from "./TapButton";
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import type { TerminalPalette } from "@yas-run/core";
 import type {
   SystemdBoot,
@@ -236,7 +236,7 @@ export function SystemdLogs(props: {
     }
   };
 
-  onMount(() => {
+  onSettled(() => {
     void reload();
     void props.handle
       ?.boots()

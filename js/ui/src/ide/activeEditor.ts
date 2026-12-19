@@ -98,7 +98,11 @@ export type TileChrome =
   | PreviewController
   | ManageController;
 
-const [activeEditor, setActiveEditor] = createSignal<TileChrome | null>(null);
+// A tile releases ownership from its disposal hook, including when a parent
+// removes that tile while reconciling its children.
+const [activeEditor, setActiveEditor] = createSignal<TileChrome | null>(null, {
+  ownedWrite: true,
+});
 
 export { activeEditor };
 

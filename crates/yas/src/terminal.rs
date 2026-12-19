@@ -10,9 +10,10 @@ use lz4_flex::block::{compress, decompress};
 
 use crate::codec::{
     Decode, Decoder, Encode, Error, Extension, Extensions, Result, limit_u32, put_bytes_u16,
-    put_bytes_u32, put_i32, put_i64, put_len_u16, put_len_u32, put_string_u32, put_u16, put_u32,
-    put_u64, read_limit_u32, reject_unknown_required_extensions,
+    put_bytes_u32, put_i32, put_i64, put_len_u16, put_len_u32, put_string_u16, put_string_u32,
+    put_u16, put_u32, put_u64, read_limit_u32, reject_unknown_required_extensions,
 };
+use crate::schema::terminal as tags;
 use crate::state::{Record, RecordKind};
 use crate::transfer::{Descriptor, Direction, Mode};
 
@@ -206,6 +207,259 @@ impl TryFrom<u8> for Lifecycle {
     }
 }
 
+/// OSC 9;4 progress. A missing extension means no indicator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProgressState {
+    Normal = tags::PROGRESS_NORMAL as u8,
+    Error = tags::PROGRESS_ERROR as u8,
+    Indeterminate = tags::PROGRESS_INDETERMINATE as u8,
+    Paused = tags::PROGRESS_PAUSED as u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub state: ProgressState,
+    pub percent: u8,
+}
+
+impl Progress {
+    fn validate(self) -> Result<()> {
+        if self.percent > 100 || (self.state == ProgressState::Indeterminate && self.percent != 0) {
+            return Err(Error::Invalid("Terminal progress percentage"));
+        }
+        Ok(())
+    }
+
+    pub fn extension(self) -> Result<Extension> {
+        self.validate()?;
+        Ok(Extension {
+            tag: tags::STATE_PROGRESS_EXTENSION as u16,
+            required: false,
+            value: vec![self.state as u8, self.percent],
+        })
+    }
+
+    pub fn from_extensions(extensions: &Extensions) -> Result<Option<Self>> {
+        let Some(ext) = extensions
+            .0
+            .iter()
+            .find(|ext| ext.tag == tags::STATE_PROGRESS_EXTENSION as u16)
+        else {
+            return Ok(None);
+        };
+        let &[kind, percent] = ext.value.as_slice() else {
+            return Err(Error::Invalid("Terminal progress length"));
+        };
+        let state = match u64::from(kind) {
+            tags::PROGRESS_NORMAL => ProgressState::Normal,
+            tags::PROGRESS_ERROR => ProgressState::Error,
+            tags::PROGRESS_INDETERMINATE => ProgressState::Indeterminate,
+            tags::PROGRESS_PAUSED => ProgressState::Paused,
+            _ => return Err(Error::Invalid("Terminal progress state")),
+        };
+        let progress = Self { state, percent };
+        progress.validate()?;
+        Ok(Some(progress))
+    }
+}
+
+/// Request serial scoped to a terminal generation. Withdrawal omits the extension.
+pub fn attention_revision(extensions: &Extensions) -> Result<Option<u64>> {
+    let Some(ext) = extensions
+        .0
+        .iter()
+        .find(|ext| ext.tag == tags::STATE_ATTENTION_REVISION_EXTENSION as u16)
+    else {
+        return Ok(None);
+    };
+    let revision = u64::from_le_bytes(
+        ext.value
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Invalid("Terminal attention revision length"))?,
+    );
+    if revision == 0 {
+        return Err(Error::Invalid("zero Terminal attention revision"));
+    }
+    Ok(Some(revision))
+}
+
+/// A terminal notification has no executable payload. Actions refer only to
+/// a button position on this specific generation and revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notification {
+    pub revision: u64,
+    pub flags: u8,
+    pub urgency: u8,
+    pub title: String,
+    pub body: String,
+    pub buttons: Vec<String>,
+}
+
+impl Notification {
+    pub fn validate(&self) -> Result<()> {
+        let occasions = (tags::NOTIFICATION_UNFOCUSED | tags::NOTIFICATION_INVISIBLE) as u8;
+        if self.revision == 0
+            || self.urgency > 2
+            || self.flags & !(occasions | tags::NOTIFICATION_FOCUS as u8) != 0
+            || self.flags & occasions == occasions
+            || self.title.is_empty()
+            || self.buttons.len() > tags::MAX_NOTIFICATION_BUTTONS as usize
+            || self.buttons.iter().any(String::is_empty)
+            || self.title.len()
+                + self.body.len()
+                + self.buttons.iter().map(String::len).sum::<usize>()
+                > tags::MAX_NOTIFICATION_TEXT_BYTES as usize
+        {
+            return Err(Error::Invalid("Terminal notification"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Notifications(pub Vec<Notification>);
+
+impl Notifications {
+    pub fn extension(&self) -> Result<Extension> {
+        Ok(Extension {
+            tag: tags::STATE_NOTIFICATIONS_EXTENSION as u16,
+            required: false,
+            value: self.encode()?,
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.0.len() > tags::MAX_NOTIFICATIONS as usize
+            || self
+                .0
+                .windows(2)
+                .any(|pair| pair[0].revision >= pair[1].revision)
+        {
+            return Err(Error::Invalid("Terminal notification list"));
+        }
+        self.0.iter().try_for_each(Notification::validate)
+    }
+}
+
+impl Encode for Notifications {
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.validate()?;
+        out.push(self.0.len() as u8);
+        for item in &self.0 {
+            put_u64(out, item.revision);
+            out.extend_from_slice(&[item.flags, item.urgency, item.buttons.len() as u8]);
+            put_string_u16(out, &item.title)?;
+            put_string_u16(out, &item.body)?;
+            for label in &item.buttons {
+                put_string_u16(out, label)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Decode for Notifications {
+    fn decode(input: &[u8]) -> Result<Self> {
+        let mut decoder = Decoder::new(input);
+        let count = decoder.u8()?;
+        if u64::from(count) > tags::MAX_NOTIFICATIONS {
+            return Err(Error::Invalid("Terminal notification count"));
+        }
+        let mut items = Vec::new();
+        for _ in 0..count {
+            let revision = decoder.u64()?;
+            let flags = decoder.u8()?;
+            let urgency = decoder.u8()?;
+            let n = decoder.u8()?;
+            if u64::from(n) > tags::MAX_NOTIFICATION_BUTTONS {
+                return Err(Error::Invalid("Terminal notification buttons"));
+            }
+            items.push(Notification {
+                revision,
+                flags,
+                urgency,
+                title: decoder.string_u16()?,
+                body: decoder.string_u16()?,
+                buttons: (0..n)
+                    .map(|_| decoder.string_u16())
+                    .collect::<Result<_>>()?,
+            });
+        }
+        decoder.finish()?;
+        let notifications = Self(items);
+        notifications.validate()?;
+        Ok(notifications)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotificationAction {
+    pub terminal_handle: u64,
+    pub generation: u32,
+    pub revision: u64,
+    pub action: u8,
+}
+
+impl NotificationAction {
+    fn validate(self) -> Result<()> {
+        validate_query_identity(self.terminal_handle, self.generation)?;
+        if self.revision == 0
+            || u64::from(self.action) > tags::NOTIFICATION_ACTIVATE + tags::MAX_NOTIFICATION_BUTTONS
+        {
+            return Err(Error::Invalid("Terminal notification action"));
+        }
+        Ok(())
+    }
+}
+
+impl Encode for NotificationAction {
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.validate()?;
+        put_u64(out, self.terminal_handle);
+        put_u32(out, self.generation);
+        put_u64(out, self.revision);
+        out.push(self.action);
+        Ok(())
+    }
+}
+
+impl Decode for NotificationAction {
+    fn decode(input: &[u8]) -> Result<Self> {
+        let mut decoder = Decoder::new(input);
+        let action = Self {
+            terminal_handle: decoder.u64()?,
+            generation: decoder.u32()?,
+            revision: decoder.u64()?,
+            action: decoder.u8()?,
+        };
+        decoder.finish()?;
+        action.validate()?;
+        Ok(action)
+    }
+}
+
+fn validate_state_extensions(extensions: &Extensions) -> Result<()> {
+    attention_revision(extensions)?;
+    Progress::from_extensions(extensions)?;
+    for ext in &extensions.0 {
+        match u64::from(ext.tag) {
+            tags::STATE_BADGE_EXTENSION
+                if ext.value.len() > tags::MAX_BADGE_BYTES as usize
+                    || core::str::from_utf8(&ext.value).is_err() =>
+            {
+                return Err(Error::Invalid("Terminal badge"));
+            }
+            tags::STATE_NOTIFICATIONS_EXTENSION => {
+                Notifications::decode(&ext.value)?;
+            }
+            _ => {}
+        }
+    }
+    extensions.validate()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalRecord {
     pub terminal_handle: u64,
@@ -223,7 +477,7 @@ impl TerminalRecord {
         if self.rows == 0 || self.cols == 0 || self.generation == 0 {
             return Err(Error::Invalid("Terminal state dimensions or generation"));
         }
-        self.extensions.validate()
+        validate_state_extensions(&self.extensions)
     }
 
     pub fn state_record(&self, kind: RecordKind) -> Result<Record> {
@@ -294,6 +548,7 @@ impl TerminalPatch {
 impl Encode for TerminalPatch {
     fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
         nonzero_handle(self.terminal_handle, "zero terminal handle")?;
+        validate_state_extensions(&self.extensions)?;
         put_u64(out, self.terminal_handle);
         self.extensions.encode_tail(out)
     }
@@ -308,6 +563,7 @@ impl Decode for TerminalPatch {
         };
         decoder.finish()?;
         nonzero_handle(value.terminal_handle, "zero terminal handle")?;
+        validate_state_extensions(&value.extensions)?;
         Ok(value)
     }
 }
@@ -1175,6 +1431,8 @@ impl Decode for SetFocus {
 pub enum ScrollMode {
     Absolute,
     Relative,
+    /// +1 previous prompt, -1 next prompt.
+    Prompt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1191,6 +1449,8 @@ impl Encode for Scroll {
         out.push(match self.mode {
             ScrollMode::Absolute => crate::schema::terminal::SCROLL_ABSOLUTE as u8,
             ScrollMode::Relative => crate::schema::terminal::SCROLL_RELATIVE as u8,
+            ScrollMode::Prompt if matches!(self.amount, -1 | 1) => tags::SCROLL_PROMPT as u8,
+            ScrollMode::Prompt => return Err(Error::Invalid("Terminal prompt direction")),
         });
         out.extend_from_slice(&[0; 7]);
         put_i64(out, self.amount);
@@ -1209,12 +1469,16 @@ impl Decode for Scroll {
             value if value == crate::schema::terminal::SCROLL_RELATIVE as u8 => {
                 ScrollMode::Relative
             }
+            value if value == tags::SCROLL_PROMPT as u8 => ScrollMode::Prompt,
             _ => return Err(Error::Invalid("Terminal scroll mode")),
         };
         if decoder.take(7)? != [0; 7] {
             return Err(Error::Invalid("Terminal SCROLL reserved bytes"));
         }
         let amount = decoder.i64()?;
+        if mode == ScrollMode::Prompt && !matches!(amount, -1 | 1) {
+            return Err(Error::Invalid("Terminal prompt direction"));
+        }
         decoder.finish()?;
         nonzero_view(view_id)?;
         Ok(Self {

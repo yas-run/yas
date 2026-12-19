@@ -3,8 +3,8 @@ import {
   type YasConnectionSnapshot,
   type YasWorkspace,
 } from "@yas-run/core";
-import { render } from "solid-js/web";
-import { createSignal } from "solid-js";
+import { render } from "@solidjs/web";
+import { flush, createSignal } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DesktopStore } from "../../../core/src/desktopModel";
 import * as g from "../../../core/src/yas/generated";
@@ -112,6 +112,7 @@ function mountTray(readOnly = false, compact = false) {
         `button[title="${t("desktop.trayOverflow")}"]`,
       )!
       .click();
+    flush();
   }
   const icon = document.querySelector<HTMLButtonElement>(
     'button[title="Slack"]',
@@ -202,6 +203,7 @@ describe("desktop tray interaction", () => {
     document.body.append(outside);
 
     touch(outside, "touchstart");
+    flush();
 
     expect(document.querySelector('[role="menu"]')).toBeNull();
   });
@@ -244,6 +246,7 @@ describe("desktop tray interaction", () => {
       icon.dispatchEvent(press);
       touch(icon, "touchstart");
       refresh();
+      flush();
       expect(document.querySelector('button[title="Slack"]')).toBe(icon);
       if (contextMenu)
         icon.dispatchEvent(
@@ -269,6 +272,7 @@ describe("desktop tray interaction", () => {
     );
     desktop.catalog.snapshot.trays[0].revision = 4n;
     refresh();
+    flush();
     expect(document.querySelector('button[title="New title"]')).toBe(icon);
     touch(icon, "touchend");
     await vi.waitFor(() =>
@@ -289,6 +293,7 @@ describe("desktop tray interaction", () => {
       if (end === "remove") {
         store.replaceNative([], []);
         refresh();
+        flush();
         expect(icon.isConnected).toBe(false);
       }
       touch(icon, "touchend");

@@ -289,6 +289,7 @@ export const YAS_TERMINAL_WAIT = 18 as const;
 export const YAS_TERMINAL_COPY_RANGE = 19 as const;
 export const YAS_TERMINAL_CLOSE_VIEW = 20 as const;
 export const YAS_TERMINAL_SEARCH_CATALOG = 21 as const;
+export const YAS_TERMINAL_NOTIFICATION_ACTION = 22 as const;
 export const YAS_TERMINAL_STATE = 0 as const;
 export const YAS_TERMINAL_STATE_ACK = 1 as const;
 export const YAS_TERMINAL_WRITE = 16 as const;
@@ -319,6 +320,7 @@ export const YAS_TERMINAL_DEADLINE_CLEAR = 0 as const;
 export const YAS_TERMINAL_DEADLINE_SET = 1 as const;
 export const YAS_TERMINAL_SCROLL_ABSOLUTE = 0 as const;
 export const YAS_TERMINAL_SCROLL_RELATIVE = 1 as const;
+export const YAS_TERMINAL_SCROLL_PROMPT = 2 as const;
 export const YAS_TERMINAL_SIGNAL_INTERRUPT = 0 as const;
 export const YAS_TERMINAL_SIGNAL_TERMINATE = 1 as const;
 export const YAS_TERMINAL_SIGNAL_KILL = 2 as const;
@@ -393,6 +395,23 @@ export const YAS_TERMINAL_STATE_DEADLINE_SERVER_NS_EXTENSION = 5 as const;
 export const YAS_TERMINAL_STATE_APP_HANDLE_EXTENSION = 6 as const;
 export const YAS_TERMINAL_STATE_JOURNAL_CURSOR_EXTENSION = 7 as const;
 export const YAS_TERMINAL_STATE_RESOURCE_TAG_EXTENSION = 8 as const;
+export const YAS_TERMINAL_STATE_ATTENTION_REVISION_EXTENSION = 9 as const;
+export const YAS_TERMINAL_STATE_PROGRESS_EXTENSION = 10 as const;
+export const YAS_TERMINAL_STATE_BADGE_EXTENSION = 11 as const;
+export const YAS_TERMINAL_STATE_NOTIFICATIONS_EXTENSION = 12 as const;
+export const YAS_TERMINAL_MAX_BADGE_BYTES = 256 as const;
+export const YAS_TERMINAL_MAX_NOTIFICATIONS = 4 as const;
+export const YAS_TERMINAL_MAX_NOTIFICATION_TEXT_BYTES = 8192 as const;
+export const YAS_TERMINAL_MAX_NOTIFICATION_BUTTONS = 8 as const;
+export const YAS_TERMINAL_NOTIFICATION_FOCUS = 1 as const;
+export const YAS_TERMINAL_NOTIFICATION_UNFOCUSED = 2 as const;
+export const YAS_TERMINAL_NOTIFICATION_INVISIBLE = 4 as const;
+export const YAS_TERMINAL_NOTIFICATION_DISMISS = 0 as const;
+export const YAS_TERMINAL_NOTIFICATION_ACTIVATE = 1 as const;
+export const YAS_TERMINAL_PROGRESS_NORMAL = 1 as const;
+export const YAS_TERMINAL_PROGRESS_ERROR = 2 as const;
+export const YAS_TERMINAL_PROGRESS_INDETERMINATE = 3 as const;
+export const YAS_TERMINAL_PROGRESS_PAUSED = 4 as const;
 export const YAS_TERMINAL_LAUNCH_DEADLINE_AFTER_NS_EXTENSION = 1 as const;
 export const YAS_TERMINAL_LAUNCH_APP_HANDLE_EXTENSION = 2 as const;
 export const YAS_TERMINAL_CREATE_INITIAL_VIEW_EXTENSION = 1 as const;
@@ -2406,6 +2425,8 @@ export const YAS_OPERATION_POLICIES: Readonly<Record<string, YasOperationPolicy>
   "16/2/20": [0, 0, 0],
   "16/1/21": [1, 0, 0],
   "16/2/21": [1, 0, 0],
+  "16/1/22": [1, 0, 0],
+  "16/2/22": [1, 0, 0],
   "16/0/0": [1, 0, 0],
   "16/0/1": [0, 0, 0],
   "16/0/16": [1, 0, 0],
@@ -2751,6 +2772,7 @@ export const YAS_OPERATION_DIRECTION_MASKS: Readonly<Record<string, number>> = {
   "16/1/19": 1,
   "16/1/20": 1,
   "16/1/21": 1,
+  "16/1/22": 1,
   "16/0/0": 2,
   "16/0/1": 1,
   "16/0/16": 1,
@@ -3937,6 +3959,15 @@ export const YAS_SCHEMA = {
           "compression": "allowed",
           "datagram": "forbidden",
           "layout": "max_results:u32 in 1..=MAX_QUERY_RECORDS,query:string_u32 UTF-8 <= MAX_CATALOG_SEARCH_QUERY_BYTES,Extensions; server trims query and performs a case-insensitive regex search across every terminal title, visible grid, and scrollback; invalid or empty regex returns no entries; ResultPrefix + CatalogSearchResult"
+        },
+        {
+          "name": "NOTIFICATION_ACTION",
+          "kind": 22,
+          "direction": "client_to_server",
+          "sensitive": "required",
+          "compression": "allowed",
+          "datagram": "forbidden",
+          "layout": "terminal_handle:u64,generation:u32,revision:u64,action:u8 (0 dismiss, 1 activate, 2..9 button); ResultPrefix"
         }
       ],
       "events": [
@@ -4197,6 +4228,10 @@ export const YAS_SCHEMA = {
         {
           "name": "SCROLL_RELATIVE",
           "value": 1
+        },
+        {
+          "name": "SCROLL_PROMPT",
+          "value": 2
         },
         {
           "name": "SIGNAL_INTERRUPT",
@@ -4493,6 +4528,74 @@ export const YAS_SCHEMA = {
         {
           "name": "STATE_RESOURCE_TAG_EXTENSION",
           "value": 8
+        },
+        {
+          "name": "STATE_ATTENTION_REVISION_EXTENSION",
+          "value": 9
+        },
+        {
+          "name": "STATE_PROGRESS_EXTENSION",
+          "value": 10
+        },
+        {
+          "name": "STATE_BADGE_EXTENSION",
+          "value": 11
+        },
+        {
+          "name": "STATE_NOTIFICATIONS_EXTENSION",
+          "value": 12
+        },
+        {
+          "name": "MAX_BADGE_BYTES",
+          "value": 256
+        },
+        {
+          "name": "MAX_NOTIFICATIONS",
+          "value": 4
+        },
+        {
+          "name": "MAX_NOTIFICATION_TEXT_BYTES",
+          "value": 8192
+        },
+        {
+          "name": "MAX_NOTIFICATION_BUTTONS",
+          "value": 8
+        },
+        {
+          "name": "NOTIFICATION_FOCUS",
+          "value": 1
+        },
+        {
+          "name": "NOTIFICATION_UNFOCUSED",
+          "value": 2
+        },
+        {
+          "name": "NOTIFICATION_INVISIBLE",
+          "value": 4
+        },
+        {
+          "name": "NOTIFICATION_DISMISS",
+          "value": 0
+        },
+        {
+          "name": "NOTIFICATION_ACTIVATE",
+          "value": 1
+        },
+        {
+          "name": "PROGRESS_NORMAL",
+          "value": 1
+        },
+        {
+          "name": "PROGRESS_ERROR",
+          "value": 2
+        },
+        {
+          "name": "PROGRESS_INDETERMINATE",
+          "value": 3
+        },
+        {
+          "name": "PROGRESS_PAUSED",
+          "value": 4
         },
         {
           "name": "LAUNCH_DEADLINE_AFTER_NS_EXTENSION",
@@ -14938,6 +15041,10 @@ export const YAS_GOLDEN_VECTORS = {
       "hex": "100015000901000000"
     },
     {
+      "name": "yas.terminal.request.notification_action.header",
+      "hex": "100016000901000000"
+    },
+    {
       "name": "yas.terminal.event.state.header",
       "hex": "1000000008"
     },
@@ -15796,6 +15903,10 @@ export const YAS_GOLDEN_VECTORS = {
     {
       "name": "terminal.close_view.payload",
       "hex": "07000000"
+    },
+    {
+      "name": "terminal.notification_action.payload",
+      "hex": "2a0000000000000003000000050000000000000001"
     },
     {
       "name": "terminal.query_inline.payload",
