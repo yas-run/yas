@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 
 import {
   YAS_SURFACE_TEXT_INPUT_EVENT,
@@ -1425,7 +1433,10 @@ function attachScrolling(
     surfaceId: 7n,
     touchMode: opts.directTouch ? "direct" : "pointer",
   });
+  // Pointer capture requires a connected canvas.
   const container = document.createElement("div");
+  document.body.appendChild(container);
+  onTestFinished(() => container.remove());
   surface.attach(container);
   const canvas = surface.canvasElement;
   if (!canvas) throw new Error("Expected surface canvas");
@@ -2385,17 +2396,15 @@ function touchEvent(
   return ev;
 }
 
-/** jsdom has no PointerEvent either; a MouseEvent carries the same fields. */
-function pointerEvent(type: string, x: number, y: number): Event {
-  const ev = new MouseEvent(type, {
+function pointerEvent(type: string, x: number, y: number): PointerEvent {
+  return new PointerEvent(type, {
     bubbles: true,
     cancelable: true,
     clientX: x,
     clientY: y,
+    pointerId: 1,
+    pointerType: "touch",
   });
-  Object.defineProperty(ev, "pointerId", { value: 1 });
-  Object.defineProperty(ev, "pointerType", { value: "touch" });
-  return ev;
 }
 
 describe("YasSurfaceCanvas cross-surface mouse grabs", () => {

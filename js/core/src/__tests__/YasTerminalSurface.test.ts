@@ -200,7 +200,7 @@ describe("YasTerminalSurface sizing", () => {
     expect(canvas.style.minWidth).toBe("100%");
     expect(canvas.style.maxWidth).toBe("100%");
     expect(canvas.style.objectFit).toBe("contain");
-    expect(canvas.style.objectPosition).toBe("center");
+    expect(canvas.style.objectPosition).toBe("center center");
     expect(canvas.style.margin).toBe("auto");
 
     surface.setFitWidth(false);

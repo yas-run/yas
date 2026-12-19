@@ -274,7 +274,6 @@ function render(): void {
       theme: "base",
       flowchart: {
         curve: "basis",
-        htmlLabels: false,
         nodeSpacing: 34,
         rankSpacing: 44,
       },

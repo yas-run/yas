@@ -1,5 +1,6 @@
 {
   pkgs,
+  playwrightPkgs,
   version,
   browserWasm,
   browserWasmNode,
@@ -963,7 +964,7 @@ in
       # workspace may already have the exact pinned npm CLI installed; the
       # command below uses that one with this same browser bundle so test-file
       # imports do not load a second @playwright/test instance.
-      pkgs.playwright-test
+      playwrightPkgs.playwright-test
     ];
     text = ''
       echo "=== Setting up binaries ==="
@@ -974,7 +975,7 @@ in
       echo "=== Running Playwright ==="
       if [ -x e2e/node_modules/.bin/playwright ]; then
         (cd e2e && \
-          PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}" \
+          PLAYWRIGHT_BROWSERS_PATH="${playwrightPkgs.playwright-driver.browsers}" \
           ./node_modules/.bin/playwright test "$@")
       else
         (cd e2e && playwright test "$@")

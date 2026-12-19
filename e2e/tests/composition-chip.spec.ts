@@ -18,12 +18,23 @@ test.beforeEach(({ page }) => {
     reconnects: [] as string[],
   };
   edgeSocketMonitors.set(page, monitor);
+  // Chromium may omit the close event for the document replaced by reload.
+  // Count only sockets owned by the returning workspace.
+  page.on("request", (request) => {
+    if (
+      !monitor.armed &&
+      request.isNavigationRequest() &&
+      request.frame() === page.mainFrame()
+    ) {
+      monitor.live.clear();
+    }
+  });
   page.on("websocket", (socket) => {
     if (new URL(socket.url()).pathname !== "/edge") return;
     monitor.live.add(socket);
     if (monitor.armed) monitor.reconnects.push(`opened ${socket.url()}`);
     socket.on("close", () => {
-      monitor.live.delete(socket);
+      if (!monitor.live.delete(socket)) return;
       if (monitor.armed) monitor.reconnects.push(`closed ${socket.url()}`);
     });
   });

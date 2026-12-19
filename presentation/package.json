@@ -9,13 +9,13 @@
     "deploy": "pnpm build && xmit yastalk.pcarrier.com"
   },
   "dependencies": {
-    "marked": "^18.0.13",
-    "mermaid": "^12.0.0"
+    "marked": "^18.4.2",
+    "mermaid": "^13.0.0"
   },
   "devDependencies": {
-    "@xmit-co/xmit": "npm:@xmit.co/xmit@0.5.2-0",
-    "type-fest": "^5.9.0",
-    "typescript": "^7.0.2",
-    "vite": "^8.3.0"
+    "@xmit-co/xmit": "npm:@xmit.co/xmit@0.5.3-0",
+    "type-fest": "^6.0.3",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   }
 }

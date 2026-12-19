@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { Sandbox } from "tensorlake";
+import { Sandbox } from "@tensorlakeai/tensorlake";
 import { apiKey, imageName, startupFailure } from "./tensorlake/common.ts";
 import { launchYas } from "./tensorlake/launch.ts";
 import { sandboxTimeout, shareConfiguration } from "./tensorlake/startup.ts";

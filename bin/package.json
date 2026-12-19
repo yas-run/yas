@@ -2,11 +2,11 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "tensorlake": "0.5.132"
+    "@tensorlakeai/tensorlake": "0.6.4"
   },
   "devDependencies": {
-    "@types/node": "^26.5.1",
-    "typescript": "^7.0.2"
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
   },
   "scripts": {
     "test": "node --test tensorlake/*.test.*",

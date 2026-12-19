@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { RunOptions, StartProcessOptions } from "tensorlake";
+import type { RunOptions, StartProcessOptions } from "@tensorlakeai/tensorlake";
 import { launchYas } from "./launch.ts";
 import { shareConfiguration } from "./startup.ts";
 

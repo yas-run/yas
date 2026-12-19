@@ -135,7 +135,9 @@ E2E (Playwright, requires built binaries):
 The browser harness uses Bash, a fixed test passphrase, and an isolated
 WebSocket edge. It disables inherited embedded-edge, WebRTC-share, and
 WebTransport settings. Keep the Playwright version in `e2e/package.json`
-aligned with the pinned Nix `playwright-test` package and browser bundle.
+aligned with the `playwright-test` package and browser bundle from the
+`playwright-nixpkgs` flake input. Update that input with
+`nix flake update playwright-nixpkgs` when upgrading Playwright.
 
 Uplink E2E (included in `./bin/tests` on Unix):
 

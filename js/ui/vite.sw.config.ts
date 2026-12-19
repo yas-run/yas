@@ -38,7 +38,6 @@ export default defineConfig({
         entryFileNames: "sw.js",
       },
     },
-    minify: "esbuild",
   },
   plugins: [
     // The worker never starts the wasm module, but it does bundle the glue:
