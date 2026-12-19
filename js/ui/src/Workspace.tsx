@@ -42,6 +42,7 @@ import type {
   YasSurface,
   YasTerminalSurface,
   YasWasmModule,
+  YasWorkspaceConnection,
   SessionId,
   SurfaceId,
   TerminalId,
@@ -86,6 +87,7 @@ import {
   SURFACE_TOUCH_MODE_KEY,
   SURFACE_CODECS_KEY,
   WAYLAND_KEYBOARD_REQUESTS_KEY,
+  CLIPBOARD_SYNC_KEY,
   MIN_SURFACE_ZOOM,
   MAX_SURFACE_ZOOM,
   LEFT_DOCK_WIDTH_KEY,
@@ -582,6 +584,69 @@ function WorkspaceScreen(props: {
 
   /** All connections from snapshot. */
   const allConnections = () => wsState().connections;
+
+  // Automatic mode follows DOM focus. A user can also restrict reads to one
+  // live connection. A replacement with the same id must not inherit that grant.
+  const [clipboardTarget, setClipboardTarget] = createSignal<
+    "focused" | YasWorkspaceConnection | null
+  >(readStorage(CLIPBOARD_SYNC_KEY) === "0" ? null : "focused");
+  const [clipboardError, setClipboardError] = createSignal(false);
+  const clipboardTargets = createMemo(
+    () => {
+      if (!navigator.clipboard?.read && !navigator.clipboard?.readText)
+        return [];
+      return allConnections().flatMap(({ id, ready }) => {
+        const conn = workspace.getConnection(id);
+        return ready && !isConnectionReadOnly(id) && conn?.supportsClipboardSync
+          ? [conn]
+          : [];
+      });
+    },
+    undefined,
+    {
+      // The workspace snapshot updates on every frame. Keep the observers
+      // and their in-flight reads alive until the connections actually change.
+      equals: (a, b) =>
+        a?.length === b.length && b.every((conn, i) => conn === a[i]),
+    },
+  );
+  const clipboardChoice = () => {
+    const target = clipboardTarget();
+    return target === "focused"
+      ? "focused"
+      : target
+        ? `connection:${target.id}`
+        : "";
+  };
+  function chooseClipboardTarget(value: string) {
+    setClipboardError(false);
+    const target =
+      value === "focused"
+        ? "focused"
+        : (clipboardTargets().find(
+            (conn) => `connection:${conn.id}` === value,
+          ) ?? null);
+    setClipboardTarget(target);
+    // A once-only choice of a particular connection falls back to Off on reload.
+    writeStorage(CLIPBOARD_SYNC_KEY, target === "focused" ? "1" : "0");
+  }
+  createEffect(() => {
+    const target = clipboardTarget();
+    if (!target) return;
+    const available = clipboardTargets();
+    if (target !== "focused" && !available.includes(target)) {
+      setClipboardTarget(null);
+      return;
+    }
+    for (const conn of target === "focused" ? available : [target]) {
+      onCleanup(
+        conn.startClipboardSync(() => {
+          setClipboardError(true);
+          setClipboardTarget(null);
+        }),
+      );
+    }
+  });
 
   // Viewer camera/microphone/screen sharing. Owned here, not by the media
   // panel: the capability advertisement and the encoder probes have to run
@@ -6328,6 +6393,11 @@ function WorkspaceScreen(props: {
                 (connection) => connection.supportsSurfaceTouch,
               )}
               waylandKeyboardRequests={waylandKeyboardRequests()}
+              clipboardTargets={clipboardTargets()}
+              clipboardLabel={(id) => connectionLabels().get(id) ?? id}
+              clipboardTarget={clipboardChoice()}
+              clipboardError={clipboardError()}
+              onClipboardTargetChange={chooseClipboardTarget}
               devices={mediaDevices}
               surfaceCodecs={surfaceCodecs()}
               probedSurfaceCodecs={probedSurfaceCodecs()}

@@ -386,13 +386,44 @@ activation does not expire mid-copy. OSC 52 writes from PTY output are ignored:
 terminal output is untrusted and cannot asynchronously replace the user's host
 or Wayland clipboard.
 
-Host clipboard authority is page-global. One epoch is advanced by DOM copy/cut,
-window blur, every successful programmatic UI copy, and every completed
-Wayland-to-host mirror. Each connection records the epoch at which its current
-Selection revision arrived, so a host copy in one pane or connection supersedes
-stale Wayland owners in every other connection. A completed mirror attributes
-that new epoch to its source connection, preserving its richer multi-MIME owner
-for direct local pastes.
+The Selection watch also catches app menu actions. A new Wayland CLIPBOARD
+revision in the focused app can export text during a user gesture or while
+clipboard sync is enabled. Initial snapshots, PRIMARY, browser-owned revisions
+and copies already reserved by a shortcut never initiate this export. The
+compositor accepts GTK 3 reasserting its current source after adding
+`SAVE_TARGETS` without cancelling it or issuing a second clipboard generation.
+
+Host clipboard authority is page-global. One shared observer tracks
+`navigator.clipboard`'s `clipboardchange` events, DOM copy/cut and successful
+programmatic copies. A change advances an epoch, superseding older Wayland
+owners on every connection. A completed mirror attributes the new epoch to
+its source connection and suppresses one immediate text-only echo, preserving
+its richer MIME offer for direct local pastes. Browsers without native change
+notifications or activation conservatively advance the epoch on window blur.
+
+### Automatic clipboard sync
+
+**Media → App windows → Sync clipboard with** defaults to **Focused app**.
+Only the writable connection owning the focused live surface in a visible,
+focused page can read from the device. **Off** persists on this device.
+Selecting one connection restricts reads to that instance until disconnect,
+replacement or reload, then switches to **Off**.
+
+YAS starts a clipboard read on the first interaction with the app so the
+browser can request access early. It listens for device clipboard changes
+and rechecks on window focus and right-click, including on browsers that
+advertise change events but miss a copy made in another application. It
+compares fingerprints to avoid replacing a rich Wayland selection with its
+own mirrored text. There is no polling.
+
+The server receives plain text or an image when no text is available,
+subject to the 8 MiB paste limit. This can happen before a paste gesture.
+Apps such as GTK decide whether to enable **Paste** when the menu opens,
+so YAS orders the right press and release after the pending clipboard
+update. The menu remains accessible if the browser refuses access or a
+permission prompt times out. A newer copy, lost focus or disabled sync
+invalidates pending work. A denied read turns automatic reads off and
+reports the error in Media. Keyboard paste remains available.
 
 ### Paste
 

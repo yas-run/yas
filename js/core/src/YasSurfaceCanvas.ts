@@ -5,6 +5,13 @@ import {
   SurfaceHdrPresenter,
 } from "./surfaceColor.js";
 
+import {
+  type ClipboardPayload,
+  IMAGE_MIME_PREFERENCE,
+  MAX_CLIPBOARD_BYTES,
+  readClipboardImagePayload,
+  textPayload,
+} from "./clipboardAuthority.js";
 import { plannedDropExtension, plannedDropName } from "./surfaceDrop.js";
 import type { ConnectionId, SurfaceId, YasSurface } from "./types.js";
 import type { YasNativeFsSyncHandle } from "./yas/nativeWorkspaceFs.js";
@@ -863,30 +870,12 @@ export type SurfaceTouchMode = "pointer" | "direct";
 // events reach both, and only one of them should be deciding what a notch
 // is.
 
-/** One clipboard representation on its way to the Wayland selection. */
-type ClipboardPayload = { mime: string; data: Uint8Array };
-
 /** Marks a paste event as already handled.  The canvas, the hidden textarea
  *  and the document-level capture listener are all on the path of the same
  *  event, and each of them would otherwise forward the selection again —
  *  which for a screenshot means putting megabytes on the wire twice. */
 const PASTE_CLAIMED = Symbol("yas.pasteClaimed");
 
-/** Wrap plain text in the MIME type Wayland apps expect for a selection. */
-function textPayload(text: string): ClipboardPayload {
-  return {
-    mime: "text/plain;charset=utf-8",
-    data: new TextEncoder().encode(text),
-  };
-}
-
-/**
- * Largest clipboard payload admitted to the native Surface operation.
- *
- * Screenshots are the common case and land far below the family limit;
- * anything above it is not suitable for an inline paste.
- */
-const MAX_CLIPBOARD_BYTES = 8 * 1024 * 1024;
 const CLIPBOARD_OPERATION_TIMEOUT_MS = 10_000;
 
 /**
@@ -912,10 +901,6 @@ function selectedPayload(): ClipboardPayload | null {
   }
   return payload;
 }
-
-/** Image types to prefer when a clipboard carries several, most portable
- *  first.  `image/png` is what every toolkit asks for. */
-const IMAGE_MIME_PREFERENCE = ["image/png", "image/webp", "image/jpeg"];
 
 /**
  * The image a clipboard payload carries, if the image is what the paste means.
@@ -1562,12 +1547,13 @@ export class YasSurfaceCanvas {
    *  leaves mid-chord, or when a browser permission promise never settles. */
   private _pendingPasteAbandon: (() => void) | null = null;
   private _pendingPasteTimer: ReturnType<typeof setTimeout> | null = null;
-  /** A browser PRIMARY offer must commit before its middle-button press. The
-   * matching release chains behind the same barrier so it cannot overtake. */
-  private primaryPointerBarrier: Promise<boolean> | null = null;
-  /** Invalidates delayed PRIMARY pointer callbacks on blur or teardown without
-   * treating a subsequent middle click as cancellation of an earlier one. */
-  private primaryPointerGeneration = 0;
+  /** Apps inspect PRIMARY on middle-click and CLIPBOARD when opening
+   * a context menu. Keep the matching release behind the same write. */
+  private readonly clipboardPointerBarriers = new Map<
+    number,
+    Promise<boolean>
+  >();
+  private clipboardPointerGeneration = 0;
 
   // scroll batching; see queueScroll()
   private scrollAccum: {
@@ -1689,6 +1675,26 @@ export class YasSurfaceCanvas {
   // -----------------------------------------------------------------------
   // Public API
   // -----------------------------------------------------------------------
+
+  /** Clipboard sync belongs to the interactive view with actual DOM focus.
+   * A pane can stay mounted (and even visible) behind an overlay or in a
+   * different workspace with the same connection id. */
+  static focusedConnection(): YasWorkspaceConnection | null {
+    if (
+      typeof document === "undefined" ||
+      document.visibilityState === "hidden" ||
+      !document.hasFocus()
+    )
+      return null;
+    const active = document.activeElement;
+    const view =
+      active instanceof HTMLCanvasElement
+        ? mountedSurfaceCanvases.get(active)
+        : surfaceCanvasForInput(active);
+    return view?._live && view._displaySize && view.surface && !view.disposed
+      ? view.getConn()
+      : null;
+  }
 
   get surfaceInfo(): YasSurface | undefined {
     return this.surface;
@@ -2991,10 +2997,6 @@ export class YasSurfaceCanvas {
     this.boundDocumentPaste = (e) => {
       if (this._pendingPasteFlush) this.handlePaste(e);
     };
-    // A Wayland selection stays authoritative while focus moves between
-    // streamed surfaces.  Only leaving the browser context, or a genuine
-    // DOM copy/cut, means the host clipboard may now be newer.
-    //
     // The focused textarea can remain document.activeElement while the
     // browser window itself loses focus, so its blur handler is not a
     // reliable key-state boundary.  Release here as well: app/tab switching
@@ -3225,8 +3227,8 @@ export class YasSurfaceCanvas {
       clearTimeout(this._pendingPasteTimer);
       this._pendingPasteTimer = null;
     }
-    this.primaryPointerBarrier = null;
-    this.primaryPointerGeneration += 1;
+    this.clipboardPointerBarriers.clear();
+    this.clipboardPointerGeneration += 1;
     if (this._iosInputRepadTimer !== null) {
       clearTimeout(this._iosInputRepadTimer);
       this._iosInputRepadTimer = null;
@@ -3331,43 +3333,56 @@ export class YasSurfaceCanvas {
         remoteFocusReady,
       );
     };
+    const deliver = () => {
+      sendPointer();
+      if (type === SURFACE_POINTER_DOWN && this.pressedButtons.has(button)) {
+        this.mouseHeld.add(button);
+      } else if (type === SURFACE_POINTER_UP) {
+        this.mouseHeld.delete(button);
+      }
+    };
+    let barrier: Promise<boolean> | undefined;
     if (primary && conn) {
-      const generation = this.primaryPointerGeneration;
-      const barrier = conn.sendPrimary(primary.mime, primary.data).then(
+      barrier = conn.sendPrimary(primary.mime, primary.data).then(
         () => true,
         (error) => {
           console.warn("YAS: failed to publish PRIMARY before paste", error);
           return false;
         },
       );
-      this.primaryPointerBarrier = barrier;
-      void barrier.then((published) => {
-        if (this.primaryPointerGeneration === generation && published)
-          sendPointer();
-      });
-      return;
-    }
-    if (
-      button === 1 &&
-      type === SURFACE_POINTER_UP &&
-      this.primaryPointerBarrier
-    ) {
-      const barrier = this.primaryPointerBarrier;
-      const generation = this.primaryPointerGeneration;
-      void barrier.then((published) => {
-        if (this.primaryPointerGeneration !== generation) return;
-        if (this.primaryPointerBarrier === barrier)
-          this.primaryPointerBarrier = null;
-        if (published) sendPointer();
-      });
-      return;
-    }
-    sendPointer();
-    if (type === SURFACE_POINTER_DOWN && this.pressedButtons.has(e.button)) {
-      this.mouseHeld.add(e.button);
+    } else if (type === SURFACE_POINTER_DOWN && button === 2) {
+      // GTK decides whether Paste is enabled at button-down. A denied or
+      // unanswered permission prompt must not permanently block the menu.
+      const sync = conn?.syncClipboardForInput?.(true);
+      if (sync) {
+        barrier = new Promise((resolve) => {
+          const timer = setTimeout(
+            () => resolve(true),
+            CLIPBOARD_OPERATION_TIMEOUT_MS,
+          );
+          const finish = () => {
+            clearTimeout(timer);
+            resolve(true);
+          };
+          void sync.then(finish, finish);
+        });
+      }
     } else if (type === SURFACE_POINTER_UP) {
-      this.mouseHeld.delete(e.button);
+      barrier = this.clipboardPointerBarriers.get(button);
+      this.clipboardPointerBarriers.delete(button);
     }
+    if (barrier) {
+      if (type === SURFACE_POINTER_DOWN)
+        this.clipboardPointerBarriers.set(button, barrier);
+      const generation = this.clipboardPointerGeneration;
+      void barrier.then((ready) => {
+        if (this.clipboardPointerGeneration === generation && ready) deliver();
+      });
+      return;
+    }
+    deliver();
+    if (type === SURFACE_POINTER_DOWN && button === 0)
+      void conn?.syncClipboardForInput?.();
     if (
       type === SURFACE_POINTER_DOWN &&
       e.button === 0 &&
@@ -5130,34 +5145,10 @@ export class YasSurfaceCanvas {
             this._pendingPasteAbandon?.();
             return;
           }
-          const images: { mime: string; item: ClipboardItem }[] = [];
-          for (const item of items) {
-            for (const mime of item.types) {
-              if (mime.startsWith("image/")) images.push({ mime, item });
-            }
-          }
-          // No image either: the clipboard holds nothing we can paste.
-          if (images.length === 0) {
-            this._pendingPasteAbandon?.();
-            return;
-          }
-          // Same preference order as the paste-event path: PNG is what
-          // every toolkit asks for.
-          const pick =
-            IMAGE_MIME_PREFERENCE.map((mime) =>
-              images.find((i) => i.mime === mime),
-            ).find((i) => i !== undefined) ?? images[0];
-          const buf = await (await pick.item.getType(pick.mime)).arrayBuffer();
+          const payload = await readClipboardImagePayload(items);
           if (!this._pendingPasteFlush) return;
-          if (buf.byteLength > MAX_CLIPBOARD_BYTES) {
-            console.warn(
-              `yas: clipboard image is ${buf.byteLength} bytes, over the ` +
-                `${MAX_CLIPBOARD_BYTES}-byte paste limit — not pasted`,
-            );
-            this._pendingPasteAbandon?.();
-            return;
-          }
-          flush({ mime: pick.mime || "image/png", data: new Uint8Array(buf) });
+          if (payload) flush(payload);
+          else this._pendingPasteAbandon?.();
         } catch {
           this._pendingPasteAbandon?.();
         }
@@ -5277,6 +5268,8 @@ export class YasSurfaceCanvas {
     if (!isPasteShortcut) e.preventDefault();
     const conn = this.getConn();
     if (!conn || !this.surface) return;
+    if (pressed && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey)
+      void conn.syncClipboardForInput?.();
     const capsLock = e.getModifierState("CapsLock");
     // Include the observed lock state on every key, including deferred paste
     // chords. A browser cannot infer a shared compositor's latch from toggles.
@@ -6038,8 +6031,8 @@ export class YasSurfaceCanvas {
       clearTimeout(this._pendingPasteTimer);
       this._pendingPasteTimer = null;
     }
-    this.primaryPointerBarrier = null;
-    this.primaryPointerGeneration += 1;
+    this.clipboardPointerBarriers.clear();
+    this.clipboardPointerGeneration += 1;
     this._ctrlReleaseDeferred = false;
     this._metaToCtrlKey = 0;
     // Held-back and swallowed Alt presses never reached the compositor, so

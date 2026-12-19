@@ -10446,6 +10446,12 @@ impl Dispatch<WlDataDevice, ()> for Compositor {
                 if let Some(source) = source.as_ref()
                     && let Some(data) = source.data::<DataSourceData>()
                 {
+                    // GTK 3 repeats set_selection after adding SAVE_TARGETS.
+                    // The owner hasn't changed. Keep its generation and any
+                    // in-flight reads, but still reject retired or drag sources.
+                    if state.selection_source.as_ref() == Some(source) {
+                        return;
+                    }
                     let mut dnd = data.dnd.lock().unwrap();
                     if dnd.used {
                         drop(dnd);
@@ -10477,11 +10483,7 @@ impl Dispatch<WlDataDevice, ()> for Compositor {
                 // data device and splice each receive fd back to it.  The
                 // browser text mirror below is only a convenience, never the
                 // transport between two Wayland clients.
-                if let Some(previous) = state.selection_source.take()
-                    && !source
-                        .as_ref()
-                        .is_some_and(|current| current.id() == previous.id())
-                {
+                if let Some(previous) = state.selection_source.take() {
                     previous.cancelled();
                 }
                 state.external_clipboard = None;

@@ -428,6 +428,19 @@ X11 applications run through `xwayland-satellite`, which yas starts once per ses
 
 ## Browser tips
 
+### Clipboard sync with Wayland apps
+
+YAS syncs the clipboard with the focused Wayland app by default. Allow
+clipboard access when your browser prompts you on first use. Right-click
+**Copy** in the app to copy text to your device. Copy on your device, then
+right-click **Paste** in the app to use the newer contents.
+
+This shares device text or image-only copies with the app's server before
+you paste. Under **Media → App windows → Sync clipboard with**, choose
+**Off** to stop automatic reads on this device. Choose a connection to
+restrict sharing to it for this session. A connection-specific choice resets
+to **Off** on disconnect or reload.
+
 ### Disable Ctrl+W tab close (Chrome / Brave / Edge)
 
 When using yas in the browser, `Ctrl+W` closes the browser tab instead of

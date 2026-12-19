@@ -414,6 +414,11 @@ export function MediaOverlay(props: {
   surfaceTouchMode: SurfaceTouchMode;
   surfaceTouchAvailable: boolean;
   waylandKeyboardRequests: boolean;
+  clipboardTargets: readonly { id: string }[];
+  clipboardLabel: (id: string) => string;
+  clipboardTarget: string;
+  clipboardError: boolean;
+  onClipboardTargetChange: (id: string) => void;
   /** Viewer camera/microphone/screen sharing. Created once at workspace
    *  scope — the panel drives it, but does not own it, because the status
    *  bar reads the same state for its privacy indicator. */
@@ -1594,6 +1599,40 @@ export function MediaOverlay(props: {
                 </Field>
               </Disclosure>
             </div>
+
+            <Show when={props.clipboardTargets.length > 0}>
+              <Field
+                label={t("media.clipboard")}
+                hint={t("media.clipboardHelp")}
+              >
+                <select
+                  aria-label={t("media.clipboard")}
+                  value={props.clipboardTarget}
+                  onChange={(event) =>
+                    props.onClipboardTargetChange(event.currentTarget.value)
+                  }
+                  style={selectStyle()}
+                >
+                  <option value="focused">{t("media.clipboardFocused")}</option>
+                  <option value="">{t("common.off")}</option>
+                  <For each={props.clipboardTargets}>
+                    {(conn) => (
+                      <option value={`connection:${conn.id}`}>
+                        {props.clipboardLabel(conn.id)}
+                      </option>
+                    )}
+                  </For>
+                </select>
+                <Show when={props.clipboardError}>
+                  <span
+                    role="alert"
+                    style={{ ...hintStyle(), color: theme().errorText }}
+                  >
+                    {t("media.clipboardError")}
+                  </span>
+                </Show>
+              </Field>
+            </Show>
 
             {/* Outside the dimmed block: it is the switch that dims it. */}
             <Field hint={t("media.appWindowsVisibilityHelp")}>

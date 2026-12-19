@@ -1311,6 +1311,9 @@ function attachScrolling(
     directTouch?: boolean;
     appId?: string;
     primaryCommit?: Promise<void>;
+    syncClipboardForInput?: (
+      contextMenu?: boolean,
+    ) => Promise<void> | undefined;
   } = {},
 ) {
   const [fw, fh] = opts.frame ?? [800, 600];
@@ -1363,6 +1366,7 @@ function attachScrolling(
     sendSurfaceInput: (_id: number, keycode: number, pressed: boolean) =>
       keys.push({ keycode, pressed }),
     sendSurfaceFocus: () => focuses++,
+    syncClipboardForInput: opts.syncClipboardForInput,
     sendPrimary: (mime: string, data: Uint8Array) => {
       primary.push({ mime, data });
       return opts.primaryCommit ?? Promise.resolve();
@@ -1985,6 +1989,38 @@ describe("YasSurfaceCanvas scroll", () => {
     expect(result.focuses).toBe(0);
     expect(result.keys).toEqual([]);
     expect(result.pointers).toEqual([]);
+  });
+
+  it("waits for the clipboard before opening the app menu and keeps the release ordered", async () => {
+    let commit!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      commit = resolve;
+    });
+    const sync = vi.fn(() => pending);
+    const { surface, canvas, pointers } = attachScrolling({
+      syncClipboardForInput: sync,
+    });
+    for (const type of ["mousedown", "mouseup"]) {
+      canvas.dispatchEvent(
+        new MouseEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          button: 2,
+          clientX: 200,
+          clientY: 150,
+        }),
+      );
+    }
+    expect(sync).toHaveBeenCalledExactlyOnceWith(true);
+    expect(pointers).toEqual([]);
+    commit();
+    await pending;
+    await Promise.resolve();
+    expect(pointers.map(({ type }) => type)).toEqual([
+      SURFACE_POINTER_DOWN,
+      SURFACE_POINTER_UP,
+    ]);
+    surface.dispose();
   });
 
   it("holds consecutive middle clicks behind the PRIMARY Selection commit", async () => {
@@ -6248,6 +6284,23 @@ describe("YasSurfaceCanvas focus after connection replacement", () => {
       },
     };
   }
+
+  it("limits clipboard sync to the visible focused surface's live connection", () => {
+    const { surface, input, conn, replace } = mount();
+    const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    input.focus();
+    expect(YasSurfaceCanvas.focusedConnection()).toBeNull();
+    surface.setDisplaySize(800, 600, 120);
+    expect(YasSurfaceCanvas.focusedConnection()).toBe(conn);
+    focused.mockReturnValue(false);
+    expect(YasSurfaceCanvas.focusedConnection()).toBeNull();
+    focused.mockReturnValue(true);
+    const next = connection();
+    replace(next.conn);
+    expect(YasSurfaceCanvas.focusedConnection()).toBe(next.conn);
+    input.blur();
+    expect(YasSurfaceCanvas.focusedConnection()).toBeNull();
+  });
 
   it("claims remote focus when metadata arrives after browser focus", () => {
     const { surface, input, conn, publish } = mount(connection(false));
