@@ -1748,6 +1748,41 @@ describe("SurfaceStore decoder recovery", () => {
     store.destroy();
   });
 
+  it("keeps decoding across composite resizes independent of frame order", () => {
+    const store = newStore();
+    const request = vi.fn();
+    store.setKeyframeSender(request);
+    store.handleSurfaceFrame(1, 0, KEY_AV1, 640, 360, frame);
+    // Another viewer changes the composite while our stream stays scaled.
+    store.handleSurfaceResized(1, 1920, 1080);
+    store.handleSurfaceFrame(1, 1, DELTA_AV1, 640, 360, frame);
+    expect(FakeDecoder.instances[0].decoded).toBe(2);
+    // A new-size keyframe can also beat its catalogue update.
+    store.handleSurfaceFrame(1, 2, KEY_AV1, 800, 600, frame);
+    store.handleSurfaceResized(1, 800, 600);
+    store.handleSurfaceFrame(1, 3, DELTA_AV1, 800, 600, frame);
+    expect(FakeDecoder.instances[1].decoded).toBe(2);
+    expect(request).not.toHaveBeenCalled();
+    store.destroy();
+  });
+
+  it("acks a new-size delta and asks once for the missing keyframe", () => {
+    const store = newStore();
+    const request = vi.fn();
+    const ack = vi.fn();
+    store.setKeyframeSender(request);
+    store.setAckSender(ack);
+    store.handleSurfaceFrame(1, 0, KEY_AV1, 640, 360, frame);
+    store.handleSurfaceFrame(1, 1, DELTA_AV1, 800, 600, frame);
+    store.handleSurfaceFrame(1, 2, DELTA_AV1, 800, 600, frame);
+    expect(FakeDecoder.instances[0].decoded).toBe(1);
+    expect(ack).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledExactlyOnceWith(1);
+    store.handleSurfaceFrame(1, 3, KEY_AV1, 800, 600, frame);
+    expect(FakeDecoder.instances[1].decoded).toBe(1);
+    store.destroy();
+  });
+
   it("replaces the AV1 decoder when a thumbnail returns to native size", () => {
     // The native surface stays 1280x720 throughout, so no SurfaceResized
     // message accompanies this transition.  The frame dimensions are the

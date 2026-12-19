@@ -190,6 +190,7 @@ function surfaceTestConnection(openView: ReturnType<typeof vi.fn>) {
   });
   return {
     connection,
+    surface,
     lifecycle: connection as unknown as {
       refreshNativeSurfaceView(
         surfaceId: bigint,
@@ -201,6 +202,7 @@ function surfaceTestConnection(openView: ReturnType<typeof vi.fn>) {
       >;
       surfaceViews: Map<bigint, unknown>;
       applySurfaceCatalog(records: readonly unknown[]): void;
+      onSessionInvalidation(event: { family?: number; error: Error }): void;
     },
   };
 }
@@ -326,6 +328,95 @@ describe("YasNativeWorkspaceConnection", () => {
       await initializing;
     },
   );
+
+  it.each([undefined, YAS_FAMILY_SURFACE])(
+    "reopens an unchanged mounted window after invalidation of %s",
+    async (family) => {
+      const old = surfaceTestView(YAS_SURFACE_CODEC_H264_V1);
+      const removeFrames = vi.fn();
+      old.subscribe.mockReturnValue(removeFrames);
+      const next = surfaceTestView(YAS_SURFACE_CODEC_H264_V1);
+      const openView = vi
+        .fn()
+        .mockResolvedValueOnce(old)
+        .mockResolvedValue(next);
+      const { connection, lifecycle, surface } =
+        surfaceTestConnection(openView);
+      const record = {
+        surfaceHandle: 1n,
+        logicalWidth32_32: 640n << 32n,
+        logicalHeight32_32: 480n << 32n,
+        compositeWidth: 1280,
+        compositeHeight: 960,
+        extensions: [],
+      };
+      const unmounted = { ...record, surfaceHandle: 2n };
+      Object.assign(connection, {
+        pendingViews: new Map(),
+        store: { handleStatusChange: vi.fn() },
+        refreshSnapshot: vi.fn(),
+        surfaceRecords: new Map([
+          [1n, record],
+          [2n, unmounted],
+        ]),
+        surfaceViewSizes: new Map([
+          [
+            1n,
+            new Map([["view", { width: 1280, height: 960, scale120: 240 }]]),
+          ],
+        ]),
+      });
+      await lifecycle.refreshNativeSurfaceView(1n);
+      lifecycle.onSessionInvalidation({ family, error: new Error("lost") });
+      expect(removeFrames).toHaveBeenCalledOnce();
+      expect(connection.surfaceStore.releaseStream).toHaveBeenCalledWith(1n);
+      expect(openView).toHaveBeenCalledOnce();
+
+      // Repeated snapshots while opening and after admission must not
+      // replay another RESIZE or OPEN_VIEW.
+      lifecycle.applySurfaceCatalog([{ ...record }, unmounted]);
+      lifecycle.applySurfaceCatalog([{ ...record }, unmounted]);
+      await lifecycle.pendingSurfaceViews.get(1n)?.promise;
+      lifecycle.applySurfaceCatalog([{ ...record }, unmounted]);
+      expect(surface.resize).toHaveBeenCalledTimes(2);
+      expect(openView).toHaveBeenCalledTimes(2);
+      expect(next.subscribe).toHaveBeenCalledOnce();
+      expect(lifecycle.surfaceViews.get(1n)).toMatchObject({ view: next });
+    },
+  );
+
+  it("never waits for an invalidated OPEN_VIEW or retries its late failure", async () => {
+    const opening = deferred<ReturnType<typeof surfaceTestView>>();
+    const next = surfaceTestView(YAS_SURFACE_CODEC_H264_V1);
+    const openView = vi
+      .fn()
+      .mockReturnValueOnce(opening.promise)
+      .mockResolvedValue(next);
+    const { connection, lifecycle } = surfaceTestConnection(openView);
+    const record = {
+      surfaceHandle: 1n,
+      logicalWidth32_32: 640n << 32n,
+      logicalHeight32_32: 480n << 32n,
+      compositeWidth: 640,
+      compositeHeight: 480,
+      extensions: [],
+    };
+    Object.assign(connection, {
+      surfaceRecords: new Map([[1n, record]]),
+      refreshSnapshot: vi.fn(),
+    });
+    const first = lifecycle.refreshNativeSurfaceView(1n);
+    await vi.waitFor(() => expect(openView).toHaveBeenCalledOnce());
+    lifecycle.onSessionInvalidation({
+      family: YAS_FAMILY_SURFACE,
+      error: new Error("changed"),
+    });
+    lifecycle.applySurfaceCatalog([record]);
+    await vi.waitFor(() => expect(next.subscribe).toHaveBeenCalledOnce());
+    opening.reject(new Error("obsolete"));
+    await first;
+    expect(lifecycle.surfaceViews.get(1n)).toMatchObject({ view: next });
+  });
 
   it("releases browser stream resources only when the last mount closes", async () => {
     const view = surfaceTestView(YAS_SURFACE_CODEC_H264_V1);
@@ -1128,6 +1219,7 @@ describe("YasNativeWorkspaceConnection", () => {
       views: new Map(),
       pendingViews: new Map(),
       surfaceViews: new Map(),
+      pendingSurfaceViews: new Map(),
       surfaceViewRetryTimers: new Map(),
       surfaceViewRetryAttempts: new Map(),
       surfaceViewRetryForceReset: new Map(),

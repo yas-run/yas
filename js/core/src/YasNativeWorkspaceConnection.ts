@@ -2681,6 +2681,7 @@ export class YasNativeWorkspaceConnection {
 
   private onSessionInvalidation(invalidation: YasInvalidation): void {
     if (invalidation.family !== undefined) {
+      if (invalidation.family === YAS_FAMILY_SURFACE) this.detachSurfaceViews();
       // The updated descriptor set is applied before the invalidation. A
       // single following catalog-change callback reconfigures all affected
       // clients without treating a live FAMILY_UPDATE as a physical failure.
@@ -2839,12 +2840,7 @@ export class YasNativeWorkspaceConnection {
       this.removeSurfaceRemoteInput = null;
       this.surface.dispose();
       this.surface = null;
-      for (const state of this.surfaceViews.values()) {
-        state.removeFrames();
-        state.view.closeLocal();
-      }
-      this.surfaceViews.clear();
-      this.cancelAllNativeSurfaceViewRetries();
+      this.detachSurfaceViews();
       for (const handle of this.surfaceRecords.keys())
         this.surfaceStore.handleSurfaceDestroyed(handle);
       this.surfaceRecords.clear();
@@ -3067,14 +3063,19 @@ export class YasNativeWorkspaceConnection {
             minimum ?? null,
           );
         }
-        if (geometryChanged || minimumChanged) {
-          // Only committed minima change our logical offer. Rendered geometry
-          // updates the stream fallback, never feeding a fit back into sizing.
-          if (this.surfaceMounts.has(record.surfaceHandle))
+        if (this.surfaceMounts.has(record.surfaceHandle)) {
+          // A reconnect retains the canvas and its catalogue record, but
+          // loses the view and its size offer. Restore both even when the
+          // new snapshot has exactly the same geometry.
+          const needsView =
+            !this.surfaceViews.has(record.surfaceHandle) &&
+            !this.pendingSurfaceViews.has(record.surfaceHandle) &&
+            !this.surfaceViewRetryTimers.has(record.surfaceHandle);
+          if (needsView || minimumChanged || geometryChanged)
             this.requestNativeSurfaceViewRefresh(
               record.surfaceHandle,
               false,
-              minimumChanged ? undefined : null,
+              needsView || minimumChanged ? undefined : null,
             );
         }
       }
@@ -3449,7 +3450,13 @@ export class YasNativeWorkspaceConnection {
           this.pendingSurfaceViews.delete(surfaceId);
       },
     );
-    await entry.promise;
+    try {
+      await entry.promise;
+    } catch (error) {
+      // A late failure from a retired session must not schedule a retry
+      // against its replacement.
+      if (!entry.cancelled) throw error;
+    }
   }
 
   private async openOrRefreshNativeSurfaceView(
@@ -4149,14 +4156,22 @@ export class YasNativeWorkspaceConnection {
       state.view.closeLocal();
     }
     this.views.clear();
+    this.terminalViewAdmissionBlocker = null;
+    this.detachSurfaceViews();
+  }
+
+  private detachSurfaceViews(): void {
+    for (const pending of this.pendingSurfaceViews.values())
+      pending.cancelled = true;
+    this.pendingSurfaceViews.clear();
+    // YasSurfaceClient closes the views on invalidation or disposal. Leave
+    // them registered there so it can also release them on a live peer.
     for (const [surfaceId, state] of this.surfaceViews) {
       state.removeFrames();
-      state.view.closeLocal();
       this.surfaceStore.releaseStream(surfaceId);
     }
     this.surfaceViews.clear();
     this.cancelAllNativeSurfaceViewRetries();
-    this.terminalViewAdmissionBlocker = null;
   }
 
   private acknowledge(handle: bigint): void {
