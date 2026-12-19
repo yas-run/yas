@@ -1,6 +1,6 @@
 [package]
 name = "yas-webserver"
-version = "0.5.6"
+version = "0.6.0"
 edition.workspace = true
 description = "Embedded web server for yas"
 license.workspace = true

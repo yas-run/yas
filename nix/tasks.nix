@@ -351,6 +351,7 @@ let
       cp "$ui/index.html.br" "$ui/sw.js.br" crates/edge/ui/
       chmod u+w crates/edge/ui/index.html.br crates/edge/ui/sw.js.br
 
+      registry_user_agent='yas-release/1 (https://github.com/yas-run/yas)'
       if [ -z "''${CARGO_REGISTRY_TOKEN:-}" ] \
         && [ -n "''${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
         echo "=== Exchanging OIDC token for crates.io publish token ==="
@@ -359,17 +360,16 @@ let
         oidc=$(echo "$oidc_response" | jq -r '.value // empty')
         if [ -z "''${oidc:-}" ]; then
           echo "FATAL: failed to get OIDC token from GitHub"
-          echo "Response: $oidc_response"
           exit 1
         fi
 
-        token_response=$(curl -sS -X POST https://crates.io/api/v1/trusted_publishing/tokens \
+        token_response=$(curl -fsS -X POST https://crates.io/api/v1/trusted_publishing/tokens \
+          -A "$registry_user_agent" \
           -H "Content-Type: application/json" \
           -d "{\"jwt\": \"$oidc\"}")
         token=$(echo "$token_response" | jq -r '.token // empty')
         if [ -z "''${token:-}" ]; then
           echo "FATAL: failed to exchange OIDC token for crates.io publish token"
-          echo "Response: $token_response"
           exit 1
         fi
         export CARGO_REGISTRY_TOKEN="$token"
@@ -392,7 +392,7 @@ let
         local version=$2
         local code
         code=$(curl -s -o /dev/null -w '%{http_code}' \
-          -A 'yas-release/1 (https://github.com/yas-run/yas)' \
+          -A "$registry_user_agent" \
           "https://crates.io/api/v1/crates/$crate/$version")
         [ "$code" = "200" ]
       }
