@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   currentBrowserClipboardEpoch,
@@ -28,6 +29,7 @@ function fixture() {
     writeText: vi.fn().mockResolvedValue(undefined),
   });
   const activation = { isActive: true, hasBeenActive: true };
+  vi.stubGlobal("crypto", webcrypto);
   vi.stubGlobal("navigator", { clipboard, userActivation: activation });
   vi.stubGlobal("ClipboardItem", undefined);
   cleanups.push(retainBrowserClipboardObserver());
@@ -117,10 +119,14 @@ it("exports a menu copy once, preserves the rich owner on echo, then imports the
   });
   expect(clipboard.writeText).toHaveBeenCalledExactlyOnceWith("app");
   change(10n);
+  expect(clipboard.readText).not.toHaveBeenCalled();
+  clipboard.readText.mockResolvedValueOnce("app");
   window.dispatchEvent(new Event("blur"));
   window.dispatchEvent(new Event("focus"));
+  await connection.syncClipboardForInput(true);
   expect(connection.usesWaylandClipboard()).toBe(true);
-  expect(clipboard.readText).not.toHaveBeenCalled();
+  expect(clipboard.readText).toHaveBeenCalledOnce();
+  expect(set).not.toHaveBeenCalled();
   change(11n);
   await flush();
   expect(connection.usesWaylandClipboard()).toBe(false);
@@ -304,5 +310,47 @@ it("retries on refocus when the app lost focus during a host read", async () => 
   focus.mockReturnValue(connection);
   document.dispatchEvent(new Event("focusin"));
   await flush();
+  expect(set).toHaveBeenCalledOnce();
+});
+
+it("requests access on first input and rechecks on right-click without a clipboardchange event", async () => {
+  const { connection, offer, clipboard, activation, set, enable } = fixture();
+  offer(1n, YAS_SELECTION_OWNER_NONE);
+  activation.hasBeenActive = false;
+  const stop = enable();
+  document.dispatchEvent(new Event("focusin"));
+  expect(clipboard.readText).not.toHaveBeenCalled();
+  activation.hasBeenActive = true;
+  const first = connection.syncClipboardForInput();
+  expect(clipboard.readText).toHaveBeenCalledOnce();
+  expect(connection.syncClipboardForInput(true)).toBe(first);
+  await first;
+  offer(2n, YAS_SELECTION_OWNER_SESSION);
+  await connection.syncClipboardForInput();
+  expect(clipboard.readText).toHaveBeenCalledOnce();
+  await connection.syncClipboardForInput(true);
+  expect(set).toHaveBeenCalledOnce();
+  clipboard.readText.mockResolvedValue("new Mac copy");
+  await connection.syncClipboardForInput(true);
+  expect(set).toHaveBeenCalledTimes(2);
+  expect(new TextDecoder().decode(set.mock.calls[1][2][0].data)).toBe(
+    "new Mac copy",
+  );
+  stop();
+  await connection.syncClipboardForInput(true);
+  expect(clipboard.readText).toHaveBeenCalledTimes(3);
+});
+
+it("imports a missed device copy on return even if the browser advertises clipboardchange", async () => {
+  const { connection, offer, change, set, enable } = fixture();
+  offer(1n);
+  enable();
+  offer(2n);
+  await flush();
+  change(1n);
+  window.dispatchEvent(new Event("blur"));
+  window.dispatchEvent(new Event("focus"));
+  await connection.syncClipboardForInput(true);
+  expect(connection.usesWaylandClipboard()).toBe(false);
   expect(set).toHaveBeenCalledOnce();
 });

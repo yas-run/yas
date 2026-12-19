@@ -12,8 +12,10 @@ import { MediaStore, MprisStore } from "./mediaModel.js";
 import { SurfaceStore, type SurfaceFrameAckToken } from "./SurfaceStore.js";
 import { TerminalStore, type YasWasmModule } from "./TerminalStore.js";
 import {
+  clipboardFingerprint,
   currentBrowserClipboardEpoch,
   MAX_CLIPBOARD_BYTES,
+  textPayload,
   noteWaylandClipboardExport,
   onBrowserClipboardChange,
   readBrowserClipboard,
@@ -517,6 +519,10 @@ export class YasNativeWorkspaceConnection {
   >();
   private selectionSlots: readonly YasSelectionSlotRecord[] = [];
   private stopClipboardSync: (() => void) | null = null;
+  private refreshClipboard:
+    | ((recheck: boolean) => Promise<void> | undefined)
+    | null = null;
+  private lastClipboardFingerprint: Promise<string> | null = null;
   /** Preserve user order across asynchronous staged SETs for each slot. */
   private readonly selectionWrites = new Map<number, Promise<void>>();
   /** A Wayland copy/cut chord was forwarded but its Selection update may not
@@ -2057,53 +2063,91 @@ export class YasNativeWorkspaceConnection {
     );
   }
 
-  /** Opt this connection into automatic host reads while its app has focus.
-   * Do not import the clipboard that predates consent. */
+  /** The first interaction can prompt for permission. Recheck before a context
+   * menu even if the browser didn't report a copy made outside the page. */
+  syncClipboardForInput(contextMenu = false): Promise<void> | undefined {
+    return this.refreshClipboard?.(contextMenu);
+  }
+
+  /** Follow the host clipboard only while this connection's app has focus. */
   startClipboardSync(onError?: (error: unknown) => void): () => void {
     this.stopClipboardSync?.();
-    let seen = currentBrowserClipboardEpoch();
-    let pending: bigint | null = null;
-    const remove = onBrowserClipboardChange(async () => {
-      const epoch = currentBrowserClipboardEpoch();
-      if (epoch <= seen || pending === epoch) return;
-      // A previous SET can be acknowledged while this read is pending.
-      // Only a newer app copy should take authority back from the host.
+    let seen: bigint | null = null;
+    let pending: { epoch: bigint; done: Promise<void> } | undefined;
+    const refresh = (recheck: boolean) => {
+      let epoch = currentBrowserClipboardEpoch();
+      if (pending?.epoch === epoch) return pending.done;
+      if (!recheck && seen === epoch) return;
+      const slot = this.clipboardSlot;
+      if (!slot || this.expectsWaylandClipboard()) return;
+      const probe = recheck || seen === null;
+      // A previous SET can be acknowledged during a read. A new app
+      // selection or a pending copy shortcut still wins over an older read.
       const current = () =>
-        this.stopClipboardSync === stop &&
+        this.refreshClipboard === refresh &&
         currentBrowserClipboardEpoch() === epoch &&
         !!this.clipboardSlot &&
-        !this.usesWaylandClipboard() &&
+        !this.expectsWaylandClipboard() &&
+        (!this.usesWaylandClipboard() ||
+          (probe && this.clipboardSlot === slot)) &&
         this.supportsClipboardSync &&
         YasSurfaceCanvas.focusedConnection() === this;
       if (!current()) return;
-      pending = epoch;
-      try {
-        const payload = await readBrowserClipboard();
-        if (
-          payload?.data.length &&
-          payload.data.length <= MAX_CLIPBOARD_BYTES &&
-          current()
-        ) {
+      const read = async () => {
+        try {
+          const payload = await readBrowserClipboard();
+          if (
+            !payload?.data.length ||
+            payload.data.length > MAX_CLIPBOARD_BYTES ||
+            !current()
+          )
+            return;
+          const fingerprint = clipboardFingerprint(payload);
+          if (seen === epoch || this.usesWaylandClipboard()) {
+            // Re-reading the text we exported must not replace the original
+            // Wayland source, which can still serve HTML and other MIME types.
+            if (
+              this.lastClipboardFingerprint &&
+              (await fingerprint) === (await this.lastClipboardFingerprint)
+            )
+              return;
+            if (!current()) return;
+            epoch = noteBrowserClipboardChange();
+            if (pending) pending.epoch = epoch;
+          }
           await this.queueSelectionWrite(
             YAS_SELECTION_SLOT_CLIPBOARD,
             payload.mime,
             payload.data,
             current,
           );
+          if (current()) this.lastClipboardFingerprint = fingerprint;
+        } catch (error) {
+          if (current()) onError?.(error);
+        } finally {
+          if (pending?.epoch === epoch) {
+            pending = undefined;
+            if (YasSurfaceCanvas.focusedConnection() === this) seen = epoch;
+          }
         }
-      } catch (error) {
-        if (current()) onError?.(error);
-      } finally {
-        if (pending === epoch) {
-          pending = null;
-          // Retry on focus if we lost it during the read or queued write.
-          if (YasSurfaceCanvas.focusedConnection() === this) seen = epoch;
-        }
-      }
+      };
+      const done = read();
+      pending = { epoch, done };
+      return done;
+    };
+    this.refreshClipboard = refresh;
+    const remove = onBrowserClipboardChange((recheck) => {
+      // Avoid prompting on an automatically focused app at page load.
+      if (seen === null && !navigator.userActivation?.hasBeenActive) return;
+      void refresh(recheck);
     });
     const stop = () => {
       remove();
-      if (this.stopClipboardSync === stop) this.stopClipboardSync = null;
+      if (this.stopClipboardSync === stop) {
+        this.stopClipboardSync = null;
+        this.refreshClipboard = null;
+        this.lastClipboardFingerprint = null;
+      }
     };
     this.stopClipboardSync = stop;
     return stop;
@@ -2229,6 +2273,11 @@ export class YasNativeWorkspaceConnection {
       // Invalidate stale Wayland owners on peers, but keep this connection's
       // richer multi-MIME source authoritative for direct local pastes.
       this.clipboardBrowserEpoch = noteWaylandClipboardExport();
+      if (this.refreshClipboard) {
+        this.lastClipboardFingerprint = text.then((value) =>
+          clipboardFingerprint(textPayload(value)),
+        );
+      }
     };
     const fallback = () =>
       text

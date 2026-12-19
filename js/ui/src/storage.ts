@@ -41,6 +41,8 @@ export const SURFACE_TOUCH_MODE_KEY = "yas.surfaceTouchMode";
 export type SurfaceTouchMode = "pointer" | "direct";
 /** Whether fresh Wayland text-input enables may open the device keyboard. */
 export const WAYLAND_KEYBOARD_REQUESTS_KEY = "yas.waylandKeyboardRequests";
+/** Whether the focused Wayland app receives the device clipboard. */
+export const CLIPBOARD_SYNC_KEY = "yas.clipboardSync";
 // Codec preferences belong to the same device-local family, and for the same
 // reason twice over: which codecs are on offer is a fact about this browser
 // and this GPU, and the answer is not portable to the next machine on the

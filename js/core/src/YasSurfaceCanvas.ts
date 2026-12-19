@@ -1547,12 +1547,13 @@ export class YasSurfaceCanvas {
    *  leaves mid-chord, or when a browser permission promise never settles. */
   private _pendingPasteAbandon: (() => void) | null = null;
   private _pendingPasteTimer: ReturnType<typeof setTimeout> | null = null;
-  /** A browser PRIMARY offer must commit before its middle-button press. The
-   * matching release chains behind the same barrier so it cannot overtake. */
-  private primaryPointerBarrier: Promise<boolean> | null = null;
-  /** Invalidates delayed PRIMARY pointer callbacks on blur or teardown without
-   * treating a subsequent middle click as cancellation of an earlier one. */
-  private primaryPointerGeneration = 0;
+  /** Apps inspect PRIMARY on middle-click and CLIPBOARD when opening
+   * a context menu. Keep the matching release behind the same write. */
+  private readonly clipboardPointerBarriers = new Map<
+    number,
+    Promise<boolean>
+  >();
+  private clipboardPointerGeneration = 0;
 
   // scroll batching; see queueScroll()
   private scrollAccum: {
@@ -3226,8 +3227,8 @@ export class YasSurfaceCanvas {
       clearTimeout(this._pendingPasteTimer);
       this._pendingPasteTimer = null;
     }
-    this.primaryPointerBarrier = null;
-    this.primaryPointerGeneration += 1;
+    this.clipboardPointerBarriers.clear();
+    this.clipboardPointerGeneration += 1;
     if (this._iosInputRepadTimer !== null) {
       clearTimeout(this._iosInputRepadTimer);
       this._iosInputRepadTimer = null;
@@ -3332,43 +3333,56 @@ export class YasSurfaceCanvas {
         remoteFocusReady,
       );
     };
+    const deliver = () => {
+      sendPointer();
+      if (type === SURFACE_POINTER_DOWN && this.pressedButtons.has(button)) {
+        this.mouseHeld.add(button);
+      } else if (type === SURFACE_POINTER_UP) {
+        this.mouseHeld.delete(button);
+      }
+    };
+    let barrier: Promise<boolean> | undefined;
     if (primary && conn) {
-      const generation = this.primaryPointerGeneration;
-      const barrier = conn.sendPrimary(primary.mime, primary.data).then(
+      barrier = conn.sendPrimary(primary.mime, primary.data).then(
         () => true,
         (error) => {
           console.warn("YAS: failed to publish PRIMARY before paste", error);
           return false;
         },
       );
-      this.primaryPointerBarrier = barrier;
-      void barrier.then((published) => {
-        if (this.primaryPointerGeneration === generation && published)
-          sendPointer();
-      });
-      return;
-    }
-    if (
-      button === 1 &&
-      type === SURFACE_POINTER_UP &&
-      this.primaryPointerBarrier
-    ) {
-      const barrier = this.primaryPointerBarrier;
-      const generation = this.primaryPointerGeneration;
-      void barrier.then((published) => {
-        if (this.primaryPointerGeneration !== generation) return;
-        if (this.primaryPointerBarrier === barrier)
-          this.primaryPointerBarrier = null;
-        if (published) sendPointer();
-      });
-      return;
-    }
-    sendPointer();
-    if (type === SURFACE_POINTER_DOWN && this.pressedButtons.has(e.button)) {
-      this.mouseHeld.add(e.button);
+    } else if (type === SURFACE_POINTER_DOWN && button === 2) {
+      // GTK decides whether Paste is enabled at button-down. A denied or
+      // unanswered permission prompt must not permanently block the menu.
+      const sync = conn?.syncClipboardForInput?.(true);
+      if (sync) {
+        barrier = new Promise((resolve) => {
+          const timer = setTimeout(
+            () => resolve(true),
+            CLIPBOARD_OPERATION_TIMEOUT_MS,
+          );
+          const finish = () => {
+            clearTimeout(timer);
+            resolve(true);
+          };
+          void sync.then(finish, finish);
+        });
+      }
     } else if (type === SURFACE_POINTER_UP) {
-      this.mouseHeld.delete(e.button);
+      barrier = this.clipboardPointerBarriers.get(button);
+      this.clipboardPointerBarriers.delete(button);
     }
+    if (barrier) {
+      if (type === SURFACE_POINTER_DOWN)
+        this.clipboardPointerBarriers.set(button, barrier);
+      const generation = this.clipboardPointerGeneration;
+      void barrier.then((ready) => {
+        if (this.clipboardPointerGeneration === generation && ready) deliver();
+      });
+      return;
+    }
+    deliver();
+    if (type === SURFACE_POINTER_DOWN && button === 0)
+      void conn?.syncClipboardForInput?.();
     if (
       type === SURFACE_POINTER_DOWN &&
       e.button === 0 &&
@@ -5254,6 +5268,8 @@ export class YasSurfaceCanvas {
     if (!isPasteShortcut) e.preventDefault();
     const conn = this.getConn();
     if (!conn || !this.surface) return;
+    if (pressed && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey)
+      void conn.syncClipboardForInput?.();
     const capsLock = e.getModifierState("CapsLock");
     // Include the observed lock state on every key, including deferred paste
     // chords. A browser cannot infer a shared compositor's latch from toggles.
@@ -6015,8 +6031,8 @@ export class YasSurfaceCanvas {
       clearTimeout(this._pendingPasteTimer);
       this._pendingPasteTimer = null;
     }
-    this.primaryPointerBarrier = null;
-    this.primaryPointerGeneration += 1;
+    this.clipboardPointerBarriers.clear();
+    this.clipboardPointerGeneration += 1;
     this._ctrlReleaseDeferred = false;
     this._metaToCtrlKey = 0;
     // Held-back and swallowed Alt presses never reached the compositor, so

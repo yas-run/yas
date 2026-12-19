@@ -1613,10 +1613,11 @@ export function MediaOverlay(props: {
                   }
                   style={selectStyle()}
                 >
+                  <option value="focused">{t("media.clipboardFocused")}</option>
                   <option value="">{t("common.off")}</option>
                   <For each={props.clipboardTargets}>
                     {(conn) => (
-                      <option value={conn.id}>
+                      <option value={`connection:${conn.id}`}>
                         {props.clipboardLabel(conn.id)}
                       </option>
                     )}

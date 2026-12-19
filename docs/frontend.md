@@ -403,21 +403,27 @@ notifications or activation conservatively advance the epoch on window blur.
 
 ### Automatic clipboard sync
 
-**Media → App windows → Sync clipboard with** opts one writable connection
-into automatic device reads. It defaults to **Off** and resets on disconnect,
-connection replacement or reload. Enabling sync records the current epoch
-without reading the clipboard. A later change triggers a read when a live,
-interactive app on that connection has DOM focus in the visible, focused
-page. Focus returning to the app also checks for missed changes. There is
-no polling. On browsers without native events this can reimport unchanged
-contents after switching windows.
+**Media → App windows → Sync clipboard with** defaults to **Focused app**.
+Only the writable connection owning the focused live surface in a visible,
+focused page can read from the device. **Off** persists on this device.
+Selecting one connection restricts reads to that instance until disconnect,
+replacement or reload, then switches to **Off**.
 
-The selected connection receives plain text or an image when no text is
-available, subject to the 8 MiB paste limit. This publishes the selection
-before any paste gesture so the app's own **Paste** menu can read it.
-A newer copy, lost focus or disabled sync invalidates pending work. A denied
-read switches sync off and reports the error in Media. Keyboard paste and
-its browser paste-event fallback remain available independently.
+YAS starts a clipboard read on the first interaction with the app so the
+browser can request access early. It listens for device clipboard changes
+and rechecks on window focus and right-click, including on browsers that
+advertise change events but miss a copy made in another application. It
+compares fingerprints to avoid replacing a rich Wayland selection with its
+own mirrored text. There is no polling.
+
+The server receives plain text or an image when no text is available,
+subject to the 8 MiB paste limit. This can happen before a paste gesture.
+Apps such as GTK decide whether to enable **Paste** when the menu opens,
+so YAS orders the right press and release after the pending clipboard
+update. The menu remains accessible if the browser refuses access or a
+permission prompt times out. A newer copy, lost focus or disabled sync
+invalidates pending work. A denied read turns automatic reads off and
+reports the error in Media. Keyboard paste remains available.
 
 ### Paste
 

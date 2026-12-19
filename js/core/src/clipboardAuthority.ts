@@ -9,11 +9,13 @@ let browserClipboardEpoch = 0n;
 let observerCount = 0;
 let removeObservers: (() => void) | null = null;
 let mirrorEchoUntil = 0;
-const listeners = new Set<() => void>();
+const listeners = new Set<(recheck: boolean) => void>();
 
 /** Recheck on focus as well: the target surface may have been inactive
  * when the browser reported the new clipboard. */
-export function onBrowserClipboardChange(listener: () => void): () => void {
+export function onBrowserClipboardChange(
+  listener: (recheck: boolean) => void,
+): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }
@@ -49,9 +51,18 @@ export function retainBrowserClipboardObserver(): () => void {
     let lastChangeId: bigint | undefined;
     const note = () => noteBrowserClipboardMayHaveChanged();
     const notify = () => {
-      for (const listener of listeners) listener();
+      for (const listener of listeners) listener(false);
+    };
+    let away = false;
+    const focus = () => {
+      // Supporting clipboardchange doesn't guarantee the browser delivered
+      // an event while the user was in another desktop app.
+      const recheck = away;
+      away = false;
+      for (const listener of listeners) listener(recheck);
     };
     const blur = () => {
+      away = true;
       mirrorEchoUntil = 0;
       // With native notifications, a focus round trip alone should not
       // replace a rich Wayland offer with the text we mirrored from it.
@@ -86,14 +97,14 @@ export function retainBrowserClipboardObserver(): () => void {
     // Browsers without clipboardchange (or without activation) can miss
     // native copies made while another window has focus.
     window.addEventListener("blur", blur);
-    window.addEventListener("focus", notify);
+    window.addEventListener("focus", focus);
     document.addEventListener("focusin", notify);
     removeObservers = () => {
       clipboard?.removeEventListener?.("clipboardchange", changed);
       document.removeEventListener("copy", note, true);
       document.removeEventListener("cut", note, true);
       window.removeEventListener("blur", blur);
-      window.removeEventListener("focus", notify);
+      window.removeEventListener("focus", focus);
       document.removeEventListener("focusin", notify);
       mirrorEchoUntil = 0;
     };
@@ -111,7 +122,7 @@ export function retainBrowserClipboardObserver(): () => void {
 }
 
 /** One clipboard representation on its way to the Wayland selection. */
-export type ClipboardPayload = { mime: string; data: Uint8Array };
+export type ClipboardPayload = { mime: string; data: Uint8Array<ArrayBuffer> };
 
 /** Wrap plain text in the MIME type Wayland apps expect for a selection. */
 export function textPayload(text: string): ClipboardPayload {
@@ -155,6 +166,14 @@ export async function readClipboardImagePayload(
   }
   const data = new Uint8Array(await blob.arrayBuffer());
   return data.length <= MAX_CLIPBOARD_BYTES ? { mime: pick.mime, data } : null;
+}
+
+/** Compare a focus or menu recheck without retaining clipboard contents. */
+export async function clipboardFingerprint(
+  payload: ClipboardPayload,
+): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", payload.data);
+  return payload.mime + ":" + new Uint8Array(bytes).join(",");
 }
 
 /** One read per change, with the same text-before-image policy as paste. */
