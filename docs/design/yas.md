@@ -1358,40 +1358,40 @@ vectors repeat these layouts; they do not fill in wire details omitted here.
 
 ### Kinds
 
-| Class   |     Kind | Name           |
-| ------- | -------: | -------------- |
-| Request | `0x0000` | WATCH          |
-| Request | `0x0001` | UNWATCH        |
-| Request | `0x0002` | CREATE         |
-| Request | `0x0003` | RESTART        |
-| Request | `0x0004` | SIGNAL         |
-| Request | `0x0005` | CLOSE          |
-| Request | `0x0006` | SET_DEADLINE   |
-| Request | `0x0007` | RESIZE         |
-| Request | `0x0008` | SET_FOCUS      |
-| Request | `0x0009` | SCROLL         |
-| Request | `0x000a` | OPEN_VIEW      |
-| Request | `0x000b` | CONFIGURE_VIEW |
-| Request | `0x000c` | RESET_VIEW     |
-| Request | `0x000d` | READ           |
-| Request | `0x000e` | SEARCH         |
-| Request | `0x000f` | CWD            |
-| Request | `0x0010` | JOURNAL        |
-| Request | `0x0011` | OUTPUT         |
-| Request | `0x0012` | WAIT           |
-| Request | `0x0013` | COPY_RANGE     |
-| Request | `0x0014` | CLOSE_VIEW     |
-| Request | `0x0015` | SEARCH_CATALOG |
+| Class   |     Kind | Name                |
+| ------- | -------: | ------------------- |
+| Request | `0x0000` | WATCH               |
+| Request | `0x0001` | UNWATCH             |
+| Request | `0x0002` | CREATE              |
+| Request | `0x0003` | RESTART             |
+| Request | `0x0004` | SIGNAL              |
+| Request | `0x0005` | CLOSE               |
+| Request | `0x0006` | SET_DEADLINE        |
+| Request | `0x0007` | RESIZE              |
+| Request | `0x0008` | SET_FOCUS           |
+| Request | `0x0009` | SCROLL              |
+| Request | `0x000a` | OPEN_VIEW           |
+| Request | `0x000b` | CONFIGURE_VIEW      |
+| Request | `0x000c` | RESET_VIEW          |
+| Request | `0x000d` | READ                |
+| Request | `0x000e` | SEARCH              |
+| Request | `0x000f` | CWD                 |
+| Request | `0x0010` | JOURNAL             |
+| Request | `0x0011` | OUTPUT              |
+| Request | `0x0012` | WAIT                |
+| Request | `0x0013` | COPY_RANGE          |
+| Request | `0x0014` | CLOSE_VIEW          |
+| Request | `0x0015` | SEARCH_CATALOG      |
 | Request | `0x0016` | NOTIFICATION_ACTION |
-| Event   | `0x0000` | STATE          |
-| Event   | `0x0001` | STATE_ACK      |
-| Event   | `0x0010` | WRITE          |
-| Event   | `0x0011` | INPUT          |
-| Event   | `0x0012` | MOUSE          |
-| Event   | `0x0013` | WHEEL          |
-| Event   | `0x0020` | FRAME          |
-| Event   | `0x0021` | FRAME_CHUNK    |
-| Event   | `0x0022` | FRAME_ACK      |
+| Event   | `0x0000` | STATE               |
+| Event   | `0x0001` | STATE_ACK           |
+| Event   | `0x0010` | WRITE               |
+| Event   | `0x0011` | INPUT               |
+| Event   | `0x0012` | MOUSE               |
+| Event   | `0x0013` | WHEEL               |
+| Event   | `0x0020` | FRAME               |
+| Event   | `0x0021` | FRAME_CHUNK         |
+| Event   | `0x0022` | FRAME_ACK           |
 
 WATCH, STATE, and STATE_ACK use the common state convention. UNWATCH payload is
 `[subscription_id:u32]` and returns OK even when the subscription already
