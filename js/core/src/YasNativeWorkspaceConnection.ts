@@ -13,6 +13,10 @@ import { SurfaceStore, type SurfaceFrameAckToken } from "./SurfaceStore.js";
 import { TerminalStore, type YasWasmModule } from "./TerminalStore.js";
 import {
   currentBrowserClipboardEpoch,
+  MAX_CLIPBOARD_BYTES,
+  noteWaylandClipboardExport,
+  onBrowserClipboardChange,
+  readBrowserClipboard,
   noteBrowserClipboardMayHaveChanged as noteBrowserClipboardChange,
 } from "./clipboardAuthority.js";
 import type {
@@ -37,7 +41,7 @@ import {
   SURFACE_FRAME_CODEC_PNG,
   SURFACE_FRAME_FLAG_KEYFRAME,
 } from "./surfaceModel.js";
-import { getCodecSupport } from "./YasSurfaceCanvas.js";
+import { getCodecSupport, YasSurfaceCanvas } from "./YasSurfaceCanvas.js";
 import type {
   AwaitSessionExitOptions,
   CreateSessionOptions,
@@ -60,6 +64,7 @@ import {
   YAS_FONT_UNWATCH,
   YAS_FONT_WATCH,
   YAS_SELECTION_ACTION_COPY,
+  YAS_SELECTION_SET,
   YAS_SELECTION_STATE,
   YAS_SELECTION_STATE_ACK,
   YAS_SELECTION_UNWATCH,
@@ -511,6 +516,7 @@ export class YasNativeWorkspaceConnection {
     Set<(offset: number) => void>
   >();
   private selectionSlots: readonly YasSelectionSlotRecord[] = [];
+  private stopClipboardSync: (() => void) | null = null;
   /** Preserve user order across asynchronous staged SETs for each slot. */
   private readonly selectionWrites = new Map<number, Promise<void>>();
   /** A Wayland copy/cut chord was forwarded but its Selection update may not
@@ -830,6 +836,7 @@ export class YasNativeWorkspaceConnection {
     this.familyReconfigurationNeeded = false;
     this.familyInitializationQueued = false;
     this.familyGenerationBumpPending = false;
+    this.stopClipboardSync?.();
     this.clearWaylandClipboardExpectation();
     this.cancelBrowserDrag("connection disposed");
     this.cancelAllNativeSurfaceViewRetries();
@@ -2031,39 +2038,150 @@ export class YasNativeWorkspaceConnection {
     return this.queueSelectionWrite(YAS_SELECTION_SLOT_PRIMARY, mimeType, data);
   }
 
+  private get clipboardSlot(): YasSelectionSlotRecord | undefined {
+    return this.selectionSlots.find(
+      (slot) => slot.slot === YAS_SELECTION_SLOT_CLIPBOARD,
+    );
+  }
+
+  get supportsClipboardSync(): boolean {
+    return (
+      !!this.selectionClient &&
+      !!this.surface &&
+      this.session.ready &&
+      this.session.operationAdvertised(
+        YAS_FAMILY_SELECTION,
+        YAS_CLASS_REQUEST,
+        YAS_SELECTION_SET,
+      )
+    );
+  }
+
+  /** Opt this connection into automatic host reads while its app has focus.
+   * Do not import the clipboard that predates consent. */
+  startClipboardSync(onError?: (error: unknown) => void): () => void {
+    this.stopClipboardSync?.();
+    let seen = currentBrowserClipboardEpoch();
+    let pending: bigint | null = null;
+    const remove = onBrowserClipboardChange(async () => {
+      const epoch = currentBrowserClipboardEpoch();
+      if (epoch <= seen || pending === epoch) return;
+      // A previous SET can be acknowledged while this read is pending.
+      // Only a newer app copy should take authority back from the host.
+      const current = () =>
+        this.stopClipboardSync === stop &&
+        currentBrowserClipboardEpoch() === epoch &&
+        !!this.clipboardSlot &&
+        !this.usesWaylandClipboard() &&
+        this.supportsClipboardSync &&
+        YasSurfaceCanvas.focusedConnection() === this;
+      if (!current()) return;
+      pending = epoch;
+      try {
+        const payload = await readBrowserClipboard();
+        if (
+          payload?.data.length &&
+          payload.data.length <= MAX_CLIPBOARD_BYTES &&
+          current()
+        ) {
+          await this.queueSelectionWrite(
+            YAS_SELECTION_SLOT_CLIPBOARD,
+            payload.mime,
+            payload.data,
+            current,
+          );
+        }
+      } catch (error) {
+        if (current()) onError?.(error);
+      } finally {
+        if (pending === epoch) {
+          pending = null;
+          // Retry on focus if we lost it during the read or queued write.
+          if (YasSurfaceCanvas.focusedConnection() === this) seen = epoch;
+        }
+      }
+    });
+    const stop = () => {
+      remove();
+      if (this.stopClipboardSync === stop) this.stopClipboardSync = null;
+    };
+    this.stopClipboardSync = stop;
+    return stop;
+  }
+
   usesWaylandClipboard(): boolean {
     if (this.expectsWaylandClipboard()) return true;
-    if (currentBrowserClipboardEpoch() > this.clipboardBrowserEpoch)
-      return false;
-    return this.selectionSlots.some(
-      (slot) =>
-        slot.slot === YAS_SELECTION_SLOT_CLIPBOARD &&
-        slot.ownerKind !== YAS_SELECTION_OWNER_NONE &&
-        slot.ownerKind !== YAS_SELECTION_OWNER_SESSION,
+    const slot = this.clipboardSlot;
+    return (
+      currentBrowserClipboardEpoch() === this.clipboardBrowserEpoch &&
+      !!slot &&
+      slot.ownerKind !== YAS_SELECTION_OWNER_NONE &&
+      slot.ownerKind !== YAS_SELECTION_OWNER_SESSION
     );
   }
 
   async readWaylandClipboardText(): Promise<string | null> {
-    const slot = this.selectionSlots.find(
-      (candidate) => candidate.slot === YAS_SELECTION_SLOT_CLIPBOARD,
-    );
     if (this.expectsWaylandClipboard()) {
       return this.nextWaylandClipboardText(
         this.waylandClipboardExpectedAfterRevision,
       ).catch(() => null);
     }
-    if (!slot) return null;
+    const slot = this.clipboardSlot;
+    return slot ? this.selectionText(slot).catch(() => null) : null;
+  }
+
+  private async selectionText(slot: YasSelectionSlotRecord): Promise<string> {
     const mime = selectionTextMime(slot.mimeTypes);
-    if (!mime) return null;
-    try {
-      const result = await this.selection.get({
-        target: { kind: "slot", slot: slot.slot, revision: slot.revision },
-        mime,
-      });
-      return clipboardTextDecoder.decode(await result.bytes());
-    } catch {
-      return null;
+    if (!mime) throw new Error("Wayland clipboard has no text representation");
+    const result = await this.selection.get({
+      target: { kind: "slot", slot: slot.slot, revision: slot.revision },
+      mime,
+    });
+    const bytes = await result.bytes();
+    if (this.disposed || this.clipboardSlot !== slot) {
+      throw new Error("Wayland clipboard changed during read");
     }
+    return clipboardTextDecoder.decode(bytes);
+  }
+
+  private applySelectionSlots(slots: readonly YasSelectionSlotRecord[]): void {
+    const previous = this.clipboardSlot;
+    this.selectionSlots = slots;
+    const slot = this.clipboardSlot;
+    if (!slot) {
+      this.clearWaylandClipboardExpectation();
+    } else if (slot.revision !== previous?.revision) {
+      // A shortcut already reserved a write at keydown. Keep the epoch
+      // from that gesture if a newer host copy raced its server reply.
+      const reserved =
+        this.waylandClipboardExpected &&
+        slot.revision > this.waylandClipboardExpectedAfterRevision;
+      this.clipboardBrowserEpoch = reserved
+        ? this.waylandClipboardExpectedAtBrowserEpoch
+        : currentBrowserClipboardEpoch();
+      if (reserved) this.clearWaylandClipboardExpectation();
+      else if (
+        previous &&
+        slot.revision > previous.revision &&
+        this.usesWaylandClipboard() &&
+        selectionTextMime(slot.mimeTypes) &&
+        YasSurfaceCanvas.focusedConnection() === this &&
+        (this.stopClipboardSync || navigator.userActivation?.isActive) &&
+        typeof navigator.clipboard?.writeText === "function"
+      ) {
+        // A live app copy, e.g. Edit → Copy. Never export the initial
+        // catalogue, a browser SET, or changes from a background connection.
+        const sync = this.stopClipboardSync;
+        this.exportClipboardText(
+          this.selectionText(slot),
+          () =>
+            this.clipboardSlot === slot &&
+            (!sync || this.stopClipboardSync === sync) &&
+            YasSurfaceCanvas.focusedConnection() === this,
+        );
+      }
+    }
+    this.emit();
   }
 
   /**
@@ -2082,27 +2200,35 @@ export class YasNativeWorkspaceConnection {
     )
       return;
 
-    const current = this.selectionSlots.find(
-      (candidate) => candidate.slot === YAS_SELECTION_SLOT_CLIPBOARD,
+    this.exportClipboardText(
+      this.nextWaylandClipboardText(this.clipboardSlot?.revision ?? 0n),
     );
+  }
+
+  private exportClipboardText(
+    source: Promise<string>,
+    stillCurrent: () => boolean = () => true,
+  ): void {
     const browserEpoch = currentBrowserClipboardEpoch();
     const requireCurrentBrowserEpoch = () => {
-      if (currentBrowserClipboardEpoch() !== browserEpoch) {
+      if (
+        this.disposed ||
+        currentBrowserClipboardEpoch() !== browserEpoch ||
+        !stillCurrent()
+      ) {
         throw new Error("browser clipboard changed during Wayland export");
       }
     };
-    const text = this.nextWaylandClipboardText(current?.revision ?? 0n).then(
-      (value) => {
-        requireCurrentBrowserEpoch();
-        return value;
-      },
-    );
+    const text = source.then((value) => {
+      requireCurrentBrowserEpoch();
+      return value;
+    });
     const exported = () => {
       requireCurrentBrowserEpoch();
       // The host now carries this connection's current Wayland selection.
       // Invalidate stale Wayland owners on peers, but keep this connection's
       // richer multi-MIME source authoritative for direct local pastes.
-      this.clipboardBrowserEpoch = noteBrowserClipboardChange();
+      this.clipboardBrowserEpoch = noteWaylandClipboardExport();
     };
     const fallback = () =>
       text
@@ -2121,11 +2247,12 @@ export class YasNativeWorkspaceConnection {
       return;
     }
     try {
-      const item = new ClipboardItem({
-        "text/plain": text.then(
-          (value) => new Blob([value], { type: "text/plain" }),
-        ),
-      });
+      const blob = text.then(
+        (value) => new Blob([value], { type: "text/plain" }),
+      );
+      // A denied write can reject before the browser consumes its Blob.
+      void blob.catch(() => undefined);
+      const item = new ClipboardItem({ "text/plain": blob });
       void navigator.clipboard.write([item]).then(exported).catch(fallback);
     } catch {
       void fallback();
@@ -2143,36 +2270,21 @@ export class YasNativeWorkspaceConnection {
       }, 10_000);
       const finish = () => {
         if (settled) return;
-        const slot = this.selectionSlots.find(
-          (candidate) => candidate.slot === YAS_SELECTION_SLOT_CLIPBOARD,
-        );
-        if (!slot || slot.revision <= afterRevision) return;
-        if (
-          slot.ownerKind === YAS_SELECTION_OWNER_NONE ||
-          slot.ownerKind === YAS_SELECTION_OWNER_SESSION
-        ) {
-          settled = true;
-          clearTimeout(timer);
-          remove();
-          reject(new Error("copy did not produce a Wayland clipboard"));
+        const slot = this.clipboardSlot;
+        if (slot ? slot.revision <= afterRevision : afterRevision === 0n)
           return;
-        }
-        const mime = selectionTextMime(slot.mimeTypes);
         settled = true;
         clearTimeout(timer);
         remove();
-        if (!mime) {
-          reject(new Error("Wayland clipboard has no text representation"));
+        if (
+          !slot ||
+          slot.ownerKind === YAS_SELECTION_OWNER_NONE ||
+          slot.ownerKind === YAS_SELECTION_OWNER_SESSION
+        ) {
+          reject(new Error("copy did not produce a Wayland clipboard"));
           return;
         }
-        void this.selection
-          .get({
-            target: { kind: "slot", slot: slot.slot, revision: slot.revision },
-            mime,
-          })
-          .then((result) => result.bytes())
-          .then((bytes) => clipboardTextDecoder.decode(bytes))
-          .then(resolve, reject);
+        void this.selectionText(slot).then(resolve, reject);
       };
       remove = this.subscribe(finish);
       finish();
@@ -2185,9 +2297,7 @@ export class YasNativeWorkspaceConnection {
     this.waylandClipboardExpectedAtBrowserEpoch =
       currentBrowserClipboardEpoch();
     this.waylandClipboardExpectedAfterRevision =
-      this.selectionSlots.find(
-        (candidate) => candidate.slot === YAS_SELECTION_SLOT_CLIPBOARD,
-      )?.revision ?? 0n;
+      this.clipboardSlot?.revision ?? 0n;
     const revision = this.waylandClipboardExpectedAfterRevision;
     const epoch = this.waylandClipboardExpectedAtBrowserEpoch;
     this.waylandClipboardExpectationTimer = setTimeout(() => {
@@ -2201,7 +2311,6 @@ export class YasNativeWorkspaceConnection {
   }
 
   noteBrowserClipboardMayHaveChanged(): void {
-    this.clearWaylandClipboardExpectation();
     noteBrowserClipboardChange();
   }
 
@@ -2216,15 +2325,13 @@ export class YasNativeWorkspaceConnection {
   }
 
   private expectsWaylandClipboard(): boolean {
-    if (!this.waylandClipboardExpected) return false;
-    if (
-      currentBrowserClipboardEpoch() <=
-      this.waylandClipboardExpectedAtBrowserEpoch
-    ) {
-      return true;
-    }
-    this.clearWaylandClipboardExpectation();
-    return false;
+    // Keep an invalidated reservation until its reply or timeout. Otherwise
+    // the late response to Ctrl+C looks like a fresh menu copy.
+    return (
+      this.waylandClipboardExpected &&
+      currentBrowserClipboardEpoch() ===
+        this.waylandClipboardExpectedAtBrowserEpoch
+    );
   }
 
   subscribeClients(
@@ -2676,30 +2783,9 @@ export class YasNativeWorkspaceConnection {
         this.browserDragContent(request),
       );
       this.removeSelectionCatalog?.();
-      this.removeSelectionCatalog = selection.catalog.subscribe((snapshot) => {
-        const previousClipboard = this.selectionSlots.find(
-          (slot) => slot.slot === YAS_SELECTION_SLOT_CLIPBOARD,
-        );
-        this.selectionSlots = snapshot.slots;
-        const clipboard = snapshot.slots.find(
-          (slot) => slot.slot === YAS_SELECTION_SLOT_CLIPBOARD,
-        );
-        if (
-          clipboard &&
-          (!previousClipboard ||
-            clipboard.revision !== previousClipboard.revision)
-        ) {
-          this.clipboardBrowserEpoch = currentBrowserClipboardEpoch();
-        }
-        if (
-          this.waylandClipboardExpected &&
-          clipboard &&
-          clipboard.revision > this.waylandClipboardExpectedAfterRevision
-        ) {
-          this.clearWaylandClipboardExpectation();
-        }
-        this.emit();
-      });
+      this.removeSelectionCatalog = selection.catalog.subscribe((snapshot) =>
+        this.applySelectionSlots(snapshot.slots),
+      );
       await selection.catalog.watch();
       if (!this.isCurrentFamilyInitialization(epoch)) {
         await selection.catalog.unwatch().catch(() => undefined);
@@ -4080,12 +4166,14 @@ export class YasNativeWorkspaceConnection {
     slot: number,
     mime: string,
     data: Uint8Array,
+    current: () => boolean = () => true,
   ): Promise<void> {
     if (data.length <= YAS_SELECTION_MAX_INLINE_BYTES) {
       await this.selection.set(slot, operationId(), [{ mime, data }]);
       return;
     }
     const { blake3_hash } = await import("@yas-run/browser");
+    if (!current()) return;
     const hash = blake3_hash(data);
     // SET_COMMIT belongs to the operation that allocated the staged upload.
     // A fresh ID here is a different operation and the server rejects it.
@@ -4100,21 +4188,29 @@ export class YasNativeWorkspaceConnection {
     ]);
     const transfer = batch.transfers[0];
     if (!transfer) throw new Error("Selection SET_BEGIN omitted its Transfer");
-    await transfer.write(data);
+    if (current()) await transfer.write(data);
+    if (!current()) {
+      transfer.reset();
+      return;
+    }
     transfer.closeWrite();
     await transfer.closed;
-    await this.selection.commitSet(batch.stagingHandle, id);
+    if (current()) await this.selection.commitSet(batch.stagingHandle, id);
+    else transfer.reset();
   }
 
   private queueSelectionWrite(
     slot: number,
     mime: string,
     data: Uint8Array,
+    current: () => boolean = () => true,
   ): Promise<void> {
     const previous = this.selectionWrites.get(slot) ?? Promise.resolve();
     const write = previous
       .catch(() => undefined)
-      .then(() => this.setSelection(slot, mime, data));
+      .then(() =>
+        current() ? this.setSelection(slot, mime, data, current) : undefined,
+      );
     this.selectionWrites.set(slot, write);
     void write.then(
       () => {

@@ -296,6 +296,28 @@ fn replacing_a_text_selection_with_an_image_withdraws_the_text_types() {
 }
 
 #[test]
+fn gtk_reasserting_the_current_source_keeps_one_clipboard_generation() {
+    let mut fx = Fixture::new();
+    let qh = fx.queue.handle();
+    let ddm = fx.app.ddm.as_ref().unwrap();
+    let device = ddm.get_data_device(fx.app.seat.as_ref().unwrap(), &qh, ());
+    let source = ddm.create_data_source(&qh, ());
+    source.offer("text/plain".into());
+    device.set_selection(Some(&source), 34);
+    source.offer("SAVE_TARGETS".into());
+    device.set_selection(Some(&source), 34);
+    fx.queue.roundtrip(&mut fx.app).expect("GTK copy");
+    assert!(fx.app.selection.is_some());
+    assert_eq!(
+        fx.drain_events()
+            .iter()
+            .filter(|event| matches!(event, CompositorEvent::ClipboardOwner { .. }))
+            .count(),
+        1,
+    );
+}
+
+#[test]
 fn a_wayland_clients_image_selection_splices_directly_to_another_client() {
     let mut fx = Fixture::new();
 

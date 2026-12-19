@@ -42,6 +42,7 @@ import type {
   YasSurface,
   YasTerminalSurface,
   YasWasmModule,
+  YasWorkspaceConnection,
   SessionId,
   SurfaceId,
   TerminalId,
@@ -582,6 +583,36 @@ function WorkspaceScreen(props: {
 
   /** All connections from snapshot. */
   const allConnections = () => wsState().connections;
+
+  // Consent belongs to one live connection. A replacement Relay route
+  // with the same name must not inherit access to this device's clipboard.
+  const [clipboardTarget, setClipboardTarget] =
+    createSignal<YasWorkspaceConnection | null>(null);
+  const [clipboardError, setClipboardError] = createSignal(false);
+  const clipboardTargets = createMemo(() => {
+    if (!navigator.clipboard?.read && !navigator.clipboard?.readText) return [];
+    return allConnections().flatMap(({ id, ready }) => {
+      const conn = workspace.getConnection(id);
+      return ready && !isConnectionReadOnly(id) && conn?.supportsClipboardSync
+        ? [conn]
+        : [];
+    });
+  });
+  createEffect(() => {
+    const target = clipboardTarget();
+    if (target && !clipboardTargets().includes(target))
+      setClipboardTarget(null);
+  });
+  createEffect(() => {
+    const target = clipboardTarget();
+    if (!target) return;
+    onCleanup(
+      target.startClipboardSync(() => {
+        setClipboardError(true);
+        setClipboardTarget(null);
+      }),
+    );
+  });
 
   // Viewer camera/microphone/screen sharing. Owned here, not by the media
   // panel: the capability advertisement and the encoder probes have to run
@@ -6328,6 +6359,16 @@ function WorkspaceScreen(props: {
                 (connection) => connection.supportsSurfaceTouch,
               )}
               waylandKeyboardRequests={waylandKeyboardRequests()}
+              clipboardTargets={clipboardTargets()}
+              clipboardLabel={(id) => connectionLabels().get(id) ?? id}
+              clipboardTarget={clipboardTarget()?.id ?? ""}
+              clipboardError={clipboardError()}
+              onClipboardTargetChange={(id) => {
+                setClipboardError(false);
+                setClipboardTarget(
+                  clipboardTargets().find((conn) => conn.id === id) ?? null,
+                );
+              }}
               devices={mediaDevices}
               surfaceCodecs={surfaceCodecs()}
               probedSurfaceCodecs={probedSurfaceCodecs()}

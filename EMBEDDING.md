@@ -157,6 +157,14 @@ function TerminalScreen() {
 
 `YasSurfaceView` renders a single Wayland surface from a terminal's compositor. The server encodes each surface as H.264 or AV1; the component decodes via WebCodecs and draws to a canvas.
 
+A focused interactive view can mirror text copied through an app menu when
+the browser allows the write. To also update the app's **Paste** menu from
+the device clipboard, check `connection.supportsClipboardSync` and browser
+clipboard read support. After explicit user opt-in, call
+`const stop = connection.startClipboardSync(onError)`. This can send text
+or images to the server before a paste gesture. Reads require a focused view
+on that connection. Call `stop()` on opt-out, disconnect, error or unmount.
+
 By default the view participates in sizing its surface: the largest logical
 rectangle that fits all active viewers is requested, subject to the application's
 minimum/maximum size hints. The view is fully interactive. Pass

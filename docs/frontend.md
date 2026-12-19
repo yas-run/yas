@@ -386,13 +386,38 @@ activation does not expire mid-copy. OSC 52 writes from PTY output are ignored:
 terminal output is untrusted and cannot asynchronously replace the user's host
 or Wayland clipboard.
 
-Host clipboard authority is page-global. One epoch is advanced by DOM copy/cut,
-window blur, every successful programmatic UI copy, and every completed
-Wayland-to-host mirror. Each connection records the epoch at which its current
-Selection revision arrived, so a host copy in one pane or connection supersedes
-stale Wayland owners in every other connection. A completed mirror attributes
-that new epoch to its source connection, preserving its richer multi-MIME owner
-for direct local pastes.
+The Selection watch also catches app menu actions. A new Wayland CLIPBOARD
+revision in the focused app can export text during a user gesture or while
+clipboard sync is enabled. Initial snapshots, PRIMARY, browser-owned revisions
+and copies already reserved by a shortcut never initiate this export. The
+compositor accepts GTK 3 reasserting its current source after adding
+`SAVE_TARGETS` without cancelling it or issuing a second clipboard generation.
+
+Host clipboard authority is page-global. One shared observer tracks
+`navigator.clipboard`'s `clipboardchange` events, DOM copy/cut and successful
+programmatic copies. A change advances an epoch, superseding older Wayland
+owners on every connection. A completed mirror attributes the new epoch to
+its source connection and suppresses one immediate text-only echo, preserving
+its richer MIME offer for direct local pastes. Browsers without native change
+notifications or activation conservatively advance the epoch on window blur.
+
+### Automatic clipboard sync
+
+**Media → App windows → Sync clipboard with** opts one writable connection
+into automatic device reads. It defaults to **Off** and resets on disconnect,
+connection replacement or reload. Enabling sync records the current epoch
+without reading the clipboard. A later change triggers a read when a live,
+interactive app on that connection has DOM focus in the visible, focused
+page. Focus returning to the app also checks for missed changes. There is
+no polling. On browsers without native events this can reimport unchanged
+contents after switching windows.
+
+The selected connection receives plain text or an image when no text is
+available, subject to the 8 MiB paste limit. This publishes the selection
+before any paste gesture so the app's own **Paste** menu can read it.
+A newer copy, lost focus or disabled sync invalidates pending work. A denied
+read switches sync off and reports the error in Media. Keyboard paste and
+its browser paste-event fallback remain available independently.
 
 ### Paste
 

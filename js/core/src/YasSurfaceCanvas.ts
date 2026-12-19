@@ -5,6 +5,13 @@ import {
   SurfaceHdrPresenter,
 } from "./surfaceColor.js";
 
+import {
+  type ClipboardPayload,
+  IMAGE_MIME_PREFERENCE,
+  MAX_CLIPBOARD_BYTES,
+  readClipboardImagePayload,
+  textPayload,
+} from "./clipboardAuthority.js";
 import { plannedDropExtension, plannedDropName } from "./surfaceDrop.js";
 import type { ConnectionId, SurfaceId, YasSurface } from "./types.js";
 import type { YasNativeFsSyncHandle } from "./yas/nativeWorkspaceFs.js";
@@ -863,30 +870,12 @@ export type SurfaceTouchMode = "pointer" | "direct";
 // events reach both, and only one of them should be deciding what a notch
 // is.
 
-/** One clipboard representation on its way to the Wayland selection. */
-type ClipboardPayload = { mime: string; data: Uint8Array };
-
 /** Marks a paste event as already handled.  The canvas, the hidden textarea
  *  and the document-level capture listener are all on the path of the same
  *  event, and each of them would otherwise forward the selection again —
  *  which for a screenshot means putting megabytes on the wire twice. */
 const PASTE_CLAIMED = Symbol("yas.pasteClaimed");
 
-/** Wrap plain text in the MIME type Wayland apps expect for a selection. */
-function textPayload(text: string): ClipboardPayload {
-  return {
-    mime: "text/plain;charset=utf-8",
-    data: new TextEncoder().encode(text),
-  };
-}
-
-/**
- * Largest clipboard payload admitted to the native Surface operation.
- *
- * Screenshots are the common case and land far below the family limit;
- * anything above it is not suitable for an inline paste.
- */
-const MAX_CLIPBOARD_BYTES = 8 * 1024 * 1024;
 const CLIPBOARD_OPERATION_TIMEOUT_MS = 10_000;
 
 /**
@@ -912,10 +901,6 @@ function selectedPayload(): ClipboardPayload | null {
   }
   return payload;
 }
-
-/** Image types to prefer when a clipboard carries several, most portable
- *  first.  `image/png` is what every toolkit asks for. */
-const IMAGE_MIME_PREFERENCE = ["image/png", "image/webp", "image/jpeg"];
 
 /**
  * The image a clipboard payload carries, if the image is what the paste means.
@@ -1689,6 +1674,26 @@ export class YasSurfaceCanvas {
   // -----------------------------------------------------------------------
   // Public API
   // -----------------------------------------------------------------------
+
+  /** Clipboard sync belongs to the interactive view with actual DOM focus.
+   * A pane can stay mounted (and even visible) behind an overlay or in a
+   * different workspace with the same connection id. */
+  static focusedConnection(): YasWorkspaceConnection | null {
+    if (
+      typeof document === "undefined" ||
+      document.visibilityState === "hidden" ||
+      !document.hasFocus()
+    )
+      return null;
+    const active = document.activeElement;
+    const view =
+      active instanceof HTMLCanvasElement
+        ? mountedSurfaceCanvases.get(active)
+        : surfaceCanvasForInput(active);
+    return view?._live && view._displaySize && view.surface && !view.disposed
+      ? view.getConn()
+      : null;
+  }
 
   get surfaceInfo(): YasSurface | undefined {
     return this.surface;
@@ -2991,10 +2996,6 @@ export class YasSurfaceCanvas {
     this.boundDocumentPaste = (e) => {
       if (this._pendingPasteFlush) this.handlePaste(e);
     };
-    // A Wayland selection stays authoritative while focus moves between
-    // streamed surfaces.  Only leaving the browser context, or a genuine
-    // DOM copy/cut, means the host clipboard may now be newer.
-    //
     // The focused textarea can remain document.activeElement while the
     // browser window itself loses focus, so its blur handler is not a
     // reliable key-state boundary.  Release here as well: app/tab switching
@@ -5130,34 +5131,10 @@ export class YasSurfaceCanvas {
             this._pendingPasteAbandon?.();
             return;
           }
-          const images: { mime: string; item: ClipboardItem }[] = [];
-          for (const item of items) {
-            for (const mime of item.types) {
-              if (mime.startsWith("image/")) images.push({ mime, item });
-            }
-          }
-          // No image either: the clipboard holds nothing we can paste.
-          if (images.length === 0) {
-            this._pendingPasteAbandon?.();
-            return;
-          }
-          // Same preference order as the paste-event path: PNG is what
-          // every toolkit asks for.
-          const pick =
-            IMAGE_MIME_PREFERENCE.map((mime) =>
-              images.find((i) => i.mime === mime),
-            ).find((i) => i !== undefined) ?? images[0];
-          const buf = await (await pick.item.getType(pick.mime)).arrayBuffer();
+          const payload = await readClipboardImagePayload(items);
           if (!this._pendingPasteFlush) return;
-          if (buf.byteLength > MAX_CLIPBOARD_BYTES) {
-            console.warn(
-              `yas: clipboard image is ${buf.byteLength} bytes, over the ` +
-                `${MAX_CLIPBOARD_BYTES}-byte paste limit — not pasted`,
-            );
-            this._pendingPasteAbandon?.();
-            return;
-          }
-          flush({ mime: pick.mime || "image/png", data: new Uint8Array(buf) });
+          if (payload) flush(payload);
+          else this._pendingPasteAbandon?.();
         } catch {
           this._pendingPasteAbandon?.();
         }

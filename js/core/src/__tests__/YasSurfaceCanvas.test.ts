@@ -6240,6 +6240,23 @@ describe("YasSurfaceCanvas focus after connection replacement", () => {
     };
   }
 
+  it("limits clipboard sync to the visible focused surface's live connection", () => {
+    const { surface, input, conn, replace } = mount();
+    const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    input.focus();
+    expect(YasSurfaceCanvas.focusedConnection()).toBeNull();
+    surface.setDisplaySize(800, 600, 120);
+    expect(YasSurfaceCanvas.focusedConnection()).toBe(conn);
+    focused.mockReturnValue(false);
+    expect(YasSurfaceCanvas.focusedConnection()).toBeNull();
+    focused.mockReturnValue(true);
+    const next = connection();
+    replace(next.conn);
+    expect(YasSurfaceCanvas.focusedConnection()).toBe(next.conn);
+    input.blur();
+    expect(YasSurfaceCanvas.focusedConnection()).toBeNull();
+  });
+
   it("claims remote focus when metadata arrives after browser focus", () => {
     const { surface, input, conn, publish } = mount(connection(false));
     surface.setDisplaySize(800, 600, 120);

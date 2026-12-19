@@ -1,0 +1,308 @@
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  currentBrowserClipboardEpoch,
+  retainBrowserClipboardObserver,
+} from "../clipboardAuthority";
+import { YasNativeWorkspaceConnection } from "../YasNativeWorkspaceConnection";
+import { YasSurfaceCanvas } from "../YasSurfaceCanvas";
+import {
+  YAS_SELECTION_OWNER_EXTERNAL,
+  YAS_SELECTION_OWNER_NONE,
+  YAS_SELECTION_OWNER_SESSION,
+  YAS_SELECTION_SLOT_CLIPBOARD,
+  YAS_SELECTION_SLOT_PRIMARY,
+} from "../yas/generated";
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()!();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function fixture() {
+  const clipboard = Object.assign(new EventTarget(), {
+    onclipboardchange: null,
+    readText: vi.fn().mockResolvedValue("host"),
+    writeText: vi.fn().mockResolvedValue(undefined),
+  });
+  const activation = { isActive: true, hasBeenActive: true };
+  vi.stubGlobal("navigator", { clipboard, userActivation: activation });
+  vi.stubGlobal("ClipboardItem", undefined);
+  cleanups.push(retainBrowserClipboardObserver());
+  const get = vi.fn().mockResolvedValue({
+    bytes: async () => new TextEncoder().encode("app"),
+  });
+  const set = vi.fn().mockResolvedValue(1n);
+  const listeners = new Set<() => void>();
+  const connection = Object.assign(
+    Object.create(YasNativeWorkspaceConnection.prototype),
+    {
+      listeners,
+      subscribe(listener: () => void) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      session: { ready: true, operationAdvertised: () => true },
+      surface: {},
+      selectionClient: { get, set },
+      selectionSlots: [],
+      selectionWrites: new Map(),
+      waylandClipboardExpectationTimer: null,
+    },
+  );
+  const focus = vi
+    .spyOn(YasSurfaceCanvas, "focusedConnection")
+    .mockReturnValue(connection);
+  const offer = (
+    revision: bigint,
+    ownerKind: number = YAS_SELECTION_OWNER_EXTERNAL,
+    mimeTypes = ["text/plain", "text/html"],
+  ) =>
+    connection.applySelectionSlots([
+      { slot: YAS_SELECTION_SLOT_CLIPBOARD, revision, ownerKind, mimeTypes },
+    ]);
+  const change = (changeId: bigint, types = ["text/plain"]) =>
+    clipboard.dispatchEvent(
+      Object.assign(new Event("clipboardchange"), { changeId, types }),
+    );
+  const enable = (onError = vi.fn()) => {
+    const stop = connection.startClipboardSync(onError);
+    cleanups.push(stop);
+    return stop;
+  };
+  return {
+    connection,
+    get,
+    set,
+    clipboard,
+    activation,
+    focus,
+    offer,
+    change,
+    enable,
+  };
+}
+
+it("observes native changes once per page without reading until opted in", () => {
+  const { connection, clipboard, offer, change } = fixture();
+  const release = retainBrowserClipboardObserver();
+  offer(1n);
+  const epoch = currentBrowserClipboardEpoch();
+  change(7n);
+  change(7n);
+  expect(currentBrowserClipboardEpoch()).toBe(epoch + 1n);
+  expect(connection.usesWaylandClipboard()).toBe(false);
+  expect(clipboard.readText).not.toHaveBeenCalled();
+  release();
+  release();
+  change(8n);
+  expect(currentBrowserClipboardEpoch()).toBe(epoch + 2n);
+  cleanups.pop()!();
+  change(9n);
+  expect(currentBrowserClipboardEpoch()).toBe(epoch + 2n);
+});
+
+it("exports a menu copy once, preserves the rich owner on echo, then imports the newer host copy", async () => {
+  const { connection, get, set, clipboard, offer, change, enable } = fixture();
+  offer(1n);
+  expect(get).not.toHaveBeenCalled();
+  enable();
+  offer(2n);
+  await flush();
+  expect(get).toHaveBeenCalledExactlyOnceWith({
+    target: { kind: "slot", slot: YAS_SELECTION_SLOT_CLIPBOARD, revision: 2n },
+    mime: "text/plain",
+  });
+  expect(clipboard.writeText).toHaveBeenCalledExactlyOnceWith("app");
+  change(10n);
+  window.dispatchEvent(new Event("blur"));
+  window.dispatchEvent(new Event("focus"));
+  expect(connection.usesWaylandClipboard()).toBe(true);
+  expect(clipboard.readText).not.toHaveBeenCalled();
+  change(11n);
+  await flush();
+  expect(connection.usesWaylandClipboard()).toBe(false);
+  expect(set).toHaveBeenCalledExactlyOnceWith(
+    YAS_SELECTION_SLOT_CLIPBOARD,
+    expect.any(Uint8Array),
+    [
+      {
+        mime: "text/plain;charset=utf-8",
+        data: new TextEncoder().encode("host"),
+      },
+    ],
+  );
+  offer(3n, YAS_SELECTION_OWNER_SESSION);
+  expect(clipboard.writeText).toHaveBeenCalledOnce();
+});
+
+it("only exports live app text in an active view and never duplicates shortcut writes", async () => {
+  const { connection, get, clipboard, activation, focus, offer } = fixture();
+  offer(1n);
+  offer(1n);
+  connection.applySelectionSlots([
+    ...connection.selectionSlots,
+    { slot: YAS_SELECTION_SLOT_PRIMARY, revision: 2n },
+  ]);
+  offer(3n, YAS_SELECTION_OWNER_NONE);
+  offer(4n, YAS_SELECTION_OWNER_SESSION);
+  offer(5n, YAS_SELECTION_OWNER_EXTERNAL, ["image/png"]);
+  focus.mockReturnValue(null);
+  offer(6n);
+  focus.mockReturnValue(connection);
+  activation.isActive = false;
+  offer(7n);
+  connection.applySelectionSlots([]);
+  activation.isActive = true;
+  offer(8n);
+  expect(get).not.toHaveBeenCalled();
+  connection.noteWaylandClipboardMayHaveChanged();
+  connection.copyWaylandClipboardToHost();
+  offer(9n);
+  await flush();
+  expect(get).toHaveBeenCalledOnce();
+  expect(clipboard.writeText).toHaveBeenCalledOnce();
+  offer(10n);
+  await flush();
+  expect(clipboard.writeText).toHaveBeenCalledTimes(2);
+});
+
+it("drops a delayed export when the browser changes or the app loses focus", async () => {
+  const { connection, clipboard, change, focus, offer } = fixture();
+  offer(1n);
+  offer(2n);
+  change(1n);
+  await flush();
+  expect(connection.usesWaylandClipboard()).toBe(false);
+  offer(3n);
+  focus.mockReturnValue(null);
+  await flush();
+  expect(clipboard.writeText).not.toHaveBeenCalled();
+});
+
+it("catches up on surface focus and drops reads superseded by a new owner or disabling sync", async () => {
+  const { connection, clipboard, focus, offer, change, set, enable } =
+    fixture();
+  offer(1n);
+  const stop = enable();
+  focus.mockReturnValue(null);
+  change(1n);
+  expect(clipboard.readText).not.toHaveBeenCalled();
+  focus.mockReturnValue(connection);
+  document.dispatchEvent(new Event("focusin"));
+  document.dispatchEvent(new Event("focusin"));
+  await flush();
+  expect(set).toHaveBeenCalledOnce();
+  change(2n);
+  offer(2n);
+  await flush();
+  change(3n, ["text/plain", "text/html"]);
+  stop();
+  change(4n);
+  await flush();
+  expect(clipboard.readText).toHaveBeenCalledTimes(3);
+  expect(set).toHaveBeenCalledOnce();
+});
+
+it("preserves paste fallbacks on browsers without native events or clipboard read permission", async () => {
+  const { clipboard, offer, set, enable } = fixture();
+  Reflect.deleteProperty(clipboard, "onclipboardchange");
+  offer(1n);
+  const denied = new Error("denied");
+  clipboard.readText.mockRejectedValue(denied);
+  const error = vi.fn();
+  enable(error);
+  window.dispatchEvent(new Event("blur"));
+  window.dispatchEvent(new Event("focus"));
+  await flush();
+  expect(error).toHaveBeenCalledWith(denied);
+  expect(set).not.toHaveBeenCalled();
+});
+
+it("only publishes the newest host change, preferring text and retaining image-only copies", async () => {
+  const { clipboard, set, offer, change, enable } = fixture();
+  offer(1n);
+  enable();
+  const read = vi.fn();
+  Object.assign(clipboard, { read });
+  const item = (types: string[]) => ({
+    types,
+    getType: async (type: string) => new Blob([type], { type }),
+  });
+  read
+    .mockResolvedValueOnce([item(["text/plain"])])
+    .mockResolvedValueOnce([item(["image/png"])]);
+  change(1n);
+  change(2n, ["image/png"]);
+  await flush();
+  expect(set).toHaveBeenCalledOnce();
+  expect(set.mock.calls[0][2][0].mime).toBe("image/png");
+  read.mockResolvedValueOnce([item(["image/png", "text/plain"])]);
+  change(3n, ["image/png", "text/plain"]);
+  await flush();
+  expect(set.mock.calls[1][2][0].mime).toBe("text/plain;charset=utf-8");
+});
+
+it("keeps a late shortcut reply from overwriting a newer host copy", async () => {
+  const { connection, clipboard, offer, change, set, enable } = fixture();
+  offer(1n);
+  enable();
+  connection.noteWaylandClipboardMayHaveChanged();
+  connection.copyWaylandClipboardToHost();
+  change(1n);
+  expect(connection.usesWaylandClipboard()).toBe(false);
+  offer(2n);
+  await flush();
+  expect(clipboard.writeText).not.toHaveBeenCalled();
+  expect(set).toHaveBeenCalledOnce();
+});
+
+it("keeps the newest host copy queued across an earlier SET acknowledgement", async () => {
+  const { clipboard, offer, change, set, enable } = fixture();
+  offer(1n);
+  enable();
+  let resolve!: () => void;
+  set.mockReturnValueOnce(
+    new Promise<void>((done) => {
+      resolve = done;
+    }),
+  );
+  change(1n);
+  await flush();
+  clipboard.readText.mockResolvedValueOnce("newest");
+  change(2n);
+  await flush();
+  expect(set).toHaveBeenCalledOnce();
+  offer(2n, YAS_SELECTION_OWNER_SESSION);
+  resolve();
+  await flush();
+  expect(set).toHaveBeenCalledTimes(2);
+  expect(new TextDecoder().decode(set.mock.calls[1][2][0].data)).toBe("newest");
+});
+
+it("cancels a pending automatic export when sync is disabled", async () => {
+  const { clipboard, activation, offer, enable } = fixture();
+  offer(1n);
+  const stop = enable();
+  activation.isActive = false;
+  offer(2n);
+  stop();
+  await flush();
+  expect(clipboard.writeText).not.toHaveBeenCalled();
+});
+
+it("retries on refocus when the app lost focus during a host read", async () => {
+  const { connection, focus, offer, change, set, enable } = fixture();
+  offer(1n);
+  enable();
+  change(1n);
+  focus.mockReturnValue(null);
+  await flush();
+  expect(set).not.toHaveBeenCalled();
+  focus.mockReturnValue(connection);
+  document.dispatchEvent(new Event("focusin"));
+  await flush();
+  expect(set).toHaveBeenCalledOnce();
+});

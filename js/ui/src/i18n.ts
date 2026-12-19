@@ -2571,6 +2571,11 @@ const enSupplement: Messages = {
   "media.bitrate": "Bitrate",
   "media.bitrateHelp":
     "Sound from the desktop, not your microphone. Every viewer shares one encoder, so the highest figure anyone asks for is what all of them get.",
+  "media.clipboard": "Sync clipboard with",
+  "media.clipboardHelp":
+    "While an app on this connection has focus, share new text and images from this device and copy app text back. Requires browser clipboard access.",
+  "media.clipboardError":
+    "Clipboard sync stopped. Check browser clipboard access and select the connection again.",
   "media.camera": "Camera",
   "media.cameraColourDetail": "Camera colour detail",
   "media.cameraColourHelp":
