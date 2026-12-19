@@ -22,7 +22,7 @@ direnv exec . bin/tensorlake-start.ts
 ```
 
 Import registers the private name `yas-ubuntu-26-04` and prints JSON containing
-its immutable `cas-v1:…` reference. The upload context contains the built YAS
+its registered CAS image ID (`image_…`). The upload context contains the built YAS
 binary, all locally built extensions and their manifest, the Dockerfile, and
 extension installer. Reimport after changing YAS or its extensions; existing sandboxes
 continue using their original image.
@@ -117,7 +117,7 @@ direnv exec . bin/tensorlake-start.ts --passphrase "my shared passphrase"
 # Retry startup in an existing sandbox, keeping its processes and saved share URL:
 direnv exec . bin/tensorlake-start.ts --sandbox SANDBOX_ID
 # Pin a particular imported image:
-direnv exec . bin/tensorlake-start.ts --image cas-v1:IMAGE_ID
+direnv exec . bin/tensorlake-start.ts --image image_EXAMPLE
 ```
 
 `--passphrase` overrides `YAS_SHARE_PASSPHRASE`. If neither is supplied, the
@@ -177,13 +177,10 @@ The launcher reports extension installation failures directly.
 Explicitly terminate a sandbox when finished, using
 `Sandbox.connect({ sandboxId })` then `sandbox.terminate()`.
 
-The published TypeScript image wrapper in Tensorlake 0.5.132 does not forward
-the CAS flag. `bin/tensorlake/common.ts` calls the native binding shipped with
-that SDK using `cas: true` and requires a CAS image ID in the result. This uses
-the [SDK's CAS build implementation](https://github.com/tensorlakeai/tensorlake/blob/main/crates/cloud-sdk/src/image_service_builds.rs).
-The adapter is intentionally version-pinned; its local HTTP test checks that
-the installed SDK targets the CAS Image Service rather than the legacy image
-builder. General image workflow: [Tensorlake image documentation](https://docs.tensorlake.ai/sandboxes/images).
+The pinned `@tensorlakeai/tensorlake` SDK builds the image through
+`startImageBuild`. The importer checks that the result is a CAS image and
+returns its registered ID. The local HTTP test verifies that the SDK sends
+builds to the [CAS Image Service](https://docs.tensorlake.ai/sandboxes/images).
 
 ```sh
 direnv exec . npm --prefix bin run typecheck

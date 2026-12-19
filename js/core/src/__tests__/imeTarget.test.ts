@@ -54,6 +54,10 @@ describe("placeImeTarget", () => {
     // The render loop calls this every frame; a repeat must cost nothing.
     const writes: string[] = [];
     const style = new Proxy(el.style, {
+      get(target, prop) {
+        // CSS property accessors require the original style object as `this`.
+        return Reflect.get(target, prop);
+      },
       set(target, prop, value) {
         writes.push(String(prop));
         return Reflect.set(target, prop, value);

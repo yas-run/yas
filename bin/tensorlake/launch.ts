@@ -4,7 +4,7 @@ import {
   type ProcessInfo,
   type RunOptions,
   type Sandbox,
-} from "tensorlake";
+} from "@tensorlakeai/tensorlake";
 import { parseShareConfiguration, shareConfiguration } from "./startup.ts";
 
 type Runtime = Pick<

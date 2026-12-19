@@ -1,2 +1,9 @@
 allowBuilds:
   "@xmit.co/xmit": true
+
+overrides:
+  # xmit uses tar 7 to unpack its CLI. The extraction fixes ship in tar 8.
+  "@xmit.co/xmit>tar": ^8.0.0
+
+patchedDependencies:
+  "@xmit.co/xmit@0.5.3-0": patches/xmit-tar-8.patch

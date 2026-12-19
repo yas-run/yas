@@ -8,7 +8,7 @@ RUN wasm-pack build crates/browser --target web --release --out-dir pkg
 
 FROM node:24-bookworm AS web
 
-RUN npm install --global pnpm@11.21.0
+RUN npm install --global pnpm@12.30.1
 WORKDIR /src
 COPY js ./js
 COPY --from=wasm /src/crates/browser/pkg ./crates/browser/pkg

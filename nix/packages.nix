@@ -461,7 +461,7 @@
         postPatch = setupBrowserPkgForDeps + ''
           cd js
         '';
-        hash = "sha256-po4Gk3TLY5kIe9Y6rhil4UpGhhicQWP6KBn5x6ll324=";
+        hash = "sha256-nt/MZLOBYHUuhWUqsyAAw+Y0y+hMuu2r2L0SwurR6bw=";
       };
 
       webAppDist = pkgs.stdenv.mkDerivation {
@@ -545,6 +545,7 @@
       # ------------------------------------------------------------------
 
       tasks = import ./tasks.nix {
+        playwrightPkgs = inputs.playwright-nixpkgs.legacyPackages.${system};
         inherit
           pkgs
           version
