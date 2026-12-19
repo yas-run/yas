@@ -1,6 +1,6 @@
 [package]
 name = "yas-uplink"
-version = "0.7.1"
+version = "0.7.2"
 edition.workspace = true
 description = "End-to-end authenticated YAS uplink transport"
 license.workspace = true

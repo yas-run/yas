@@ -1,6 +1,6 @@
 [package]
 name = "yas-website"
-version = "0.7.1"
+version = "0.7.2"
 edition.workspace = true
 description = "yas.run website and WebRTC signaling service"
 license.workspace = true
