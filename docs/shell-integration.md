@@ -163,21 +163,21 @@ The hooks above also enable `yas terminal journal` and `yas terminal output`.
 Each example writes directly to the terminal. YAS accepts both BEL and ST
 as OSC terminators. A BEL terminating an OSC does not ring the bell.
 
-| Shell example | Effect |
-| --- | --- |
-| `printf '\a'` | Mark this background terminal for attention. |
-| `printf '\033]1337;RequestAttention=once\a'` | Request attention explicitly. YAS also accepts `yes`. |
-| `printf '\033]1337;RequestAttention=no\a'` | Withdraw the request. |
-| `printf '\033]9;4;1;64\a'` | Show a thin progress bar at 64%. |
-| `printf '\033]9;4;4\a'` | Pause at the last percentage. |
-| `printf '\033]9;4;2\a'` | Mark the current progress as an error. |
-| `printf '\033]9;4;3\a'` | Show striped indeterminate progress. |
-| `printf '\033]9;4;0\a'` | Clear progress. |
-| `printf '\033]1337;SetBadgeFormat=ZGV2\a'` | Show the plain-text badge `dev` (base64). An empty value clears it. |
-| `printf '\033]9;Build complete\a'` | Send a short notification. |
-| `printf '\033]777;notify;Build;Ready for review\a'` | Send a title and body. |
-| `printf '\033]99;i=build:o=unfocused;Build complete\a'` | Notify when unfocused. Reusing the ID replaces the notification. |
-| `printf '\033]99;i=build:p=close;\a'` | Close that notification. |
+| Shell example                                           | Effect                                                              |
+| ------------------------------------------------------- | ------------------------------------------------------------------- |
+| `printf '\a'`                                           | Mark this background terminal for attention.                        |
+| `printf '\033]1337;RequestAttention=once\a'`            | Request attention explicitly. YAS also accepts `yes`.               |
+| `printf '\033]1337;RequestAttention=no\a'`              | Withdraw the request.                                               |
+| `printf '\033]9;4;1;64\a'`                              | Show a thin progress bar at 64%.                                    |
+| `printf '\033]9;4;4\a'`                                 | Pause at the last percentage.                                       |
+| `printf '\033]9;4;2\a'`                                 | Mark the current progress as an error.                              |
+| `printf '\033]9;4;3\a'`                                 | Show striped indeterminate progress.                                |
+| `printf '\033]9;4;0\a'`                                 | Clear progress.                                                     |
+| `printf '\033]1337;SetBadgeFormat=ZGV2\a'`              | Show the plain-text badge `dev` (base64). An empty value clears it. |
+| `printf '\033]9;Build complete\a'`                      | Send a short notification.                                          |
+| `printf '\033]777;notify;Build;Ready for review\a'`     | Send a title and body.                                              |
+| `printf '\033]99;i=build:o=unfocused;Build complete\a'` | Notify when unfocused. Reusing the ID replaces the notification.    |
+| `printf '\033]99;i=build:p=close;\a'`                   | Close that notification.                                            |
 
 Attention follows the same rule as a Wayland activation request. Each viewer
 sees a count, a highlighted preview and an **Asking** label in the switcher

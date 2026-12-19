@@ -131,7 +131,11 @@ function TerminalScreen() {
   );
   createEffect(needsTerminal, (needed) => {
     if (needed) {
-      void workspace.createSession({ connectionId: "default", rows: 24, cols: 80 });
+      void workspace.createSession({
+        connectionId: "default",
+        rows: 24,
+        cols: 80,
+      });
     }
   });
 

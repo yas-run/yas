@@ -1,6 +1,6 @@
 [package]
 name = "yas-client"
-version = "0.6.0"
+version = "0.7.0"
 edition.workspace = true
 description = "Rust client for YAS servers: processes, files, terminals, surfaces, KV, network streams"
 license.workspace = true
