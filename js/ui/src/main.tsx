@@ -1,4 +1,4 @@
-import { render } from "solid-js/web";
+import { render } from "@solidjs/web";
 import { initWasm } from "./wasm";
 import { App } from "./App";
 import { t } from "./i18n";

@@ -1,5 +1,5 @@
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { onSettled, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   createDefaultStoredWorkspaceSession,
@@ -63,7 +63,9 @@ vi.mock("../layout/LayoutContainer", () => ({
     },
   ) => {
     state.layoutProps = props;
-    props.onAssignmentsResolved(true);
+    onSettled(() => {
+      props.onAssignmentsResolved(true);
+    });
     return null;
   },
   EmptyPane: () => null,

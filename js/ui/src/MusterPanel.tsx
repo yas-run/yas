@@ -19,15 +19,8 @@
  */
 
 import { TapButton } from "./TapButton";
-import {
-  createEffect,
-  createMemo,
-  createSignal,
-  For,
-  onCleanup,
-  Show,
-} from "solid-js";
-import { Dynamic } from "solid-js/web";
+import { createMemo, createSignal, For, Show, createEffect } from "solid-js";
+import { Dynamic } from "@solidjs/web";
 import type {
   YasSession,
   YasWorkspace,
@@ -177,14 +170,13 @@ export function MusterPanel(props: {
   // A supervisor update closes its channels before publishing them again. A
   // fresh handle brings a fresh full table and journal backfill, so reconnect
   // instead of stranding this mounted panel on the old channel.
-  createEffect(() => {
-    const connectionId = props.connectionId;
-    let unsubscribe: (() => void) | undefined;
-    setHandle(null);
-    setError(null);
-    const stop = followMuster(
-      () => props.workspace.getConnection(connectionId),
-      {
+  createEffect(
+    () => [props.workspace, props.connectionId] as const,
+    ([workspace, connectionId]) => {
+      let unsubscribe: (() => void) | undefined;
+      setHandle(null);
+      setError(null);
+      const stop = followMuster(() => workspace.getConnection(connectionId), {
         onHandle: (next) => {
           unsubscribe?.();
           unsubscribe = undefined;
@@ -196,13 +188,13 @@ export function MusterPanel(props: {
         onRetry: () => {
           setError(t("muster.reconnecting"));
         },
-      },
-    );
-    onCleanup(() => {
-      unsubscribe?.();
-      stop();
-    });
-  });
+      });
+      return () => {
+        unsubscribe?.();
+        stop();
+      };
+    },
+  );
 
   const toggle = (name: string) =>
     setExpanded((prev) => {
@@ -344,7 +336,7 @@ export function MusterPanel(props: {
         aria-label={tp("muster.openTerminal", { terminal: descriptiveLabel })}
         title={title()}
         disabled={!session()}
-        draggable={!!session()}
+        draggable={!!session() ? "true" : "false"}
         onDragStart={(event) => {
           const current = session();
           if (current) startTileDrag(event, current.id);
@@ -437,7 +429,7 @@ export function MusterPanel(props: {
                 type="button"
                 role="tab"
                 data-muster-tab={name}
-                aria-selected={tab() === name}
+                aria-selected={tab() === name ? "true" : "false"}
                 onClick={() => setTab(name)}
                 style={mergeStyle(ui.btn, {
                   padding: `${scale().controlY}px ${scale().controlX}px`,
@@ -754,6 +746,8 @@ export function MusterPanel(props: {
                                       aria-expanded={
                                         hasDetails
                                           ? expanded().has(unit.name)
+                                            ? "true"
+                                            : "false"
                                           : undefined
                                       }
                                       onClick={

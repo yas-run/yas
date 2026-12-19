@@ -13,13 +13,14 @@
 
 import { TapButton } from "../TapButton";
 import {
-  createEffect,
   createMemo,
   createSignal,
   For,
   onCleanup,
-  onMount,
+  onSettled,
   Show,
+  createTrackedEffect,
+  createEffect,
 } from "solid-js";
 import type {
   YasWorkspace,
@@ -702,8 +703,8 @@ export function YasEditor(props: {
 
   // Focus and pre-select the box the moment it appears, so F2 is followed
   // straight by typing.
-  createEffect(() => {
-    if (!renaming()) return;
+  createEffect(renaming, (active) => {
+    if (!active) return;
     queueMicrotask(() => {
       renameInput?.focus();
       renameInput?.select();
@@ -852,7 +853,7 @@ export function YasEditor(props: {
   // the current buffer once the content is real; afterwards edits stream
   // from the update listener. Closing the attachment (editor teardown,
   // disconnect) releases the overlay server-side — no explicit release.
-  createEffect(() => {
+  createTrackedEffect(() => {
     const h = lspHandle();
     const real = contentReal();
     if (!h || props.preview) return;
@@ -1127,7 +1128,7 @@ export function YasEditor(props: {
   // is already mounted, so nothing would consume them. Gated on the buffer
   // being real — consuming against a placeholder document would land the
   // cursor on the wrong line and drop the intent.
-  createEffect(() => {
+  createTrackedEffect(() => {
     revealVersion();
     if (!contentReal()) return;
     const next = consumeReveal(props.connectionId, props.path);
@@ -1365,7 +1366,7 @@ export function YasEditor(props: {
   const bufBytes = () => encoder.encode(view?.state.doc.toString() ?? "");
   const bufBase = () => lastHash;
 
-  onMount(() => {
+  onSettled(() => {
     view = new EditorView({
       parent: host,
       state: EditorState.create({
@@ -1589,35 +1590,33 @@ export function YasEditor(props: {
 
   // A CM blur only fires when focus moves within the page; switching tab/app or
   // hiding the window leaves the editor "focused", so autosave on those too.
-  onMount(() => {
+  onSettled(() => {
     const onHide = () => {
       if (document.visibilityState === "hidden") autosave();
     };
     window.addEventListener("blur", autosave);
     document.addEventListener("visibilitychange", onHide);
-    onCleanup(() => {
+    return () => {
       window.removeEventListener("blur", autosave);
       document.removeEventListener("visibilitychange", onHide);
-    });
+    };
   });
 
   // Follow the shared soft-wrap preference, so toggling it in one editor
   // reaches every open tile rather than just the focused one.
-  createEffect(() => {
-    const on = lineWrap();
+  createEffect(lineWrap, (on) => {
     view?.dispatch({
       effects: wrapComp.reconfigure(on ? EditorView.lineWrapping : []),
     });
   });
 
   // Re-theme on palette / font change.
-  createEffect(() => {
-    view?.dispatch({
-      effects: themeComp.reconfigure(
-        cmTheme(props.theme, props.palette, props.fontFamily, props.fontSize),
-      ),
-    });
-  });
+  createEffect(
+    () => cmTheme(props.theme, props.palette, props.fontFamily, props.fontSize),
+    (theme) => {
+      view?.dispatch({ effects: themeComp.reconfigure(theme) });
+    },
+  );
 
   // Open a single-file content sync of the file itself
   // (docs/design/fs-watch.md § Single-file sync): one hashed entry and no
@@ -1625,7 +1624,7 @@ export function YasEditor(props: {
   // hash (FS_FILE fetch replies carry no hash either), so a fetch-based
   // editor has no valid CAS base and every save of an existing file
   // conflicts — `ifHash: 0` means create-exclusive (docs/design/fs-write.md).
-  createEffect(() => {
+  createTrackedEffect(() => {
     const connectionId = props.connectionId;
     connGen(); // re-open after a connection reset
     fsRetry(); // re-attempt after a transient (reset-clobbered) open
@@ -1730,17 +1729,17 @@ export function YasEditor(props: {
           setError(/not found/i.test(msg) ? t("editor.fileNotFound") : msg);
         }
       });
-    onCleanup(() => {
+    return () => {
       disposed = true;
       if (limitTimer) clearTimeout(limitTimer);
       opened?.stop();
-    });
+    };
   });
 
   // Open an LSP attachment for diagnostics + navigation (best-effort; a project
   // with no language server just stays silent). Gated on connGen + a retry so a
   // re-establish re-attaches (the old attachment is reset server-side).
-  createEffect(() => {
+  createTrackedEffect(() => {
     if (props.preview) return; // previews stay LSP-free
     const connectionId = props.connectionId;
     connGen(); // re-open after a connection reset
@@ -1766,12 +1765,12 @@ export function YasEditor(props: {
         // (no language server) stay silent.
         if (!disposed && isTransientConn(e)) retryLsp();
       });
-    onCleanup(() => {
+    return () => {
       disposed = true;
       unsub();
       opened?.close();
       setLspHandle(null);
-    });
+    };
   });
 
   // Push diagnostics into CM6 as squiggles, transcoding UTF-8 byte columns to
@@ -1782,7 +1781,7 @@ export function YasEditor(props: {
   // doc edits itself).
   let lastDiagsHandle: YasNativeLspHandle | null = null;
   let lastDiags: YasNativeLspFileDiags | undefined;
-  createEffect(() => {
+  createTrackedEffect(() => {
     lspVersion();
     const h = lspHandle();
     if (!view || !h) return;
@@ -1874,12 +1873,12 @@ export function YasEditor(props: {
     showOutline: () => void showOutline(),
     onOpenTile: props.onOpenTile,
   };
-  createEffect(() => {
-    setActiveEditorFocused(
-      controller,
-      !props.preview && props.focused !== false,
-    );
-  });
+  createEffect(
+    () => !props.preview && props.focused !== false,
+    (focused) => {
+      setActiveEditorFocused(controller, focused);
+    },
+  );
   onCleanup(() => clearActiveEditor(controller));
 
   return (

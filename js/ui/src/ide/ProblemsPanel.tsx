@@ -8,12 +8,12 @@
  */
 
 import {
-  createEffect,
   createMemo,
   createSignal,
   For,
   onCleanup,
   Show,
+  createEffect,
 } from "solid-js";
 import type { YasNativeLspDiagnostic } from "@yas-run/core";
 import {
@@ -76,10 +76,10 @@ export function ProblemsPanel(props: {
   // unmounts a collapsed section, so letting go here is what stops a folded
   // Problems panel from keeping a language server and its pushed diagnostics
   // stream alive for the rest of the session.
-  createEffect(() => {
-    const release = props.session?.ensureLsp();
-    if (release) onCleanup(release);
-  });
+  createEffect(
+    () => props.session,
+    (session) => session?.ensureLsp(),
+  );
 
   // Resolve a diagnostic's LSP-root-relative path to absolute.
   function diagAbs(path: string): string | null {
@@ -156,12 +156,14 @@ export function ProblemsPanel(props: {
   // it once a backend has been busy for a beat; hide it immediately when idle.
   const [showLoading, setShowLoading] = createSignal(false);
   let onTimer: ReturnType<typeof setTimeout> | undefined;
-  createEffect(() => {
-    const busy = loadingServers().length > 0;
-    clearTimeout(onTimer);
-    if (busy) onTimer = setTimeout(() => setShowLoading(true), 600);
-    else setShowLoading(false);
-  });
+  createEffect(
+    () => loadingServers().length > 0,
+    (busy) => {
+      clearTimeout(onTimer);
+      if (busy) onTimer = setTimeout(() => setShowLoading(true), 600);
+      else setShowLoading(false);
+    },
+  );
   onCleanup(() => clearTimeout(onTimer));
 
   const total = createMemo(() => files().reduce((n, [, d]) => n + d.length, 0));
@@ -290,7 +292,7 @@ export function ProblemsPanel(props: {
                     }}
                     title={`${path}:${d.line + 1}:${d.col + 1}`}
                     onClick={() => openDiag(path, d.line, d.col)}
-                    draggable={true}
+                    draggable="true"
                     onDragStart={(e) => {
                       const a = diagAssignment(path, d.line, d.col);
                       if (a) startTileDrag(e, a);

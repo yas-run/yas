@@ -1,6 +1,6 @@
 import { PALETTES, type YasWorkspace } from "@yas-run/core";
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, expect, it, vi } from "vitest";
 import { ManageTile } from "../ManageTile";
 import { activeEditor } from "../ide/activeEditor";
@@ -47,6 +47,7 @@ it("takes DOM focus from a terminal when the Manage pane is selected", async () 
   expect(document.activeElement).toBe(input);
 
   setFocused(true);
+  flush();
   // LayoutContainer's target selection must find a non-editable target even
   // while the server is disconnected or the active panel has only buttons.
   autoFocusPaneTarget(focused, () =>

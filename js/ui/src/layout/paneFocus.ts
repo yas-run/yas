@@ -46,7 +46,7 @@ export function canRestorePaneKeyboardFocus(source: HTMLElement): boolean {
 /**
  * Focus a pane's keyboard target without stealing focus from app chrome.
  *
- * Some targets are attached by a child onMount after the owning pane's effect
+ * Some targets are attached by a child onSettled after the owning pane's effect
  * runs. Retry that case once, rechecking both reactive pane ownership and DOM
  * focus ownership so an intervening overlay/control focus always wins.
  */

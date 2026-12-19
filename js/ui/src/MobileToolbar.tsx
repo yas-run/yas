@@ -1,4 +1,5 @@
-import { createSignal, createEffect, onCleanup, type JSX } from "solid-js";
+import { createSignal, onCleanup, createEffect } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import type {
   YasSurfaceCanvas,
   YasTerminalSurface,
@@ -121,7 +122,7 @@ function ToolbarButton(props: {
         e.preventDefault();
         e.stopPropagation();
         // A touch press is activated by the button-local touchstart below.
-        // Solid delegates pointerdown to document, but touchstart must be
+        // Solid delegates pointerdown to the root, but touchstart must be
         // cancelled at the button to keep iPadOS from dropping the keyboard;
         // that cancellation can suppress the delegated touch pointer event.
         // Splitting by pointer type also prevents a browser that emits both
@@ -129,16 +130,20 @@ function ToolbarButton(props: {
         if (props.disabled || e.pointerType === "touch") return;
         props.onPress();
       }}
-      on:touchstart={(e) => {
-        // iPadOS blurs the focused terminal textarea when a tap lands on a
-        // non-editable element, and cancelling pointerdown does not stop it —
-        // the touch itself has to be cancelled or the software keyboard drops
-        // on every toolbar tap.  Bound with on: so the listener sits on the
-        // button: Solid's delegated onTouchStart is a document-level listener,
-        // which Chromium makes passive, and a passive listener cannot
-        // preventDefault. Paste uses the touchend-activated TapButton above.
-        e.preventDefault();
-        if (!props.disabled) props.onPress();
+      ref={(button) => {
+        button.addEventListener(
+          "touchstart",
+          (e) => {
+            // iPadOS blurs the focused terminal textarea when a tap lands on a
+            // non-editable element, and cancelling pointerdown does not stop it —
+            // the touch itself has to be cancelled or the software keyboard drops
+            // on every toolbar tap. Use a non-passive listener on the button.
+            // Paste uses the touchend-activated TapButton above.
+            e.preventDefault();
+            if (!props.disabled) props.onPress();
+          },
+          { passive: false },
+        );
       }}
       title={props.title}
       style={style()}
@@ -193,14 +198,20 @@ function ArrowButton(props: {
       // See ToolbarButton: cancel the touch itself or iPadOS drops the
       // software keyboard on every toolbar tap. Start here too because that
       // cancellation can suppress the delegated touch pointerdown.
-      on:touchstart={(e) => {
-        e.preventDefault();
-        start();
+      ref={(button) => {
+        button.addEventListener(
+          "touchstart",
+          (e) => {
+            e.preventDefault();
+            start();
+          },
+          { passive: false },
+        );
+        // A cancelled touch sequence is not guaranteed to deliver pointerup;
+        // stop the repeat timer from the native touch lifecycle as well.
+        button.addEventListener("touchend", stop);
+        button.addEventListener("touchcancel", stop);
       }}
-      // A cancelled touch sequence is not guaranteed to deliver pointerup;
-      // stop the repeat timer from the native touch lifecycle as well.
-      on:touchend={stop}
-      on:touchcancel={stop}
       onPointerUp={stop}
       onPointerCancel={stop}
       onPointerLeave={stop}
@@ -249,31 +260,17 @@ export function MobileToolbar(props: {
     return terminalSurfaceForInput(target) ?? surfaceCanvasForInput(target);
   };
 
-  // Sync Ctrl modifier state from surface
-  let ctrlUnsub: (() => void) | undefined;
-  createEffect(() => {
-    ctrlUnsub?.();
-    const surface = modifierSurface();
-    if (surface) {
-      setCtrlActive(surface.ctrlModifier);
-      ctrlUnsub = surface.onCtrlModifierChange((active) =>
-        setCtrlActive(active),
-      );
-    } else setCtrlActive(false);
+  createEffect(modifierSurface, (surface) => {
+    setCtrlActive(surface?.ctrlModifier ?? false);
+    setAltActive(surface?.altModifier ?? false);
+    if (!surface) return;
+    const stopCtrl = surface.onCtrlModifierChange(setCtrlActive);
+    const stopAlt = surface.onAltModifierChange(setAltActive);
+    return () => {
+      stopCtrl();
+      stopAlt();
+    };
   });
-  onCleanup(() => ctrlUnsub?.());
-
-  // Sync Alt modifier state from surface
-  let altUnsub: (() => void) | undefined;
-  createEffect(() => {
-    altUnsub?.();
-    const surface = modifierSurface();
-    if (surface) {
-      setAltActive(surface.altModifier);
-      altUnsub = surface.onAltModifierChange((active) => setAltActive(active));
-    } else setAltActive(false);
-  });
-  onCleanup(() => altUnsub?.());
 
   const send = (key: ExtraKey) => {
     const target = props.keyboardTarget();

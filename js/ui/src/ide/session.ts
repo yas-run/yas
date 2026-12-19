@@ -18,10 +18,11 @@ import {
   createRoot,
   createSignal,
   createMemo,
-  createEffect,
   onCleanup,
   untrack,
   type Accessor,
+  createTrackedEffect,
+  runWithOwner,
 } from "solid-js";
 import type {
   YasWorkspace,
@@ -119,10 +120,12 @@ function expansionSignal(
   let entry = sharedExpansion.get(key);
   if (!entry) {
     let signal!: ReturnType<typeof createSignal<Set<string>>>;
-    const dispose = createRoot((d) => {
-      signal = createSignal<Set<string>>(new Set());
-      return d;
-    });
+    const dispose = runWithOwner(null, () =>
+      createRoot((d) => {
+        signal = createSignal<Set<string>>(new Set());
+        return d;
+      }),
+    );
     entry = { signal, dispose, lastUsed: 0 };
     sharedExpansion.set(key, entry);
     while (sharedExpansion.size > EXPANSION_CACHE_MAX) {
@@ -461,9 +464,9 @@ function buildSession(
     childHandles.clear();
   }
 
-  // Root sync — gated on fs readiness, re-opened on reset. Its onCleanup tears
+  // Root sync — gated on fs readiness, re-opened on reset. Its cleanup tears
   // the run's root + child syncs down before the next open.
-  createEffect(() => {
+  createTrackedEffect(() => {
     connGen(); // re-open after a connection reset
     fsRetry(); // re-attempt after a transient (reset-clobbered) open
     const rootAt = effectiveRootPath();
@@ -519,13 +522,13 @@ function buildSession(
           setFsError(e instanceof Error ? e.message : String(e));
         }
       });
-    onCleanup(() => {
+    return () => {
       localDisposed = true;
       if (retryTimer) clearTimeout(retryTimer);
       rootFs()?.stop();
       stopChildren();
       setRootFs(null);
-    });
+    };
   });
 
   onCleanup(() => {
@@ -679,7 +682,6 @@ function buildSession(
       rowCache = nextCache;
       return out;
     },
-    null,
     {
       equals: (a, b) =>
         a === b ||
@@ -695,7 +697,7 @@ function buildSession(
   // ancestor, or removed on disk) and open one for every expanded dir that
   // lacks it (revealed by expanding a parent, or recreated on disk). This is
   // what actually opens/closes child syncs — toggleDir just flips `expanded`.
-  createEffect(() => {
+  createTrackedEffect(() => {
     // Folded away: drop the per-directory watches but keep the root sync, which
     // the tree's phase, `rootPath`, and every git/lsp path resolution hang off.
     // `expanded` is untouched, so re-leasing rebuilds the same tree — the
@@ -864,9 +866,9 @@ function buildSession(
   }
 
   // Repo open — gated on git readiness, re-opened on reset. The log
-  // subscription is held in the effect and closed by its onCleanup on re-open
+  // subscription is held in the effect and closed by its cleanup on re-open
   // or disposal.
-  createEffect(() => {
+  createTrackedEffect(() => {
     connGen(); // re-open after a connection reset
     gitRetry(); // re-attempt after a transient (reset-clobbered) open
     if (!gitReady()) return; // wait; a reset closes the old handle below
@@ -941,12 +943,12 @@ function buildSession(
           setGitSettled(true);
         }
       });
-    onCleanup(() => {
+    return () => {
       localDisposed = true;
       if (retryTimer) clearTimeout(retryTimer);
       gitHandle()?.close();
       setGitHandle(null);
-    });
+    };
   });
 
   // Log watch — its own effect so changing the spec re-subscribes without
@@ -955,7 +957,7 @@ function buildSession(
   // a SPEC change (a different range is a different log) — a handle
   // recycle (re-establish) keeps showing them until the fresh page lands,
   // so the panel never flashes "No commits." over a populated log.
-  createEffect(() => {
+  createTrackedEffect(() => {
     // A log watch re-walks whenever the resolved endpoints move, so a folded
     // Log section should not be paying for one. Cached rows survive the lease
     // gap; re-leasing opens a fresh watch, which is also how the panel
@@ -1016,7 +1018,7 @@ function buildSession(
         }
       },
     );
-    onCleanup(() => sub.close());
+    return () => sub.close();
   });
 
   // `equals: false` — the mirror is mutated in place, so each push returns the
@@ -1028,7 +1030,6 @@ function buildSession(
       gitVersion();
       return gitHandle()?.state ?? null;
     },
-    null,
     { equals: false },
   );
 
@@ -1073,7 +1074,7 @@ function buildSession(
     return gs ? `${gs.worktreeGen.count} ${gs.worktreeGen.digest}` : "";
   });
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     if (!worktreesWanted()) return;
     const handle = gitHandle();
     if (!handle) return;
@@ -1096,7 +1097,7 @@ function buildSession(
         if (e instanceof GitStatusError && e.cancelled) return;
         setWorktreesError(e instanceof Error ? e.message : String(e));
       });
-    onCleanup(() => abort.abort());
+    return () => abort.abort();
   });
 
   // ── lsp: attached on demand (Problems / editor squiggles) ──────────────
@@ -1120,7 +1121,7 @@ function buildSession(
   // is what makes the lease expire when the Problems panel folds away.
   const { wanted: lspWanted, acquire: ensureLsp } = createLease();
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     if (!lspWanted()) return;
     connGen(); // re-open after a connection reset
     lspRetry(); // re-attempt after a transient (reset-clobbered) open
@@ -1152,12 +1153,12 @@ function buildSession(
         )
           setLspRetry((n) => n + 1);
       });
-    onCleanup(() => {
+    return () => {
       localDisposed = true;
       unsub?.();
       lspHandle()?.close();
       setLspHandle(null);
-    });
+    };
   });
 
   // `rootPath` is only known from the FS_SYNCED echo, so it is null before the
@@ -1269,10 +1270,12 @@ function acquire(
   let entry = registry.get(desc.key);
   if (!entry) {
     let session!: IdeSession;
-    const dispose = createRoot((d) => {
-      session = buildSession(workspace, desc);
-      return d;
-    });
+    const dispose = runWithOwner(null, () =>
+      createRoot((d) => {
+        session = buildSession(workspace, desc);
+        return d;
+      }),
+    );
     entry = { session, dispose, refs: 0, idle: null };
     registry.set(desc.key, entry);
   }
@@ -1322,17 +1325,17 @@ export function useIdeSession(
   // terminal focus change usually resolves to the same root, and replacing
   // the rendered session with its initial "Opening..." state made the whole
   // left dock blink even though its eventual contents were unchanged.
-  const candidate = createMemo<HeldSession | null>((prev) => {
+  const candidate = createMemo<HeldSession | null>((prev = null) => {
     const desc = descriptor();
     const nextKey = desc?.key ?? null;
     if (nextKey === candidateKey) return prev ?? null;
     if (candidateKey !== null) release(candidateKey);
     candidateKey = nextKey;
     return desc ? { key: desc.key, session: acquire(workspace, desc) } : null;
-  }, null);
+  });
 
   let displayedKey: string | null = null;
-  const session = createMemo<IdeSession | null>((previous) => {
+  const session = createMemo<IdeSession | null>((previous = null) => {
     const next = candidate();
     const selected = selectIdeSessionForDisplay(
       previous,
@@ -1344,7 +1347,7 @@ export function useIdeSession(
     displayedKey = selected ? (next?.key ?? null) : null;
     if (displayedKey !== null) retain(displayedKey);
     return selected;
-  }, null);
+  });
 
   onCleanup(() => {
     if (candidateKey !== null) release(candidateKey);

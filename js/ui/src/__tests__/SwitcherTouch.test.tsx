@@ -1,5 +1,6 @@
+import { flush } from "solid-js";
 import { PALETTES, type YasSession } from "@yas-run/core";
-import { render } from "solid-js/web";
+import { render } from "@solidjs/web";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SwitcherOverlay } from "../SwitcherOverlay";
 import { t } from "../i18n";
@@ -240,6 +241,7 @@ describe("main menu touch activation", () => {
       );
       touch(button, "touchstart");
       touch(button, "touchend");
+      flush();
     }
     expect(workspace.killSession).toHaveBeenCalledExactlyOnceWith(
       "Terminal",

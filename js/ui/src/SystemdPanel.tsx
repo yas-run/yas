@@ -12,14 +12,7 @@
  */
 
 import { TapButton } from "./TapButton";
-import {
-  createEffect,
-  createMemo,
-  createSignal,
-  For,
-  onCleanup,
-  Show,
-} from "solid-js";
+import { createMemo, createSignal, For, Show, createEffect } from "solid-js";
 import type {
   YasWorkspace,
   ConnectionId,
@@ -69,45 +62,47 @@ export function SystemdPanel(props: {
 
   // One channel per open. The watcher publishes the whole table on connect,
   // so a re-open is a resync and needs no other recovery path.
-  createEffect(() => {
-    const connectionId = props.connectionId;
-    let live = true;
-    let opened: SystemdUnitsHandle | null = null;
-    let unsubscribe: (() => void) | undefined;
-    setHandle(null);
-    setError(null);
-    const connection = props.workspace.getConnection(connectionId);
-    if (!connection) {
-      setError(t("systemd.unavailable"));
-      return;
-    }
-    void openSystemdUnits(connection, {
-      onClosed: () => {
-        if (live) setError(t("systemd.closed"));
-      },
-    })
-      .then((next: SystemdUnitsHandle) => {
-        if (!live) {
-          next.close();
-          return;
-        }
-        opened = next;
-        setHandle(next);
-        // Not `onCleanup` here: a `then` runs with no reactive owner, so one
-        // registered inside it is never called — Solid says as much on the
-        // console — and every panel that opened a watcher leaked its
-        // subscription for the life of the page.
-        unsubscribe = next.subscribe(() => setRevision((n) => n + 1));
+  createEffect(
+    () => [props.workspace, props.connectionId] as const,
+    ([workspace, connectionId]) => {
+      let live = true;
+      let opened: SystemdUnitsHandle | null = null;
+      let unsubscribe: (() => void) | undefined;
+      setHandle(null);
+      setError(null);
+      const connection = workspace.getConnection(connectionId);
+      if (!connection) {
+        setError(t("systemd.unavailable"));
+        return;
+      }
+      void openSystemdUnits(connection, {
+        onClosed: () => {
+          if (live) setError(t("systemd.closed"));
+        },
       })
-      .catch(() => {
-        if (live) setError(t("systemd.unavailable"));
-      });
-    onCleanup(() => {
-      live = false;
-      unsubscribe?.();
-      opened?.close();
-    });
-  });
+        .then((next: SystemdUnitsHandle) => {
+          if (!live) {
+            next.close();
+            return;
+          }
+          opened = next;
+          setHandle(next);
+          // Not `onCleanup` here: a `then` runs with no reactive owner, so one
+          // registered inside it is never called — Solid says as much on the
+          // console — and every panel that opened a watcher leaked its
+          // subscription for the life of the page.
+          unsubscribe = next.subscribe(() => setRevision((n) => n + 1));
+        })
+        .catch(() => {
+          if (live) setError(t("systemd.unavailable"));
+        });
+      return () => {
+        live = false;
+        unsubscribe?.();
+        opened?.close();
+      };
+    },
+  );
 
   const rows = createMemo<Row[]>(() => {
     revision();

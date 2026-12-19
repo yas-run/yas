@@ -1,4 +1,5 @@
-import { render } from "solid-js/web";
+import { flush } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   YAS_EXTENSION_PHASE_QUEUED,
@@ -208,6 +209,7 @@ describe("independent extension operations", () => {
     // The server can publish a definition before its install has finished.
     const gammaButton = button("gamma", "Install");
     publish([record("alpha", 1n, YAS_EXTENSION_PHASE_QUEUED)]);
+    flush();
     expect(button("gamma", "Install")).toBe(gammaButton);
     expect(button("alpha", "Restart").disabled).toBe(true);
     expect(row("alpha").textContent).toContain("Downloading module");
@@ -242,6 +244,7 @@ describe("independent extension operations", () => {
       record("beta", 2n),
       record("gamma", 3n),
     ]);
+    flush();
     expect(button("alpha", "Start").disabled).toBe(false);
     dispose?.();
     dispose = undefined;

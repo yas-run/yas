@@ -1,6 +1,6 @@
 import { FS_ENTRY_DIR, FS_ENTRY_FILE, measureCell } from "@yas-run/core";
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExplorerPanel } from "../ide/ExplorerPanel";
 import type { IdeSession } from "../ide/session";
@@ -131,9 +131,11 @@ describe("Explorer filename typography", () => {
   it("remeasures when the font family or size changes", () => {
     const { rows, setFontSize, setFontFamily } = mount();
     setFontSize(18);
+    flush();
     expect(rows()[1].style.height).toBe("21.5px");
     expect(rows()[0].style.lineHeight).toBe(`${uiScale(18).sm + 3.5}px`);
     setFontFamily("New Font");
+    flush();
     expect(measureCell).toHaveBeenCalledWith("New Font", 18);
     expect(measureCell).toHaveBeenCalledWith("New Font", uiScale(18).sm);
   });
@@ -149,12 +151,14 @@ describe("Explorer filename typography", () => {
       metrics(size + 5),
     );
     fonts.dispatchEvent(new Event("loadingdone"));
+    flush();
     expect(rows()[1].style.height).toBe("19px");
     expect(rows()[0].style.lineHeight).toBe("17px");
     vi.mocked(measureCell).mockImplementation((_family, size) =>
       metrics(size + 5.5),
     );
     window.dispatchEvent(new Event("resize"));
+    flush();
     expect(rows()[1].style.height).toBe("19.5px");
     dispose?.();
     dispose = undefined;

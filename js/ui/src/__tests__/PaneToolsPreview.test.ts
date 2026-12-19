@@ -1,4 +1,4 @@
-import { createMemo, createRoot, type Accessor } from "solid-js";
+import { flush, createMemo, createRoot, type Accessor } from "solid-js";
 import { describe, expect, it } from "vitest";
 import {
   paneToolDropPreviewController,
@@ -58,9 +58,11 @@ describe("PaneTools shared drag preview", () => {
         clientX: 350,
         clientY: 50,
       });
+      flush();
       expect(first.corner()).toBe("top-right");
 
       paneToolDropPreviewController.update({ clientX: 50, clientY: 350 });
+      flush();
       expect(first.corner()).toBe("bottom-left");
 
       // The drag target's structural update disposes the source PaneTools.
@@ -68,12 +70,14 @@ describe("PaneTools shared drag preview", () => {
       first.dispose();
       const replacement = cornerOwner(source);
       try {
+        flush();
         expect(replacement.corner()).toBe("bottom-left");
 
         paneToolDropPreviewController.finish(source, {
           clientX: 50,
           clientY: 350,
         });
+        flush();
         expect(replacement.corner()).toBe("bottom-left");
 
         // Cancellation previews another corner but restores the committed
@@ -82,8 +86,10 @@ describe("PaneTools shared drag preview", () => {
           clientX: 350,
           clientY: 50,
         });
+        flush();
         expect(replacement.corner()).toBe("top-right");
         paneToolDropPreviewController.cancel(source);
+        flush();
         expect(replacement.corner()).toBe("bottom-left");
       } finally {
         replacement.dispose();

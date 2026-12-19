@@ -5,7 +5,8 @@
  */
 
 import { TapButton } from "./TapButton";
-import { Show, type JSX } from "solid-js";
+import { Show } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import type { Theme, UIScale } from "./theme";
 import { workspaceBarSizing } from "./theme";
 import { t } from "./i18n";
@@ -218,7 +219,7 @@ export function PaneTools(
             type="button"
             title={t("pane.move")}
             aria-label={t("pane.move")}
-            draggable={true}
+            draggable="true"
             onDragStart={(event) => {
               const source = drag();
               startPaneTileDrag(event, source.assignment, source.paneId);
@@ -247,7 +248,7 @@ export function PaneTools(
               floating().onToggle();
             }}
             data-yas-pane-action="floating"
-            aria-pressed={floating().active}
+            aria-pressed={floating().active ? "true" : "false"}
             style={{
               ...segment("manipulation", floating().active),
               cursor: "pointer",
@@ -269,7 +270,7 @@ export function PaneTools(
               solo().onToggle();
             }}
             data-yas-pane-action="solo"
-            aria-pressed={solo().active}
+            aria-pressed={solo().active ? "true" : "false"}
             style={{
               ...segment("manipulation", solo().active),
               cursor: "pointer",

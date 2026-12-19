@@ -1,7 +1,6 @@
 import { TapButton } from "./TapButton";
-import type { JSX } from "solid-js";
-import { createSignal, onCleanup, onMount, Show } from "solid-js";
-import { Portal } from "solid-js/web";
+import { type JSX, Portal } from "@solidjs/web";
+import { createSignal, onSettled, Show } from "solid-js";
 import type { TerminalPalette } from "@yas-run/core";
 import {
   layout,
@@ -26,7 +25,7 @@ function useViewportBand() {
     width: window.innerWidth,
     height: window.innerHeight,
   });
-  onMount(() => {
+  onSettled(() => {
     const vv = window.visualViewport;
     const update = () =>
       setBand(
@@ -49,11 +48,11 @@ function useViewportBand() {
     vv?.addEventListener("resize", update);
     vv?.addEventListener("scroll", update);
     window.addEventListener("resize", update);
-    onCleanup(() => {
+    return () => {
       vv?.removeEventListener("resize", update);
       vv?.removeEventListener("scroll", update);
       window.removeEventListener("resize", update);
-    });
+    };
   });
   return band;
 }

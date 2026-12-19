@@ -1,5 +1,5 @@
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LeftDock,
@@ -41,6 +41,7 @@ function touch(element: HTMLElement, type: string, x = 20) {
     changedTouches: { value: [point] },
   });
   element.dispatchEvent(event);
+  flush();
   return event;
 }
 
@@ -145,6 +146,7 @@ describe("left dock touch activation", () => {
     const { collapsed, toggle, extra, header } = mount();
     const { element } = header("explorer");
     element.click();
+    flush();
     toggle.mockClear();
     const button = element.querySelector("button")!;
     geometry(button);

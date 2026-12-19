@@ -1,4 +1,4 @@
-import { onMount, onCleanup } from "solid-js";
+import { onSettled } from "solid-js";
 import type {
   YasWorkspace,
   YasSession,
@@ -454,10 +454,10 @@ export function nextCycleTarget(
 
 /**
  * Installs global keyboard shortcuts for the workspace.
- * Must be called inside a Solid component (uses onMount/onCleanup).
+ * Must be called inside a Solid component (uses onSettled).
  */
 export function createKeyboardShortcuts(h: KeyboardShortcutHandlers): void {
-  onMount(() => {
+  onSettled(() => {
     const handleMacDeadKey = createMacDeadKeyHandler();
     const eventElement = (target: EventTarget | null): Element | null => {
       if (target instanceof Element) return target;
@@ -624,9 +624,6 @@ export function createKeyboardShortcuts(h: KeyboardShortcutHandlers): void {
     const unbind = bindings.map(([token, run, label]) =>
       registerPrefixAction(token, run, label),
     );
-    onCleanup(() => {
-      for (const drop of unbind) drop();
-    });
 
     const handler = (e: KeyboardEvent) => {
       if (handleMacDeadKey(e)) return;
@@ -734,9 +731,10 @@ export function createKeyboardShortcuts(h: KeyboardShortcutHandlers): void {
 
     window.addEventListener("keydown", handler, true);
     window.addEventListener("beforeinput", inputHandler, true);
-    onCleanup(() => {
+    return () => {
+      for (const drop of unbind) drop();
       window.removeEventListener("keydown", handler, true);
       window.removeEventListener("beforeinput", inputHandler, true);
-    });
+    };
   });
 }

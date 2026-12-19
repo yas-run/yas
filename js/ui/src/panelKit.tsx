@@ -13,7 +13,7 @@
  * these stay pure and the caller keeps one source of truth for both.
  */
 
-import type { JSX } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { createSignal, Show } from "solid-js";
 import type { Theme, UIScale } from "./theme";
 import { ui } from "./theme";

@@ -14,14 +14,7 @@
  */
 
 import { TapArea, TapButton } from "../TapButton";
-import {
-  createEffect,
-  createMemo,
-  createSignal,
-  For,
-  onCleanup,
-  Show,
-} from "solid-js";
+import { createMemo, createSignal, For, Show, createEffect } from "solid-js";
 import type { Theme, UIScale } from "../theme";
 import { scrollbarStyle } from "../theme";
 import type { IdeSession } from "./session";
@@ -83,10 +76,10 @@ export function BranchesPanel(props: {
   // The worktree list is a request that costs the server a repository open
   // per worktree, so it only runs while this panel is mounted. The dock
   // unmounts a collapsed section, which is what makes folding free.
-  createEffect(() => {
-    const release = props.session?.ensureWorktrees();
-    if (release) onCleanup(release);
-  });
+  createEffect(
+    () => props.session,
+    (session) => session?.ensureWorktrees(),
+  );
 
   const [showRemotes, setShowRemotes] = createSignal(false);
   const [showTags, setShowTags] = createSignal(false);
@@ -361,7 +354,7 @@ export function BranchesPanel(props: {
         // which way the ▸/▾ is pointing to anything that cannot see it.
         role="button"
         tabindex={0}
-        aria-expanded={open()}
+        aria-expanded={open() ? "true" : "false"}
         onClick={toggle}
         onKeyDown={onActivateKey(toggle)}
         style={{

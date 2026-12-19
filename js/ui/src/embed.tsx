@@ -7,7 +7,7 @@
  * shares and custom connection lists mount Workspace directly.
  */
 
-import { render } from "solid-js/web";
+import { render } from "@solidjs/web";
 import type { YasTransport, YasWasmModule } from "@yas-run/core";
 import { Workspace } from "./Workspace";
 import { ConnectedWorkspace } from "./ConnectedWorkspace";

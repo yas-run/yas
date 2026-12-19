@@ -1,6 +1,6 @@
 import { PALETTES } from "@yas-run/core";
-import { createSignal, type ComponentProps } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { type ComponentProps, render } from "@solidjs/web";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NetSampleRing, RenderSampleRing } from "../createMetrics";
 import { StatusBar } from "../StatusBar";
@@ -103,18 +103,21 @@ describe("status-bar icon spacing", () => {
     const { setTouch } = mount(size, false);
     expectSpacing(size, false);
     setTouch(true);
+    flush();
     expectSpacing(size, true);
   });
 
   it("tracks font-size changes without scaling the padding for touch", () => {
     const { setSize } = mount(14, true);
     setSize(24);
+    flush();
     expectSpacing(24, true);
   });
 
   it("dismisses the connection popover on an outside iPad touchstart", () => {
     mount(14, true);
     document.querySelector<HTMLButtonElement>('[role="status"]')!.click();
+    flush();
     expect(
       document.querySelector("[data-yas-connection-status-popover]"),
     ).not.toBeNull();
@@ -124,6 +127,7 @@ describe("status-bar icon spacing", () => {
       value: [{ identifier: 1, clientX: 10, clientY: 10 }],
     });
     document.body.dispatchEvent(touch);
+    flush();
 
     expect(
       document.querySelector("[data-yas-connection-status-popover]"),

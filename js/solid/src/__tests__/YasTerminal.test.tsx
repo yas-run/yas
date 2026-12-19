@@ -1,5 +1,8 @@
 import { cleanup, render } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createSignal, flush, Show } from "solid-js";
+import { createYasWorkspaceConnection } from "../hooks/createYasWorkspaceConnection";
+import { createYasWorkspaceState } from "../hooks/createYasWorkspace";
 import { YasTerminal } from "../YasTerminal";
 import { YasWorkspace } from "@yas-run/core";
 import { YasWorkspaceProvider } from "../YasContext";
@@ -123,6 +126,56 @@ describe("YasTerminal", () => {
     vi.unstubAllGlobals();
   });
 
+  it("publishes connection changes to an already mounted workspace", () => {
+    const workspace = new YasWorkspace({ wasm });
+    const [connected, setConnected] = createSignal(false);
+    function Connection() {
+      createYasWorkspaceConnection(workspace, "c1", new MockYasTransport());
+      return null;
+    }
+    const { container, unmount } = render(() => {
+      const snapshot = createYasWorkspaceState(workspace);
+      return (
+        <>
+          <Show when={connected()}>
+            <Connection />
+          </Show>
+          <span>{snapshot().connections.length}</span>
+        </>
+      );
+    });
+    try {
+      expect(container.textContent).toBe("0");
+      setConnected(true);
+      flush();
+      expect(container.textContent).toBe("1");
+      setConnected(false);
+      flush();
+      expect(container.textContent).toBe("0");
+    } finally {
+      unmount();
+      workspace.dispose();
+    }
+  });
+
+  it("forwards the committed props without reattaching the surface", () => {
+    const { workspace } = setup();
+    const [size, setSize] = createSignal(13);
+    const { unmount } = render(() => (
+      <YasWorkspaceProvider workspace={workspace} fontSize={size()}>
+        <YasTerminal sessionId={null} />
+      </YasWorkspaceProvider>
+    ));
+    mockSetFontSize.mockClear();
+    setSize(14);
+    setSize(16);
+    flush();
+    expect(mockSetFontSize.mock.calls).toEqual([[16]]);
+    expect(mockAttach).toHaveBeenCalledTimes(1);
+    unmount();
+    workspace.dispose();
+  });
+
   it("renders with null sessionId without crashing", () => {
     const { workspace } = setup();
     render(() => (
@@ -141,6 +194,29 @@ describe("YasTerminal", () => {
     ));
     expect(mockAttach).toHaveBeenCalledTimes(1);
     expect(mockSetWorkspace).toHaveBeenCalledWith(workspace);
+  });
+
+  it("clears a reactive surface ref when the terminal leaves the layout", () => {
+    const { workspace } = setup();
+    const [visible, setVisible] = createSignal(true);
+    const [attached, setAttached] = createSignal(false);
+    const { unmount } = render(() => (
+      <YasWorkspaceProvider workspace={workspace}>
+        <Show when={visible()}>
+          <YasTerminal
+            sessionId={null}
+            surfaceRef={(surface) => setAttached(surface !== null)}
+          />
+        </Show>
+      </YasWorkspaceProvider>
+    ));
+    expect(attached()).toBe(true);
+    setVisible(false);
+    flush();
+    expect(attached()).toBe(false);
+    expect(mockDispose).toHaveBeenCalledTimes(1);
+    unmount();
+    workspace.dispose();
   });
 
   it("disposes surface on unmount", () => {

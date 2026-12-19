@@ -1,4 +1,4 @@
-import { createRoot, createSignal } from "solid-js";
+import { flush, createRoot, createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   YAS_FONT_FAMILY_MONOSPACE,
@@ -277,10 +277,12 @@ describe("createFontLoader FONT protocol", () => {
       await vi.waitFor(() => expect(saveFontFace).toHaveBeenCalledOnce());
       expect(loader.fontLoading()).toBe(true);
       commit();
+      flush();
       await vi.waitFor(() => expect(loader.fontLoading()).toBe(false));
       dispose();
 
       mount(reloaded.connection);
+      flush();
       await vi.waitFor(() => expect(loader.fontLoading()).toBe(false));
       expect(reloaded.describeFont).toHaveBeenCalledOnce();
       expect(reloaded.fetchFont).not.toHaveBeenCalled();
@@ -305,6 +307,7 @@ describe("createFontLoader FONT protocol", () => {
       );
     });
     try {
+      flush();
       await vi.waitFor(() => expect(loader.fontLoading()).toBe(false));
       expect(remote.fetchFont).toHaveBeenCalledTimes(2);
       expect(added).toHaveLength(2);
@@ -327,6 +330,7 @@ describe("createFontLoader FONT protocol", () => {
       );
     });
 
+    flush();
     await vi.waitFor(() => expect(loader.fontLoading()).toBe(false));
     expect(remote.describeFont).toHaveBeenCalledWith("Test Mono");
     expect(remote.fetchFont).toHaveBeenCalledTimes(2);
@@ -387,6 +391,7 @@ describe("createFontLoader FONT protocol", () => {
     await vi.waitFor(() =>
       expect(missing.describeFont).toHaveBeenCalledWith("Test Mono"),
     );
+    flush();
     await vi.waitFor(() => expect(loader.fontLoading()).toBe(false));
 
     expect(added).toHaveLength(1);
@@ -411,6 +416,7 @@ describe("createFontLoader FONT protocol", () => {
     });
 
     try {
+      flush();
       await vi.waitFor(() => expect(loader.fontLoading()).toBe(false));
       const selectedFaces = [...added];
       expect(selectedFaces).toHaveLength(2);
@@ -421,6 +427,7 @@ describe("createFontLoader FONT protocol", () => {
         { key: "home:2", connected: true, connection: null },
       ]) {
         setActive(next);
+        flush();
         await vi.waitFor(() => expect(loader.fontLoading()).toBe(false));
         expect(loader.resolvedFont()).toBe("Test Mono");
         expect(loader.advanceRatio()).toBe(0.6);
@@ -428,6 +435,7 @@ describe("createFontLoader FONT protocol", () => {
       }
 
       setActive(source("home:2", remote.connection));
+      flush();
       await vi.waitFor(() => expect(loader.fontLoading()).toBe(false));
       expect(loader.resolvedFont()).toBe("Test Mono");
       expect(loader.advanceRatio()).toBe(0.6);
@@ -458,6 +466,7 @@ describe("createFontLoader FONT protocol", () => {
       );
     });
 
+    flush();
     await vi.waitFor(() => expect(loader.fontLoading()).toBe(false));
     expect(loadFontFace).not.toHaveBeenCalled();
     expect(saveFontFace).not.toHaveBeenCalled();
@@ -481,6 +490,7 @@ describe("createFontLoader FONT protocol", () => {
       );
     });
 
+    flush();
     await vi.waitFor(() => expect(loader.fontLoading()).toBe(false));
     expect(fetch).not.toHaveBeenCalled();
     expect(loader.advanceRatio()).toBeUndefined();

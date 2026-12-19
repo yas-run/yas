@@ -1,6 +1,7 @@
 /** A web pane: an iframe onto something the server can reach, served through the preview service worker (docs/design/net.md). */
 
-import { createEffect, createSignal, onCleanup, type JSX } from "solid-js";
+import { createSignal, onCleanup, createEffect, onSettled } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import {
   parsePlainLocation,
   previewIframeUrl,
@@ -125,74 +126,76 @@ export function WebPane(props: WebPaneProps): JSX.Element {
     props.onNavigate?.(next);
   };
 
-  createEffect(() => {
-    // Re-point the frame when the target changes, and re-publish the handle: a new URL is a new pane as far as the status bar is concerned.
-    const url = src();
+  // Re-point the frame when the target changes.
+  createEffect(src, (url) => {
     if (frame && frame.src !== new URL(url, location.href).href) {
       setState((s) => ({ ...s, loading: true }));
       frame.src = url;
     }
   });
 
-  createEffect(() => {
-    if (!frame) return;
-    const handle: WebPaneHandle = {
-      state,
-      back: () => {
-        try {
-          frame?.contentWindow?.history.back();
-        } catch {
-          // Nothing to do; the strip's buttons are advisory.
-        }
-      },
-      forward: () => {
-        try {
-          frame?.contentWindow?.history.forward();
-        } catch {
-          // As above.
-        }
-      },
-      reload: () => {
-        if (!frame) return;
-        setState((s) => ({ ...s, loading: true }));
-        // Not the frame's own `location.reload()`: that re-requests whatever
-        // URL it is currently on, and once the app has navigated to a clean
-        // path that request arrives as a new client with no binding and no
-        // referrer to adopt from — landing on the lost-target document. Point
-        // it at a URL that names the target and the current path, so a reload
-        // always resolves. `about:blank` first because assigning an identical
-        // src is not a navigation.
-        const path = state().path || "/";
-        let next: string;
-        try {
-          next = frameUrlFor(path);
-        } catch {
-          next = src();
-        }
-        frame.src = "about:blank";
-        const target = frame;
-        requestAnimationFrame(() => {
-          target.src = next;
-        });
-      },
-      go: (path: string) => {
-        if (!frame) return;
-        setState((s) => ({ ...s, loading: true }));
-        try {
-          frame.contentWindow!.location.assign(path);
-        } catch {
-          frame.src = frameUrlFor(path);
-        }
-      },
-    };
-    props.onHandle?.(handle);
-  });
+  createEffect(
+    () => props.onHandle,
+    (publish) => {
+      if (!frame) return;
+      const handle: WebPaneHandle = {
+        state,
+        back: () => {
+          try {
+            frame?.contentWindow?.history.back();
+          } catch {
+            // Nothing to do; the strip's buttons are advisory.
+          }
+        },
+        forward: () => {
+          try {
+            frame?.contentWindow?.history.forward();
+          } catch {
+            // As above.
+          }
+        },
+        reload: () => {
+          if (!frame) return;
+          setState((s) => ({ ...s, loading: true }));
+          // Not the frame's own `location.reload()`: that re-requests whatever
+          // URL it is currently on, and once the app has navigated to a clean
+          // path that request arrives as a new client with no binding and no
+          // referrer to adopt from — landing on the lost-target document. Point
+          // it at a URL that names the target and the current path, so a reload
+          // always resolves. `about:blank` first because assigning an identical
+          // src is not a navigation.
+          const path = state().path || "/";
+          let next: string;
+          try {
+            next = frameUrlFor(path);
+          } catch {
+            next = src();
+          }
+          frame.src = "about:blank";
+          const target = frame;
+          requestAnimationFrame(() => {
+            target.src = next;
+          });
+        },
+        go: (path: string) => {
+          if (!frame) return;
+          setState((s) => ({ ...s, loading: true }));
+          try {
+            frame.contentWindow!.location.assign(path);
+          } catch {
+            frame.src = frameUrlFor(path);
+          }
+        },
+      };
+      publish?.(handle);
+    },
+  );
 
-  createEffect(() => {
+  onSettled(() => {
     if (!frame) return;
     // Poll for in-app navigation: pushState fires no event the parent can see, and `hashchange`/`load` miss it.
     const timer = setInterval(sample, 1000);
-    onCleanup(() => clearInterval(timer));
+    return () => clearInterval(timer);
   });
 
   /** The document the listeners below are on, so a reload can take them off

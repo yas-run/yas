@@ -1,13 +1,6 @@
 import { TapButton } from "./TapButton";
-import {
-  createEffect,
-  createSignal,
-  onCleanup,
-  onMount,
-  Show,
-  For,
-  type JSX,
-} from "solid-js";
+import { createSignal, onSettled, Show, For, createEffect } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import {
   CODEC_SUPPORT_AV1,
   CODEC_SUPPORT_AV1_444,
@@ -166,7 +159,7 @@ const PREVIEW_FPS = 15;
 function CameraPreview(props: { track: MediaStreamTrack; theme: Theme }) {
   let canvas!: HTMLCanvasElement;
 
-  onMount(() => {
+  onSettled(() => {
     // Its own element, not the encoder's: a camera track renders in as many
     // elements as ask (verified on device), and reaching into the capture to
     // share one buys nothing here.
@@ -222,11 +215,11 @@ function CameraPreview(props: { track: MediaStreamTrack; theme: Theme }) {
     };
 
     const timer = setInterval(paint, Math.round(1000 / PREVIEW_FPS));
-    onCleanup(() => {
+    return () => {
       clearInterval(timer);
       video.pause();
       video.srcObject = null;
-    });
+    };
   });
 
   return (
@@ -281,6 +274,18 @@ function DeviceRow(props: {
       ? props.selected
       : "";
 
+  let picker!: HTMLSelectElement;
+  // Reapply when enumerateDevices replaces the options even if the device
+  // selection itself is unchanged. The effect runs after DOM reconciliation.
+  createEffect(
+    () => {
+      void props.devices;
+      return effective();
+    },
+    (selected) => {
+      picker.value = selected;
+    },
+  );
   return (
     <div
       style={{
@@ -311,7 +316,7 @@ function DeviceRow(props: {
             >
               <TapButton
                 type="button"
-                aria-pressed={!props.sharing}
+                aria-pressed={!props.sharing ? "true" : "false"}
                 disabled={blocked()}
                 onClick={() => props.sharing && toggle()()}
                 style={chip(!props.sharing, blocked())}
@@ -320,7 +325,7 @@ function DeviceRow(props: {
               </TapButton>
               <TapButton
                 type="button"
-                aria-pressed={Boolean(props.sharing)}
+                aria-pressed={Boolean(props.sharing) ? "true" : "false"}
                 disabled={blocked()}
                 onClick={() => !props.sharing && toggle()()}
                 style={chip(Boolean(props.sharing), blocked())}
@@ -332,21 +337,7 @@ function DeviceRow(props: {
         </Show>
       </div>
       <select
-        // Re-applied whenever the option list is rebuilt, not just when the
-        // choice changes: `enumerateDevices` hands back new objects every
-        // call, so `For` discards every `option` and builds fresh ones — and
-        // a `value` binding that only tracks the choice never re-runs, leaving
-        // the select on its first option. That is a picker that forgets what
-        // you told it every time a device is shared.
-        ref={(element) => {
-          createEffect(() => {
-            // Read explicitly, not just through `effective()`: this effect is
-            // only correct while it depends on the list, and a later short
-            // circuit in there would silently stop tracking it.
-            void props.devices;
-            element.value = effective();
-          });
-        }}
+        ref={picker}
         aria-label={props.label}
         onChange={(event) => props.onSelect(event.currentTarget.value)}
         style={{
@@ -603,7 +594,7 @@ export function MediaOverlay(props: {
     <section style={cardStyle()}>
       <TapButton
         type="button"
-        aria-expanded={p.open}
+        aria-expanded={p.open ? "true" : "false"}
         onClick={p.onToggle}
         style={{
           ...ui.btn,
@@ -639,7 +630,7 @@ export function MediaOverlay(props: {
     <div style={stackStyle()}>
       <TapButton
         type="button"
-        aria-expanded={p.open}
+        aria-expanded={p.open ? "true" : "false"}
         disabled={p.disabled}
         onClick={p.onToggle}
         style={{
@@ -718,7 +709,7 @@ export function MediaOverlay(props: {
           return (
             <TapButton
               type="button"
-              aria-pressed={option.active}
+              aria-pressed={option.active ? "true" : "false"}
               disabled={off()}
               title={option.title}
               onClick={option.onSelect}
@@ -803,7 +794,7 @@ export function MediaOverlay(props: {
       <div style={{ display: "flex" }} role="group" aria-label={p.label}>
         <TapButton
           type="button"
-          aria-pressed={!p.value}
+          aria-pressed={!p.value ? "true" : "false"}
           disabled={p.disabled}
           title={p.title}
           onClick={() => p.onChange(false)}
@@ -813,7 +804,7 @@ export function MediaOverlay(props: {
         </TapButton>
         <TapButton
           type="button"
-          aria-pressed={p.value}
+          aria-pressed={p.value ? "true" : "false"}
           disabled={p.disabled}
           title={p.title}
           onClick={() => p.onChange(true)}
@@ -1003,7 +994,7 @@ export function MediaOverlay(props: {
     <div style={rowStyle()}>
       <TapButton
         type="button"
-        aria-pressed={receiveEnabled(p.bit)}
+        aria-pressed={receiveEnabled(p.bit) ? "true" : "false"}
         disabled={!receiveSelectable(p.bit)}
         title={receiveReason(p.bit)}
         onClick={() => toggleReceive(p.bit, p.chromaBit)}
@@ -1019,7 +1010,7 @@ export function MediaOverlay(props: {
       </span>
       <TapButton
         type="button"
-        aria-pressed={receiveEnabled(p.chromaBit)}
+        aria-pressed={receiveEnabled(p.chromaBit) ? "true" : "false"}
         disabled={!receiveSelectable(p.chromaBit, p.bit)}
         title={receiveReason(p.chromaBit, p.bit, p.label)}
         onClick={() => toggleReceive(p.chromaBit)}

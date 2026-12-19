@@ -26,7 +26,7 @@
  */
 
 import { TapButton } from "./TapButton";
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createSignal, For, Show, createEffect } from "solid-js";
 import type {
   YasWorkspace,
   ConnectionId,
@@ -119,13 +119,17 @@ export function ConnectionXdgDesktop(props: {
   // Keep the entire installed shelf warm. The page-lifetime catalogue does
   // this before Manage opens; this effect also covers a standalone panel and
   // catalogue updates.
-  createEffect(() => {
-    if (!handle()) return;
-    requestApplicationIcons(
-      props.connectionId,
-      catalog().map((entry) => entry.id),
-    );
-  });
+  createEffect(
+    () =>
+      handle() && {
+        connectionId: props.connectionId,
+        ids: catalog().map((entry) => entry.id),
+      },
+    (catalogue) => {
+      if (catalogue)
+        requestApplicationIcons(catalogue.connectionId, catalogue.ids);
+    },
+  );
 
   return (
     <Show when={handle()}>

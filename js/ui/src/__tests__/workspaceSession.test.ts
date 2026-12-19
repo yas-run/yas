@@ -1,4 +1,4 @@
-import { createRoot } from "solid-js";
+import { flush, createRoot } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WORKSPACE_SESSION_STORAGE_KEY } from "../workspaceSessionUrl";
 import type {
@@ -416,8 +416,10 @@ describe("workspace controller", () => {
     expect(controller.managerOpen()).toBe(false);
     expect(controller.error()).toBe("home KV unavailable");
     controller.openManager();
+    flush();
     expect(controller.managerOpen()).toBe(true);
     controller.closeManager();
+    flush();
     expect(controller.managerOpen()).toBe(false);
 
     await controller.retry();
@@ -520,10 +522,12 @@ describe("workspace controller", () => {
     store.storeStatus = "loading";
     store.storeError = new Error("watch disconnected");
     store.publish();
+    flush();
     expect(controller.error()).toBe("watch disconnected");
     store.storeStatus = "ready";
     store.storeError = new Error("1 workspace record quarantined");
     store.publish();
+    flush();
     expect(controller.error()).toBeNull();
     dispose();
   });
@@ -1268,6 +1272,7 @@ describe("workspace controller", () => {
     oldBinding.finishRestoring();
     expect(controller.restoring()).toBe(true);
     controller.binding()!.finishRestoring();
+    flush();
     expect(controller.restoring()).toBe(false);
     dispose();
   });

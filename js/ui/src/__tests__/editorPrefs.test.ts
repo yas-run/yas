@@ -1,3 +1,4 @@
+import { flush } from "solid-js";
 import { afterEach, describe, expect, it } from "vitest";
 import { EDITOR_WRAP_KEY, writeStorage } from "../storage";
 import { lineWrap, setLineWrap } from "../ide/editorPrefs";
@@ -12,6 +13,7 @@ describe("shared editor preferences", () => {
     setLineWrap(true);
 
     writeStorage(EDITOR_WRAP_KEY, "0");
+    flush();
 
     expect(lineWrap()).toBe(false);
   });

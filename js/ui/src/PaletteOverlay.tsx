@@ -1,5 +1,5 @@
 import { TapButton } from "./TapButton";
-import { createSignal, createEffect, onMount, For } from "solid-js";
+import { createSignal, onSettled, For, createEffect, untrack } from "solid-js";
 import { PALETTES } from "@yas-run/core";
 import type { TerminalPalette } from "@yas-run/core";
 import { scrollbarStyle, themeFor, ui, uiScale } from "./theme";
@@ -15,11 +15,11 @@ export function PaletteOverlay(props: {
   onPreview: (p: TerminalPalette) => void;
   onClose: () => void;
 }) {
-  const original = props.current;
+  const original = untrack(() => props.current);
   // Previewing repaints the panel with the highlighted palette, so the chrome
   // has to follow it — a theme pinned to `original` renders light-on-light.
   const theme = () => themeFor(props.current);
-  const scale = uiScale(props.fontSize);
+  const scale = untrack(() => uiScale(props.fontSize));
   const [tone, setTone] = createSignal<PaletteTone>(
     original.dark ? "dark" : "light",
   );
@@ -64,30 +64,26 @@ export function PaletteOverlay(props: {
     props.onPreview(palette);
   };
 
-  onMount(() => {
+  onSettled(() => {
     inputRef?.focus();
   });
 
   // Scroll selected item into view
-  createEffect(() => {
-    const idx = selectedIdx();
-    const f = filtered();
-    void f.length; // track filtered
-    const el = listRef?.children[idx] as HTMLElement | undefined;
-    el?.scrollIntoView({ block: "nearest" });
-  });
+  createEffect(
+    () => [selectedIdx(), filtered()] as const,
+    ([idx]) => {
+      const el = listRef?.children[idx] as HTMLElement | undefined;
+      el?.scrollIntoView({ block: "nearest" });
+    },
+  );
 
   // Reset selection when filter or tone changes
-  createEffect(() => {
-    const initIdx = toneInitialIdx();
-    if (showAllPalettes() && initIdx >= 0) {
-      setSelectedIdx(initIdx);
-    } else if (filtered().length > 0) {
-      setSelectedIdx(0);
-    } else {
-      setSelectedIdx(-1);
-    }
-  });
+  createEffect(
+    () => [toneInitialIdx(), showAllPalettes(), filtered()] as const,
+    ([initIdx, all, items]) => {
+      setSelectedIdx(all && initIdx >= 0 ? initIdx : items.length ? 0 : -1);
+    },
+  );
 
   const handleKeyDown = (e: KeyboardEvent) => {
     const f = filtered();
@@ -164,7 +160,7 @@ export function PaletteOverlay(props: {
                 <TapButton
                   type="button"
                   role="tab"
-                  aria-selected={active()}
+                  aria-selected={active() ? "true" : "false"}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => {
                     setTone(option.id);

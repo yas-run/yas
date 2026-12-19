@@ -1,4 +1,5 @@
-import { createContext, useContext, type JSX } from "solid-js";
+import { createContext, useContext } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import type { YasWorkspace, TerminalPalette } from "@yas-run/core";
 
 export interface YasContextValue {
@@ -22,7 +23,7 @@ export interface YasProviderProps extends YasContextValue {
 
 export function YasWorkspaceProvider(props: YasProviderProps) {
   return (
-    <YasContext.Provider
+    <YasContext
       value={{
         get workspace() {
           return props.workspace;
@@ -45,7 +46,7 @@ export function YasWorkspaceProvider(props: YasProviderProps) {
       }}
     >
       {props.children}
-    </YasContext.Provider>
+    </YasContext>
   );
 }
 

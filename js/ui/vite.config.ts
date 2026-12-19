@@ -1,7 +1,7 @@
 import { defineConfig, type Plugin } from "vite";
 import { dropWasmUrlFallback } from "../vite-wasm-fallback.mts";
 import { lezer } from "@lezer/generator/rollup";
-import solid from "vite-plugin-solid";
+import solid from "@solidjs/vite-plugin";
 import { viteSingleFile } from "vite-plugin-singlefile";
 import { readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { resolve, join } from "node:path";
@@ -30,7 +30,7 @@ const SW_DEV_ENTRY = "/src/sw/index.ts";
 export default defineConfig({
   base: "/",
   plugins: [
-    solid({ hot: false }),
+    solid({ refresh: false }),
     // Compiles src/ide/nix/syntax.grammar to a Lezer parser at build time.
     // The grammar is vendored (and patched — see its header) because the
     // only published Nix grammar mis-parses formatted Nix.
@@ -211,7 +211,7 @@ export default bin.buffer;
         "../../crates/browser/pkg/yas_browser.js",
       ),
     },
-    dedupe: ["solid-js"],
+    dedupe: ["solid-js", "@solidjs/web"],
   },
   server: {
     hmr: false,

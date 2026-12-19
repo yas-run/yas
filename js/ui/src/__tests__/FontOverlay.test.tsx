@@ -1,6 +1,6 @@
 import { PALETTES } from "@yas-run/core";
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FontOverlay } from "../FontOverlay";
 import { t } from "../i18n";
@@ -95,10 +95,13 @@ describe("Font panel touch selection", () => {
     ({ fonts }) => {
       const { preview, select, setServerFonts } = mount();
       secondFont().click();
+      flush();
       expect(preview).toHaveBeenLastCalledWith("Second Mono", 14, 1);
 
       setServerFonts([]);
+      flush();
       setServerFonts(fonts);
+      flush();
       const selected = document.querySelector('ul button[aria-pressed="true"]');
       expect(selected?.textContent ?? null).toBe(
         fonts.includes("Second Mono") ? "Second Mono" : null,
@@ -116,13 +119,16 @@ describe("Font panel touch selection", () => {
   it("applies a typed family after replacing a list selection", () => {
     const { select, setServerFonts } = mount();
     secondFont().click();
+    flush();
     const input = document.querySelector<HTMLInputElement>(
       'input[name="yas-font-search"]',
     )!;
     input.value = "Custom Mono";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     setServerFonts([]);
+    flush();
     setServerFonts(["First Mono", "Second Mono", "Custom Mono"]);
+    flush();
 
     document
       .querySelector("form")!
@@ -139,6 +145,7 @@ describe("Font panel touch selection", () => {
       const focused = document.activeElement;
       touch(font, "touchstart");
       touch(font, "touchend");
+      flush();
       font.dispatchEvent(
         new MouseEvent("click", {
           bubbles: true,
@@ -159,6 +166,7 @@ describe("Font panel touch selection", () => {
       )!;
       touch(apply, "touchstart");
       touch(apply, "touchend");
+      flush();
       expect(select).toHaveBeenCalledExactlyOnceWith(stack, 14, 1);
     },
   );
@@ -175,6 +183,7 @@ describe("Font panel touch selection", () => {
     expect(touch(font, "touchstart").defaultPrevented).toBe(false);
     expect(touch(font, "touchmove", 60).defaultPrevented).toBe(false);
     touch(font, "touchend");
+    flush();
     expect(preview).not.toHaveBeenCalled();
     expect(select).not.toHaveBeenCalled();
   });

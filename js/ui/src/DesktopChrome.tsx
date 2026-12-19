@@ -1,17 +1,16 @@
 import { TapButton } from "./TapButton";
 import {
   For,
-  Index,
   Show,
-  createEffect,
   createMemo,
   createSignal,
   onCleanup,
-  onMount,
+  onSettled,
   type Accessor,
-  type JSX,
+  createTrackedEffect,
+  createEffect,
 } from "solid-js";
-import { Portal } from "solid-js/web";
+import { type JSX, Portal } from "@solidjs/web";
 import {
   YAS_TERMINAL_NOTIFICATION_ACTIVATE,
   YAS_TERMINAL_NOTIFICATION_DISMISS,
@@ -196,11 +195,11 @@ function Popup(props: {
       ),
     );
   };
-  onMount(() => {
+  onSettled(() => {
     reposition();
     // Rotating a phone changes both the anchor and the width available.
     window.addEventListener("resize", reposition);
-    onCleanup(() => window.removeEventListener("resize", reposition));
+    return () => window.removeEventListener("resize", reposition);
   });
   return (
     <div
@@ -274,7 +273,7 @@ function MprisChrome(props: {
         compareResourceId(a.player.playerId, b.player.playerId),
     );
   });
-  createEffect(() => {
+  createTrackedEffect(() => {
     const live = new Set<string>();
     let changed = false;
     for (const entry of players()) {
@@ -324,7 +323,7 @@ function MprisChrome(props: {
   });
 
   const mprisSubscriptions = new Set<MprisSubscriptionTarget>();
-  createEffect(() => {
+  createTrackedEffect(() => {
     const stores = props.connections
       .filter((snapshot) => snapshot.supportsDesktopMedia)
       .map((snapshot) => props.workspace.getConnection(snapshot.id)?.mprisStore)
@@ -378,11 +377,14 @@ function MprisChrome(props: {
   const anyPlaying = createMemo(() =>
     players().some((entry) => entry.player.playbackStatus === "playing"),
   );
-  createEffect(() => {
-    if (!open() || !anyPlaying()) return;
-    const timer = setInterval(() => setTick((value) => value + 1), 250);
-    onCleanup(() => clearInterval(timer));
-  });
+  createEffect(
+    () => open() && anyPlaying(),
+    (playing) => {
+      if (!playing) return;
+      const timer = setInterval(() => setTick((value) => value + 1), 250);
+      return () => clearInterval(timer);
+    },
+  );
 
   // WebKit picks Now Playing artwork out of the array by `sizes` and shows
   // nothing when no entry declares one, so a cover without it reaches iPadOS as
@@ -500,7 +502,7 @@ function MprisChrome(props: {
   // owns teardown; clearing between snapshots makes iPad Now Playing blink.
   onCleanup(clearMediaSession);
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     const entry = mediaSessionActive();
     if (!session) return;
     if (!entry) {
@@ -692,7 +694,7 @@ function MprisChrome(props: {
               onClick={togglePopup}
               title={t("desktop.mediaPlayers")}
               aria-haspopup="menu"
-              aria-expanded={open()}
+              aria-expanded={open() ? "true" : "false"}
               style={{
                 ...ui.btn,
                 "max-width": "14em",
@@ -712,7 +714,7 @@ function MprisChrome(props: {
               title={t("desktop.mediaPlayers")}
               aria-label={t("desktop.mediaPlayers")}
               aria-haspopup="menu"
-              aria-expanded={open()}
+              aria-expanded={open() ? "true" : "false"}
               style={{
                 ...ui.btn,
                 "font-size": `${props.scale.md}px`,
@@ -742,7 +744,7 @@ function MprisChrome(props: {
                   </div>
                 )}
               </Show>
-              <Index each={players()}>
+              <For keyed={false} each={players()}>
                 {(entry) => {
                   const art = () => artworkUrl(entry().player.artwork);
                   // Keep the row alive across metadata updates. Replacing its
@@ -918,7 +920,7 @@ function MprisChrome(props: {
                     </article>
                   );
                 }}
-              </Index>
+              </For>
             </Popup>
           </Show>
         </span>
@@ -959,14 +961,11 @@ function PortalChrome(props: {
     }
     return entries;
   });
-  const active = createMemo<PortalEntry | undefined>(
-    () => requests()[0],
-    undefined,
-    { equals: samePortalPresentationEntry },
-  );
+  const active = createMemo<PortalEntry | undefined>(() => requests()[0], {
+    equals: samePortalPresentationEntry,
+  });
 
-  createEffect(() => {
-    const entry = active();
+  createEffect(active, (entry) => {
     if (!entry) return;
     setSelected(new Set<bigint>());
     setChoiceValues(
@@ -981,9 +980,9 @@ function PortalChrome(props: {
     );
     restoreFocus = document.activeElement;
     queueMicrotask(() => dialog?.focus());
-    onCleanup(() => {
+    return () => {
       if (restoreFocus instanceof HTMLElement) restoreFocus.focus();
-    });
+    };
   });
 
   const reply = (entry: PortalEntry, decision: "deny" | "grant") => {
@@ -1024,7 +1023,7 @@ function PortalChrome(props: {
               role="dialog"
               aria-modal="true"
               aria-labelledby="yas-portal-title"
-              tabIndex={-1}
+              tabindex={-1}
               onKeyDown={(event) => {
                 if (event.key === "Escape") {
                   event.preventDefault();
@@ -1459,6 +1458,8 @@ function MenuNodes(props: {
                 aria-checked={
                   node.flags & (MENU_NODE_RADIO | MENU_NODE_CHECKMARK)
                     ? checked()
+                      ? "true"
+                      : "false"
                     : undefined
                 }
                 aria-haspopup={submenu() ? "menu" : undefined}
@@ -1592,8 +1593,7 @@ export function DesktopChrome(props: {
   // detach the finger's target or discard TapButton's gesture tracking.
   const currentTrayEntry = (key: string) =>
     createMemo<TrayEntry>(
-      (previous) => trayByKey().get(key) ?? previous,
-      trayByKey().get(key)!,
+      (previous = trayByKey().get(key)!) => trayByKey().get(key) ?? previous,
     );
   const overflowTray = createMemo(() => {
     const shown = new Set(
@@ -1759,7 +1759,7 @@ export function DesktopChrome(props: {
   let seen = new Map<string, NotificationEntry | null>();
   const pendingDelivery = new WeakSet<NotificationEntry>();
   const emptyImage = { width: 0, height: 0, png: new Uint8Array() };
-  createEffect(() => {
+  createTrackedEffect(() => {
     const next = new Map<string, NotificationEntry | null>();
     const entries: NotificationEntry[] = [];
     for (const snapshot of props.connections) {
@@ -1845,7 +1845,7 @@ export function DesktopChrome(props: {
     );
   });
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     const cleanups: (() => void)[] = [];
     for (const snapshot of props.connections) {
       const connection = props.workspace.getConnection(snapshot.id);
@@ -1887,10 +1887,10 @@ export function DesktopChrome(props: {
         }),
       );
     }
-    onCleanup(() => cleanups.forEach((cleanup) => cleanup()));
+    return () => cleanups.forEach((cleanup) => cleanup());
   });
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     const active = new Set(
       notifications().map(
         (entry) =>
@@ -1951,7 +1951,7 @@ export function DesktopChrome(props: {
     }
   };
 
-  onMount(() => {
+  onSettled(() => {
     const pressStart = (event: PointerEvent | TouchEvent) => {
       if (root && !root.contains(event.target as Node)) {
         setBellOpen(false);
@@ -1995,13 +1995,13 @@ export function DesktopChrome(props: {
     document.addEventListener("touchstart", pressStart, true);
     document.addEventListener("keydown", key, true);
     navigator.serviceWorker?.addEventListener("message", worker);
-    onCleanup(() => {
+    return () => {
       document.removeEventListener("pointerdown", pressStart, true);
       document.removeEventListener("touchstart", pressStart, true);
       document.removeEventListener("keydown", key, true);
       navigator.serviceWorker?.removeEventListener("message", worker);
       toastTimers.forEach(clearTimeout);
-    });
+    };
   });
 
   const trayButton = (entry: Accessor<TrayEntry>): JSX.Element => {
@@ -2104,7 +2104,7 @@ export function DesktopChrome(props: {
           <img
             src={icon()}
             alt=""
-            draggable={false}
+            draggable="false"
             style={{
               // Percentage dimensions follow the wider hit area and can
               // make the image's intrinsic grid size overflow the bar.
@@ -2171,7 +2171,7 @@ export function DesktopChrome(props: {
           title={t("desktop.trayOverflow")}
           aria-label={t("desktop.trayOverflow")}
           aria-haspopup="menu"
-          aria-expanded={trayOpen()}
+          aria-expanded={trayOpen() ? "true" : "false"}
           style={{ ...ui.btn, "font-size": `${props.scale.md}px` }}
         >
           ◉{overflowTray().length}
@@ -2230,7 +2230,7 @@ export function DesktopChrome(props: {
           title={t("desktop.notifications")}
           aria-label={t("desktop.notifications")}
           aria-haspopup="menu"
-          aria-expanded={bellOpen()}
+          aria-expanded={bellOpen() ? "true" : "false"}
           style={{ ...ui.btn, "font-size": `${props.scale.md}px` }}
         >
           ♢

@@ -1,4 +1,4 @@
-import { createSignal, createEffect, onCleanup, onMount } from "solid-js";
+import { createSignal, onSettled, createEffect } from "solid-js";
 import type { YasTransport, YasTransportMessage } from "@yas-run/core";
 
 export interface Metrics {
@@ -185,21 +185,20 @@ export function createMetrics(
   };
 
   // Re-register transport listeners whenever the transport list changes.
-  createEffect(() => {
-    const current = transports();
+  createEffect(transports, (current) => {
     for (const t of current) {
       t.addEventListener("message", onMessage);
       countSends(t);
     }
-    onCleanup(() => {
+    return () => {
       for (const t of current) {
         t.removeEventListener("message", onMessage);
         stopCountingSends(t);
       }
-    });
+    };
   });
 
-  onMount(() => {
+  onSettled(() => {
     const timer = setInterval(() => {
       setMetrics({
         bwIn: bytes,
@@ -217,7 +216,7 @@ export function createMetrics(
       renderMsMax = 0;
     }, INTERVAL);
 
-    onCleanup(() => clearInterval(timer));
+    return () => clearInterval(timer);
   });
 
   return { metrics, countFrame, timeline, net };

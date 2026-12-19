@@ -7,7 +7,7 @@
  */
 
 import { TapButton } from "./TapButton";
-import { createSignal, For, Index, Show } from "solid-js";
+import { createSignal, For, Show } from "solid-js";
 import type {
   TerminalPalette,
   YasWorkspace,
@@ -187,7 +187,7 @@ export function RootsOverlay(props: {
               ...scrollbarStyle(theme()),
             }}
           >
-            <Index each={props.roots}>
+            <For keyed={false} each={props.roots}>
               {(root, index) => {
                 const disabled = () => root().disabled;
                 const rowOpacity = () =>
@@ -336,7 +336,7 @@ export function RootsOverlay(props: {
                   </div>
                 );
               }}
-            </Index>
+            </For>
           </div>
         </Show>
 

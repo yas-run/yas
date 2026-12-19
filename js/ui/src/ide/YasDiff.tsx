@@ -9,16 +9,16 @@
  */
 
 import {
-  createEffect,
   createMemo,
   createSignal,
   For,
   onCleanup,
-  onMount,
+  onSettled,
   Show,
   untrack,
-  type JSX,
+  createEffect,
 } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import type {
   YasWorkspace,
   ConnectionId,
@@ -230,12 +230,12 @@ export function YasDiff(props: {
       setViewMode((m) => (m === "unified" ? "split" : "unified")),
     onOpenTile: props.onOpenTile,
   };
-  createEffect(() => {
-    setActiveEditorFocused(
-      controller,
-      !props.preview && props.focused !== false,
-    );
-  });
+  createEffect(
+    () => !props.preview && props.focused !== false,
+    (focused) => {
+      setActiveEditorFocused(controller, focused);
+    },
+  );
   onCleanup(() => clearActiveEditor(controller));
 
   // Flatten the aligned records into unified lines: a modified row becomes a
@@ -402,60 +402,62 @@ export function YasDiff(props: {
   let rootEl!: HTMLDivElement;
   const [tileVisible, setTileVisible] = createSignal(true);
   const [docHidden, setDocHidden] = createSignal(document.hidden);
-  onMount(() => {
+  onSettled(() => {
     const io = new IntersectionObserver((entries) => {
       for (const entry of entries) setTileVisible(entry.isIntersecting);
     });
     io.observe(rootEl);
     const onVisibility = () => setDocHidden(document.hidden);
     document.addEventListener("visibilitychange", onVisibility);
-    onCleanup(() => {
+    return () => {
       io.disconnect();
       document.removeEventListener("visibilitychange", onVisibility);
-    });
+    };
   });
   onCleanup(() => {
     if (refetchTimer) clearTimeout(refetchTimer);
   });
   const canFetch = () => tileVisible() && !docHidden();
 
-  createEffect(() => {
-    repo.version(); // re-run when the worktree / index / HEAD changes
-    const h = repo.handle();
-    if (refetchTimer) {
-      clearTimeout(refetchTimer);
-      refetchTimer = null;
-    }
-    if (!h) {
-      fetchedHandle = null;
+  // Re-run when the worktree, index or HEAD changes.
+  createEffect(
+    () => [repo.handle(), repo.version()] as const,
+    ([h]) => {
+      if (refetchTimer) {
+        clearTimeout(refetchTimer);
+        refetchTimer = null;
+      }
+      if (!h) {
+        fetchedHandle = null;
+        refetchPending = false;
+        setRecords([]);
+        return;
+      }
+      if (h !== fetchedHandle) {
+        // A freshly (re)acquired handle fetches immediately — first paint
+        // must not wait on visibility (embedded panes can be permanently
+        // hidden documents); only refetches defer while unseen.
+        fetchedHandle = h;
+        refetchPending = false;
+        runPatch(h);
+        return;
+      }
+      if (!untrack(canFetch)) {
+        refetchPending = true;
+        return;
+      }
       refetchPending = false;
-      setRecords([]);
-      return;
-    }
-    if (h !== fetchedHandle) {
-      // A freshly (re)acquired handle fetches immediately — first paint
-      // must not wait on visibility (embedded panes can be permanently
-      // hidden documents); only refetches defer while unseen.
-      fetchedHandle = h;
-      refetchPending = false;
-      runPatch(h);
-      return;
-    }
-    if (!untrack(canFetch)) {
-      refetchPending = true;
-      return;
-    }
-    refetchPending = false;
-    refetchTimer = setTimeout(() => {
-      refetchTimer = null;
-      if (canFetch()) runPatch(h);
-      else refetchPending = true;
-    }, REFETCH_DEBOUNCE_MS);
-  });
+      refetchTimer = setTimeout(() => {
+        refetchTimer = null;
+        if (canFetch()) runPatch(h);
+        else refetchPending = true;
+      }, REFETCH_DEBOUNCE_MS);
+    },
+  );
 
   // A refetch deferred while unseen runs once the tile is visible again.
-  createEffect(() => {
-    if (!canFetch() || !refetchPending) return;
+  createEffect(canFetch, (visible) => {
+    if (!visible || !refetchPending) return;
     const h = untrack(() => repo.handle());
     if (!h) return;
     refetchPending = false;

@@ -1,4 +1,4 @@
-import type { JSX } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import type { YasSession, YasSurface, TerminalPalette } from "@yas-run/core";
 
 /** Display name for a session (title/command, no ptyId — use sessionPrefix() for that). */

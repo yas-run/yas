@@ -1,3 +1,4 @@
+import { flush } from "solid-js";
 import { afterEach, expect, it, vi } from "vitest";
 import type { YasTransport, YasWasmModule } from "@yas-run/core";
 import { mountYasWorkspace } from "../embed";
@@ -45,6 +46,7 @@ it("opens the regular workspace manager over an embedded home transport", () => 
   );
   expect(manager).not.toBeNull();
   manager!.click();
+  flush();
   expect(document.querySelector('[role="dialog"]')).not.toBeNull();
   expect(shellCapabilities()).toEqual({ remotes: true, previews: false });
 

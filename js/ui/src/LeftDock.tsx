@@ -8,7 +8,8 @@
  * Palette-themed like the right-side PreviewPanel.
  */
 
-import { createSignal, For, Show, type JSX } from "solid-js";
+import { createSignal, For, Show } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import type { Theme, UIScale } from "./theme";
 import { t } from "./i18n";
 import { LEFT_PANELS, type LeftPanel } from "./dockSections";

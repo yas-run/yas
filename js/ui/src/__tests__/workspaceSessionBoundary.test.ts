@@ -1,4 +1,4 @@
-import { createSignal } from "solid-js";
+import { flush, createSignal } from "solid-js";
 import { describe, expect, it } from "vitest";
 import type { WorkspaceSessionBinding } from "../workspaceSession";
 import { workspaceSessionBoundary } from "../workspaceSessionBoundary";
@@ -24,6 +24,7 @@ describe("workspace screen boundary", () => {
     expect(boundary.current()).toBeNull();
     const next = binding("session-a");
     setSelected(next);
+    flush();
     expect(boundary.current()).toBe(next);
   });
 

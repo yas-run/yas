@@ -8,17 +8,16 @@
  */
 
 import {
-  createEffect,
   createMemo,
   createSignal,
   For,
   onCleanup,
-  onMount,
+  onSettled,
   Show,
   untrack,
-  type JSX,
+  createEffect,
 } from "solid-js";
-import { Portal } from "solid-js/web";
+import { type JSX, Portal } from "@solidjs/web";
 import {
   FS_ENTRY_FILE,
   FS_ENTRY_DIR,
@@ -158,10 +157,10 @@ export function ExplorerPanel(props: {
   // Hold the tree's lease while this panel is mounted: the dock unmounts a
   // collapsed section, and a folded Explorer should not keep a directory watch
   // open on the server for every expanded row.
-  createEffect(() => {
-    const release = props.session?.ensureTree();
-    if (release) onCleanup(release);
-  });
+  createEffect(
+    () => props.session,
+    (session) => session?.ensureTree(),
+  );
 
   // ── File operations (docs/design/fs-write.md `FS_OP` via the session):
   //    right-click menu → inline create/rename rows in the tree, two-step
@@ -204,8 +203,8 @@ export function ExplorerPanel(props: {
     setMenu({ x: e.clientX, y: e.clientY, row, confirmDelete: false });
   };
   // Click-away / Escape close the menu.
-  createEffect(() => {
-    if (!menu()) return;
+  createEffect(menu, (current) => {
+    if (!current) return;
     const away = (ev: MouseEvent) => {
       const el = ev.target as HTMLElement | null;
       if (!el?.closest?.("[data-fs-menu]")) setMenu(null);
@@ -215,10 +214,10 @@ export function ExplorerPanel(props: {
     };
     window.addEventListener("mousedown", away, true);
     window.addEventListener("keydown", key, true);
-    onCleanup(() => {
+    return () => {
       window.removeEventListener("mousedown", away, true);
       window.removeEventListener("keydown", key, true);
-    });
+    };
   });
 
   const startCreate = (kind: "create-file" | "create-dir") => {
@@ -382,10 +381,12 @@ export function ExplorerPanel(props: {
   // directory. Deliberately does NOT scroll — the tree stays put. The focused
   // file is only *highlighted* (below), never scrolled/expanded to, so clicking
   // a change or jumping to a definition doesn't yank the tree around.
-  createEffect(() => {
-    const dir = props.cwd;
-    if (dir) props.session?.expandTo(dir);
-  });
+  createEffect(
+    () => [props.session, props.cwd] as const,
+    ([session, dir]) => {
+      if (dir) session?.expandTo(dir);
+    },
+  );
 
   // Branch + upstream, lifted from the old Changes panel: the tree carries the
   // per-file status, so the only thing left worth its own line is the branch.
@@ -649,16 +650,16 @@ export function ExplorerPanel(props: {
       change: measureCell(props.fontFamily, props.scale.sm).h,
     };
   });
-  onMount(() => {
+  onSettled(() => {
     const remeasure = () => setMetricsVersion((version) => version + 1);
     // A loaded face or a new display/zoom DPR can change cell metrics without
     // changing the selected font's name or size.
     document.fonts?.addEventListener("loadingdone", remeasure);
     window.addEventListener("resize", remeasure);
-    onCleanup(() => {
+    return () => {
       document.fonts?.removeEventListener("loadingdone", remeasure);
       window.removeEventListener("resize", remeasure);
-    });
+    };
   });
 
   const rowBase = (depth: number): JSX.CSSProperties => ({
@@ -828,7 +829,7 @@ export function ExplorerPanel(props: {
                     color: props.theme.fg,
                   }}
                   onClick={() => openChange(c)}
-                  draggable={true}
+                  draggable="true"
                   onDragStart={(e) => {
                     const a = changeAssignment(c);
                     if (a) startTileDrag(e, a);
@@ -1022,6 +1023,8 @@ export function ExplorerPanel(props: {
                               onContextMenu={(e) => openMenu(e, row)}
                               draggable={
                                 row.type === FS_ENTRY_FILE || isMoveTarget
+                                  ? "true"
+                                  : "false"
                               }
                               onDragStart={(e) => {
                                 const s = props.session;

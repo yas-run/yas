@@ -1,4 +1,4 @@
-import { createEffect } from "solid-js";
+import { createTrackedEffect } from "solid-js";
 import type { YasSurface } from "@yas-run/core";
 import type { Theme, UIScale } from "./theme";
 import { surfaceName } from "./theme";
@@ -19,7 +19,7 @@ export function SurfaceIcon(props: {
 }) {
   const appId = () => surfaceApplicationId(props.surface);
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     const id = appId();
     if (!id) return;
     // Reading first makes this effect retry when the proactive catalog opens;

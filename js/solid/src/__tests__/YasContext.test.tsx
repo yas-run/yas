@@ -3,7 +3,7 @@ import { render } from "@solidjs/testing-library";
 import { YasWorkspaceProvider, useYasContext } from "../YasContext";
 import type { YasContextValue } from "../YasContext";
 import type { YasWorkspace } from "@yas-run/core";
-import type { JSX } from "solid-js";
+import type { JSX } from "@solidjs/web";
 
 function renderWithContext(value: YasContextValue) {
   let captured: YasContextValue = {};

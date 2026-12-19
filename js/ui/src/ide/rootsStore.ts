@@ -89,7 +89,7 @@ type WatchState = {
 const watches = new Map<ConnectionId, WatchState>();
 const [serverRoots, setServerRoots] = createSignal<Map<ConnectionId, Root[]>>(
   new Map(),
-  { equals: false },
+  { equals: false, ownedWrite: true },
 );
 const serverRootCosts = new Map<
   ConnectionId,

@@ -20,7 +20,7 @@
  * entries, and the caller's local fallback list carries the dock alone.
  */
 
-import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { createMemo, createSignal, onCleanup, createEffect } from "solid-js";
 import type {
   YasWorkspace,
   ConnectionId,
@@ -68,57 +68,59 @@ export function createOpenTabs(
   const [reopenTick, setReopenTick] = createSignal(0);
   let disposed = false;
 
-  createEffect(() => {
-    reopenTick();
-    const wanted = new Set<string>();
-    for (const c of connections()) {
-      if (!c.ready || !c.supportsKv) continue;
-      wanted.add(c.id);
-      if (watches.has(c.id)) continue;
-      const watch: Watch = { handle: null, live: new Map() };
-      watches.set(c.id, watch);
-      void workspace
-        .watchKv(c.id as ConnectionId, TAB_PREFIX, {
-          onUpdate: (mirror) => {
-            watch.live = mirror.live;
+  createEffect(
+    () => [connections(), reopenTick()] as const,
+    ([current]) => {
+      const wanted = new Set<string>();
+      for (const c of current) {
+        if (!c.ready || !c.supportsKv) continue;
+        wanted.add(c.id);
+        if (watches.has(c.id)) continue;
+        const watch: Watch = { handle: null, live: new Map() };
+        watches.set(c.id, watch);
+        void workspace
+          .watchKv(c.id as ConnectionId, TAB_PREFIX, {
+            onUpdate: (mirror) => {
+              watch.live = mirror.live;
+              bump();
+            },
+            onClosed: () => {
+              if (watches.get(c.id) !== watch) return;
+              watches.delete(c.id);
+              bump();
+              const attempts = (reopenAttempts.get(c.id) ?? 0) + 1;
+              reopenAttempts.set(c.id, attempts);
+              if (disposed || attempts > MAX_REOPEN_ATTEMPTS) return;
+              setTimeout(() => setReopenTick((n) => n + 1), 250 * attempts);
+            },
+          })
+          .then((handle) => {
+            // Disposed, or superseded by a re-open, while the open was in
+            // flight: the handle is ours to close, not to install.
+            if (disposed || watches.get(c.id) !== watch) {
+              handle.close();
+              return;
+            }
+            watch.handle = handle;
+            watch.live = handle.mirror.live;
+            reopenAttempts.delete(c.id);
             bump();
-          },
-          onClosed: () => {
-            if (watches.get(c.id) !== watch) return;
-            watches.delete(c.id);
-            bump();
-            const attempts = (reopenAttempts.get(c.id) ?? 0) + 1;
-            reopenAttempts.set(c.id, attempts);
-            if (disposed || attempts > MAX_REOPEN_ATTEMPTS) return;
-            setTimeout(() => setReopenTick((n) => n + 1), 250 * attempts);
-          },
-        })
-        .then((handle) => {
-          // Disposed, or superseded by a re-open, while the open was in
-          // flight: the handle is ours to close, not to install.
-          if (disposed || watches.get(c.id) !== watch) {
-            handle.close();
-            return;
-          }
-          watch.handle = handle;
-          watch.live = handle.mirror.live;
-          reopenAttempts.delete(c.id);
-          bump();
-        })
-        .catch(() => {
-          // No kv on this server, or the transport refused: contribute
-          // nothing. The effect retries when the connection list changes.
-          if (watches.get(c.id) === watch) watches.delete(c.id);
-        });
-    }
-    for (const [id, watch] of [...watches]) {
-      if (wanted.has(id)) continue;
-      watch.handle?.close();
-      watches.delete(id);
-      reopenAttempts.delete(id);
-      bump();
-    }
-  });
+          })
+          .catch(() => {
+            // No kv on this server, or the transport refused: contribute
+            // nothing. The effect retries when the connection list changes.
+            if (watches.get(c.id) === watch) watches.delete(c.id);
+          });
+      }
+      for (const [id, watch] of [...watches]) {
+        if (wanted.has(id)) continue;
+        watch.handle?.close();
+        watches.delete(id);
+        reopenAttempts.delete(id);
+        bump();
+      }
+    },
+  );
 
   onCleanup(() => {
     disposed = true;

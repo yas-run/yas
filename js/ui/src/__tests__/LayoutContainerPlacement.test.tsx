@@ -9,8 +9,8 @@ import type {
   LayoutRect,
   WorkspaceLayout,
 } from "@yas-run/core/layout";
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PaneToolActions } from "../PaneTools";
 import { LayoutContainer } from "../layout/LayoutContainer";
@@ -123,6 +123,7 @@ it("restores solo from the workspace record and persists restoring all panes", a
   dispose = mount();
   await Promise.resolve();
   actions!.solo!.onToggle();
+  flush();
   expect(record.workspace.soloedPaneId).toBe("1");
   dispose();
   storedFocus = "0";
@@ -131,13 +132,16 @@ it("restores solo from the workspace record and persists restoring all panes", a
   expect(focus).toBe("1");
   expect(actions!.solo!.active).toBe(true);
   actions!.solo!.onToggle();
+  flush();
   expect(record.workspace.soloedPaneId).toBeNull();
   dispose();
   dispose = mount();
   await Promise.resolve();
   expect(actions!.solo!.active).toBe(false);
   actions!.solo!.onToggle();
+  flush();
   setLayout({ ...layout(), root: { type: "leaf" } });
+  flush();
   expect(record.workspace.soloedPaneId).toBeNull();
 });
 
@@ -228,6 +232,7 @@ it.each([
       dispose!();
       const saved = loadActiveLayoutState()!;
       setLayout(saved.layout);
+      flush();
       assignments = saved.assignments;
       placements = saved.parkedPlacements!;
       dispose = mount();
@@ -254,6 +259,7 @@ it.each([
       expect(document.querySelector('[data-surface-id="7"]')).toBeNull();
     }
     expect(addManagedWindow!(surfaceAssignment("dev", 7n))).toBe(true);
+    flush();
     expect(currentActions()?.floating?.active).toBe(true);
     if (resize) {
       const root = layout().root;

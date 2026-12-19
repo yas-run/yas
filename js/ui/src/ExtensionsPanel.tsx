@@ -1,12 +1,12 @@
 /** Concurrent extension management and connection-time install/update offers. */
 import {
   createMemo,
-  createRenderEffect,
   createSignal,
   For,
   onCleanup,
-  onMount,
+  onSettled,
   Show,
+  untrack,
 } from "solid-js";
 import type {
   YasExtensionRecord,
@@ -79,7 +79,7 @@ export function ExtensionsPanel(props: {
   const [dismissed, setDismissed] = createSignal(false);
   const host = () =>
     nativeExtensionHost(props.workspace.getConnection(props.connectionId));
-  const [operations, setOperations] = extensionOperations(host());
+  const [operations, setOperations] = extensionOperations(untrack(host));
   let offerFingerprint = "";
   let dismissalKey = "";
   let checkRequest = 0;
@@ -94,8 +94,7 @@ export function ExtensionsPanel(props: {
   const errorText = (failure: unknown) =>
     failure instanceof Error ? failure.message : String(failure);
 
-  const checkRegistry = async () => {
-    const source = registry();
+  const checkRegistry = async (source = registry()) => {
     if (!source) return;
     const request = ++checkRequest;
     checkAbort?.abort();
@@ -193,7 +192,7 @@ export function ExtensionsPanel(props: {
       if (request !== registryRequest) return;
       setRegistry(loaded);
       setRegistryError(null);
-      void checkRegistry();
+      void checkRegistry(loaded);
     } catch (failure) {
       if (request !== registryRequest) return;
       setRegistry(null);
@@ -202,7 +201,7 @@ export function ExtensionsPanel(props: {
       if (request === registryRequest) setRegistryLoading(false);
     }
   };
-  onMount(() => {
+  onSettled(() => {
     const unsubscribe = host()?.subscribeExtensions((records) => {
       if (records === null) {
         setInstalled(null);
@@ -221,13 +220,13 @@ export function ExtensionsPanel(props: {
     const removeCatalog = connection?.onCatalogChange(() => {
       void checkRegistry();
     });
-    onCleanup(() => {
+    void refresh();
+    void loadRegistry();
+    return () => {
       unsubscribe?.();
       removeReady?.();
       removeCatalog?.();
-    });
-    void refresh();
-    void loadRegistry();
+    };
   });
   onCleanup(() => {
     disposed = true;
@@ -237,7 +236,7 @@ export function ExtensionsPanel(props: {
     checkAbort?.abort();
   });
 
-  const rows = createMemo<ExtensionRow[]>((previous) => {
+  const rows = createMemo<ExtensionRow[]>((previous = []) => {
     const inventory = installed();
     if (inventory === null) return [];
     const prior = new Map(previous.map((row) => [row.key, row]));
@@ -258,7 +257,7 @@ export function ExtensionsPanel(props: {
           ? known
           : row;
       });
-  }, []);
+  });
   const operationKey = (row: ExtensionRow) =>
     row.offered ||
     (row.installed?.name &&
@@ -341,14 +340,20 @@ export function ExtensionsPanel(props: {
     action: (progress: (stage: string) => void) => Promise<unknown>,
   ) => {
     const key = operationKey(row);
-    if (disposed || operations().get(key)?.busy) return;
+    if (disposed) return;
+    // A second click can arrive before the first busy flag renders. The
+    // functional setter sees pending operations across all panels on this host.
+    const initial = { busy: true, message: t(`extensions.progress.${stage}`) };
+    const claimed = setOperations((previous) =>
+      previous.get(key)?.busy ? previous : new Map(previous).set(key, initial),
+    );
+    if (claimed.get(key) !== initial) return;
     const update = (busy: boolean, message: string, error = false) =>
       setOperations((previous) =>
         new Map(previous).set(key, { busy, message, error }),
       );
     const progress = (stage: string) =>
       update(true, t(`extensions.progress.${stage}`));
-    progress(stage);
     try {
       await action(progress);
       update(false, tp(noteKey, { name: row.label }));
@@ -453,7 +458,7 @@ export function ExtensionsPanel(props: {
                 <>
                   <TapButton
                     class="yas-ext-button quiet"
-                    aria-expanded={registryOpen()}
+                    aria-expanded={registryOpen() ? "true" : "false"}
                     onClick={() => setRegistryOpen((value) => !value)}
                   >
                     {t("extensions.registryTitle")}
@@ -475,7 +480,7 @@ export function ExtensionsPanel(props: {
             >
               <TapButton
                 class="yas-ext-button"
-                aria-expanded={offerExpanded()}
+                aria-expanded={offerExpanded() ? "true" : "false"}
                 onClick={() => setOfferExpanded((value) => !value)}
               >
                 {offerExpanded()
@@ -533,12 +538,9 @@ export function ExtensionsPanel(props: {
                     eligibleRows().length > 0 &&
                     selectedRows().length === eligibleRows().length
                   }
-                  ref={(input) =>
-                    createRenderEffect(() => {
-                      input.indeterminate =
-                        selectedRows().length > 0 &&
-                        selectedRows().length < eligibleRows().length;
-                    })
+                  prop:indeterminate={
+                    selectedRows().length > 0 &&
+                    selectedRows().length < eligibleRows().length
                   }
                   disabled={checking() || eligibleRows().length === 0}
                   onChange={(event) => {

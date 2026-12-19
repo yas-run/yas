@@ -1,5 +1,5 @@
 import { cleanup, render } from "@solidjs/testing-library";
-import { createSignal } from "solid-js";
+import { flush, createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { YasWorkspace, ConnectionId } from "@yas-run/core";
 import { YasWorkspaceProvider } from "../YasContext";
@@ -129,6 +129,7 @@ describe("YasSurfaceView zoom", () => {
     expect(mockSetTouchMode).toHaveBeenLastCalledWith("direct");
 
     setTouchMode("pointer");
+    flush();
     expect(mockSetTouchMode).toHaveBeenLastCalledWith("pointer");
   });
 
@@ -151,6 +152,7 @@ describe("YasSurfaceView zoom", () => {
     // Nothing about the container changed, so the ResizeObserver would
     // never fire — the zoom effect has to re-derive the scale itself.
     setZoom(2);
+    flush();
     expect(mockSetDisplaySize).toHaveBeenLastCalledWith(800, 600, 240, 120);
     vi.advanceTimersByTime(50);
     expect(mockRequestResize).toHaveBeenLastCalledWith(800, 600, 240);
@@ -169,11 +171,13 @@ describe("YasSurfaceView zoom", () => {
     // Ancestor styles may update after the view's reactive effect. The frame
     // callback must measure the final geometry, not reuse the observed box.
     setSolo("0");
+    flush();
     width = 1000;
     vi.advanceTimersByTime(50);
     expect(mockRequestResize).toHaveBeenLastCalledWith(1000, 600, 120);
 
     setSolo(null);
+    flush();
     width = 400;
     vi.advanceTimersByTime(50);
     expect(mockRequestResize).toHaveBeenLastCalledWith(400, 600, 120);
@@ -197,6 +201,7 @@ describe("YasSurfaceView zoom", () => {
     setSolo(null);
     width = 400;
     setSolo("0");
+    flush();
     width = 1200;
     vi.advanceTimersByTime(50);
     expect(mockRequestResize.mock.calls).toEqual([[1200, 600, 120]]);
@@ -241,6 +246,7 @@ describe("YasSurfaceView zoom", () => {
     expect(mockSetDisplaySize).toHaveBeenLastCalledWith(1600, 1200, 240, 240);
 
     setMode("exact");
+    flush();
     expect(mockSetDisplaySize).toHaveBeenLastCalledWith(1600, 1200, 120, 240);
   });
 
@@ -284,6 +290,7 @@ describe("YasSurfaceView zoom", () => {
     expect(mockSetDisplaySize).toHaveBeenLastCalledWith(800, 600, 120, 120);
 
     setResizable(false);
+    flush();
     expect(mockSetDisplaySize).toHaveBeenLastCalledWith(null);
     mockSetDisplaySize.mockClear();
     mockRequestResize.mockClear();
@@ -292,6 +299,7 @@ describe("YasSurfaceView zoom", () => {
     expect(mockRequestResize).not.toHaveBeenCalled();
 
     setResizable(true);
+    flush();
     expect(mockSetDisplaySize).toHaveBeenLastCalledWith(800, 600, 120, 120);
   });
 

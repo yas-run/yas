@@ -9,8 +9,8 @@ import { EditorState } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { defaultKeymap } from "@codemirror/commands";
 import { openSearchPanel, search } from "@codemirror/search";
-import { createEffect, createSignal, onCleanup } from "solid-js";
-import { render } from "solid-js/web";
+import { createSignal, onCleanup, createEffect, flush } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Workspace } from "../Workspace";
 import { disarmPrefix } from "../keyPrefix";
@@ -120,10 +120,18 @@ vi.mock("@yas-run/solid", async (original) => ({
     readOnly?: boolean;
   }) => {
     const input = document.createElement("textarea");
-    input.dataset.terminal = props.sessionId;
-    createEffect(() => {
-      if (props.focus && !props.readOnly) input.focus();
-    });
+    createEffect(
+      () => props.sessionId,
+      (id) => {
+        input.dataset.terminal = id;
+      },
+    );
+    createEffect(
+      () => props.focus && !props.readOnly,
+      (focused) => {
+        if (focused) input.focus();
+      },
+    );
     return input;
   },
   YasSurfaceView: () => null,
@@ -193,6 +201,7 @@ function key(key: string, ctrlKey = false) {
       cancelable: true,
     }),
   );
+  flush();
 }
 
 it.each(["[data-editor]", "[data-editor-search]"])(

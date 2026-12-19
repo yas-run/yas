@@ -1,5 +1,6 @@
+import { flush, onSettled } from "solid-js";
 import type { YasSession, YasSurface, YasWasmModule } from "@yas-run/core";
-import { render } from "solid-js/web";
+import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Workspace } from "../Workspace";
 import { disarmPrefix } from "../keyPrefix";
@@ -65,7 +66,9 @@ vi.mock("../layout/LayoutContainer", () => ({
     onFocusedPaneChange: (paneId: string | null) => void;
   }) => {
     props.onAddManagedWindow(state.place);
-    props.onFocusedPaneChange(null);
+    onSettled(() => {
+      props.onFocusedPaneChange(null);
+    });
     return null;
   },
   EmptyPane: () => null,
@@ -176,6 +179,7 @@ function clickRow(label: string) {
   );
   expect(row, `menu row: ${label}`).toBeDefined();
   row!.click();
+  flush();
 }
 
 it("keeps a reopened menu and its query when a launched surface arrives", async () => {
@@ -196,6 +200,7 @@ it("keeps a reopened menu and its query when a launched surface arrives", async 
   expect(search.value).toBe("unfinished query");
   expect(document.activeElement).toBe(search);
   key("Escape");
+  flush();
   expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
 
@@ -241,6 +246,7 @@ it("dismisses the menu when an existing surface is explicitly selected", async (
 it("keeps the prefix menu through surface events and temporary window blur", async () => {
   await mount();
   key("b", true);
+  flush();
   const menu = document.querySelector('[aria-label="Keys behind Ctrl+B"]');
   expect(menu).not.toBeNull();
   arrive();
@@ -249,6 +255,7 @@ it("keeps the prefix menu through surface events and temporary window blur", asy
   vi.advanceTimersByTime(50);
   expect(menu!.isConnected).toBe(true);
   key("Escape");
+  flush();
   expect(
     document.querySelector('[aria-label="Keys behind Ctrl+B"]'),
   ).toBeNull();

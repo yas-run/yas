@@ -13,7 +13,8 @@ export function ResizeHandle(props: {
    * the handle lives in an absolutely-positioned overlay. */
   measureElement?: () => HTMLElement | null;
 }) {
-  const [active, setActive] = createSignal(false);
+  // Pointer capture can end during disposal of a split.
+  const [active, setActive] = createSignal(false, { ownedWrite: true });
   const [hover, setHover] = createSignal(false);
 
   const startDrag = createPointerDrag();

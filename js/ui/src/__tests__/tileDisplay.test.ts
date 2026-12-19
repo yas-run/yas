@@ -1,3 +1,4 @@
+import { flush } from "solid-js";
 /**
  * A manage tile's card is its title and nothing else — there is no body to
  * fall back on — so the title carries both halves, in the two fields a
@@ -23,6 +24,7 @@ describe("tileDisplay: manage", () => {
 
   it("names the tab the panels are on, by the label the strip uses", () => {
     setShownTab("dev", "xdg-desktop");
+    flush();
     expect(tileDisplay(manageAssignment("dev"))).toMatchObject({
       prefix: "dev:manage",
       title: "XDG Desktop",
@@ -31,12 +33,14 @@ describe("tileDisplay: manage", () => {
     // Follows the pane rather than being sampled once: the tile is parked on
     // whichever tab it was left on, and it can be restored and re-parked.
     setShownTab("dev", "systemd");
+    flush();
     expect(tileDisplay(manageAssignment("dev")).title).toBe("systemd");
   });
 
   it("keeps one connection's tab out of another's card", () => {
     setShownTab("a", "clients");
     setShownTab("b", "extensions");
+    flush();
     expect(tileDisplay(manageAssignment("a"))).toMatchObject({
       prefix: "a:manage",
       title: "Clients",

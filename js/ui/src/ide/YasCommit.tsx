@@ -7,15 +7,14 @@
  */
 
 import {
-  createEffect,
   createMemo,
   createSignal,
   For,
   onCleanup,
-  onMount,
   Show,
-  type JSX,
+  createEffect,
 } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import type {
   YasWorkspace,
   ConnectionId,
@@ -115,12 +114,13 @@ export function YasCommit(props: {
   // pushed GIT_STATE (the registry opens with watch, so branch moves and
   // new tags update the pills without a refetch).
   const [refVer, setRefVer] = createSignal(0);
-  createEffect(() => {
-    const h = repo.handle();
-    if (!h) return;
-    const unsub = h.subscribe(() => setRefVer((v) => v + 1));
-    onCleanup(unsub);
-  });
+  createEffect(
+    () => repo.handle(),
+    (h) => {
+      if (!h) return;
+      return h.subscribe(() => setRefVer((v) => v + 1));
+    },
+  );
   const refPills = createMemo(() => {
     refVer();
     const h = repo.handle();
@@ -151,12 +151,12 @@ export function YasCommit(props: {
     toggleViewMode: () =>
       setViewMode((m) => (m === "unified" ? "split" : "unified")),
   };
-  createEffect(() => {
-    setActiveEditorFocused(
-      controller,
-      !props.preview && props.focused !== false,
-    );
-  });
+  createEffect(
+    () => !props.preview && props.focused !== false,
+    (focused) => {
+      setActiveEditorFocused(controller, focused);
+    },
+  );
   onCleanup(() => clearActiveEditor(controller));
 
   // `null` = the patch has not arrived yet — distinct from an empty
@@ -179,72 +179,75 @@ export function YasCommit(props: {
       return next;
     });
 
-  createEffect(() => {
-    const h = repo.handle();
-    if (!h) return;
-    const oid = gitOidFromHex(props.oid);
-    if (!oid) {
-      setError(t("commit.invalidId"));
-      return;
-    }
-    // A commit's message and patch are immutable, so a tile that has already
-    // loaded them renders from the cache. This is what makes moving a commit
-    // to the dock and back free: the view is rebuilt, but nothing is asked of
-    // the server a second time.
-    const key = commitCacheKey(props.connectionId, props.repoPath, props.oid);
-    const cached = getCachedCommit(key);
-    if (cached) {
-      setCommit(cached.commit);
-      setFiles(cached.files);
-      setError(null);
-      return;
-    }
-    setFiles(null); // a re-acquired handle refetches; show loading again
-    setExpandedFiles(new Set<number>());
-    h.log({ tips: [oid], limit: 1, flags: GIT_LOG_FULL_MESSAGE })
-      .then(async (page) => {
-        const rec = page.records.find((r) => r.kind === "commit");
-        if (!rec || rec.kind !== "commit") {
-          setError(t("commit.notFound"));
-          return;
-        }
-        const info: CommitInfo = {
-          short: props.oid.slice(0, 10),
-          message: rec.message,
-          author: rec.authorName,
-          email: rec.authorEmail,
-          time: rec.authorTime,
-          committer: rec.committerName,
-          committerEmail: rec.committerEmail,
-          committerTime: rec.committerTime,
-          parents: rec.parents.map((p) => gitOidHex(p, h.oidFormat)),
-        };
-        setCommit(info);
-        const parent = rec.parents[0];
-        const oldEp = parent
-          ? { kind: GIT_ENDPOINT_COMMIT, oid: parent }
-          : { kind: GIT_ENDPOINT_EMPTY, oid: GIT_OID_NONE };
-        const res = await h.patch(oldEp, { kind: GIT_ENDPOINT_COMMIT, oid });
-        const out: FileDiff[] = [];
-        let cur: FileDiff | null = null;
-        for (const r of res.records) {
-          if (r.kind === "file") {
-            cur = { newPath: r.newPath, oldPath: r.oldPath, rows: [] };
-            out.push(cur);
-          } else if (r.kind !== "base" && cur) {
-            cur.rows.push(r);
+  createEffect(
+    () =>
+      [repo.handle(), props.oid, props.connectionId, props.repoPath] as const,
+    ([h, hex, connectionId, repoPath]) => {
+      if (!h) return;
+      const oid = gitOidFromHex(hex);
+      if (!oid) {
+        setError(t("commit.invalidId"));
+        return;
+      }
+      // A commit's message and patch are immutable, so a tile that has already
+      // loaded them renders from the cache. This is what makes moving a commit
+      // to the dock and back free: the view is rebuilt, but nothing is asked of
+      // the server a second time.
+      const key = commitCacheKey(connectionId, repoPath, hex);
+      const cached = getCachedCommit(key);
+      if (cached) {
+        setCommit(cached.commit);
+        setFiles(cached.files);
+        setError(null);
+        return;
+      }
+      setFiles(null); // a re-acquired handle refetches; show loading again
+      setExpandedFiles(new Set<number>());
+      h.log({ tips: [oid], limit: 1, flags: GIT_LOG_FULL_MESSAGE })
+        .then(async (page) => {
+          const rec = page.records.find((r) => r.kind === "commit");
+          if (!rec || rec.kind !== "commit") {
+            setError(t("commit.notFound"));
+            return;
           }
-        }
-        setFiles(out);
-        putCachedCommit(key, { commit: info, files: out });
-      })
-      .catch((e: unknown) => {
-        // A reset mid-request re-acquires the repo and refetches; showing
-        // the transport's own message would just flash a dead end.
-        if (isTransientConnError(e)) return;
-        setError(e instanceof Error ? e.message : String(e));
-      });
-  });
+          const info: CommitInfo = {
+            short: hex.slice(0, 10),
+            message: rec.message,
+            author: rec.authorName,
+            email: rec.authorEmail,
+            time: rec.authorTime,
+            committer: rec.committerName,
+            committerEmail: rec.committerEmail,
+            committerTime: rec.committerTime,
+            parents: rec.parents.map((p) => gitOidHex(p, h.oidFormat)),
+          };
+          setCommit(info);
+          const parent = rec.parents[0];
+          const oldEp = parent
+            ? { kind: GIT_ENDPOINT_COMMIT, oid: parent }
+            : { kind: GIT_ENDPOINT_EMPTY, oid: GIT_OID_NONE };
+          const res = await h.patch(oldEp, { kind: GIT_ENDPOINT_COMMIT, oid });
+          const out: FileDiff[] = [];
+          let cur: FileDiff | null = null;
+          for (const r of res.records) {
+            if (r.kind === "file") {
+              cur = { newPath: r.newPath, oldPath: r.oldPath, rows: [] };
+              out.push(cur);
+            } else if (r.kind !== "base" && cur) {
+              cur.rows.push(r);
+            }
+          }
+          setFiles(out);
+          putCachedCommit(key, { commit: info, files: out });
+        })
+        .catch((e: unknown) => {
+          // A reset mid-request re-acquires the repo and refetches; showing
+          // the transport's own message would just flash a dead end.
+          if (isTransientConnError(e)) return;
+          setError(e instanceof Error ? e.message : String(e));
+        });
+    },
+  );
 
   // Row tints and the change-span tints on top of them are OPAQUE, mixed
   // against what they sit on rather than left translucent. An inline

@@ -1,6 +1,6 @@
 import type { LayoutLeaf } from "@yas-run/core/layout";
 import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { render } from "@solidjs/web";
 import { afterEach, expect, it } from "vitest";
 import { PaneSlot, PersistentPanes } from "../layout/PersistentPanes";
 

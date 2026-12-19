@@ -1,11 +1,5 @@
-import {
-  onMount,
-  onCleanup,
-  createEffect,
-  createMemo,
-  createSignal,
-  type JSX,
-} from "solid-js";
+import { onSettled, createEffect, createMemo, createSignal } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { YasTerminalSurface } from "@yas-run/core";
 import type { SessionId, TerminalPalette } from "@yas-run/core";
 import { useYasContext, useRequiredYasWorkspace } from "./YasContext.js";
@@ -36,7 +30,7 @@ export interface YasTerminalProps {
 }
 
 /**
- * YasTerminal renders a yas terminal inside a WebGL canvas.
+ * YasTerminal renders a YAS terminal inside a WebGL canvas.
  *
  * This is a thin Solid wrapper over `YasTerminalSurface` from `@yas-run/core`.
  * It renders a container `<div>`, attaches the surface on mount, and uses
@@ -49,15 +43,11 @@ export function YasTerminal(props: YasTerminalProps) {
 
   let containerRef!: HTMLDivElement;
   // Use a signal so that effects re-run when the surface is created in
-  // onMount.  Without this, effects that run during component init see
+  // onSettled.  Without this, effects that run during component init see
   // `null` and never retry after the surface is attached.
   const [surface, setSurface] = createSignal<YasTerminalSurface | null>(null);
-  // Cleanup must not write this reactive signal while Solid is disposing the
-  // owner. Clear non-reactive ownership before dispose so synchronous parent
-  // invalidation cannot dispose the same surface recursively.
-  let ownedSurface: YasTerminalSurface | null = null;
 
-  onMount(() => {
+  onSettled(() => {
     const s = new YasTerminalSurface({
       sessionId: props.sessionId,
       fontFamily: props.fontFamily ?? ctx.fontFamily,
@@ -73,49 +63,80 @@ export function YasTerminal(props: YasTerminalProps) {
       advanceRatio: props.advanceRatio ?? ctx.advanceRatio,
       textGamma: props.textGamma ?? ctx.textGamma,
     });
-    ownedSurface = s;
     s.setWorkspace(workspace);
     s.attach(containerRef);
     setSurface(s);
     props.surfaceRef?.(s);
-  });
-
-  onCleanup(() => {
-    const s = ownedSurface;
-    ownedSurface = null;
-    props.surfaceRef?.(null);
-    s?.dispose();
+    // The parent may store the ref in a signal. Release it in the writable
+    // effect cleanup, including when a pane is removed during reconciliation.
+    return () => {
+      props.surfaceRef?.(null);
+      s.dispose();
+    };
   });
 
   // Forward connection changes. Reading snapshot() inside createEffect makes
   // this reactive — it re-runs whenever the workspace snapshot changes
   // (connection status transitions, new sessions, etc.).
-  createEffect(() => {
-    const s = surface();
-    const snap = snapshot();
-    const session = props.sessionId
-      ? (snap.sessions.find((ss) => ss.id === props.sessionId) ?? null)
-      : null;
-    const conn = session ? workspace.getConnection(session.connectionId) : null;
-    s?.setConnection(conn);
-  });
+  createEffect(
+    () => {
+      const snap = snapshot();
+      const session = props.sessionId
+        ? (snap.sessions.find((ss) => ss.id === props.sessionId) ?? null)
+        : null;
+      const conn = session
+        ? workspace.getConnection(session.connectionId)
+        : null;
+      return [surface(), conn] as const;
+    },
+    ([target, conn]) => target?.setConnection(conn),
+  );
 
   // Forward prop changes.
-  createEffect(() => surface()?.setSessionId(props.sessionId));
-  createEffect(() => surface()?.setPalette(props.palette ?? ctx.palette));
-  createEffect(() =>
-    surface()?.setFontFamily(props.fontFamily ?? ctx.fontFamily),
+  createEffect(
+    () => [surface(), props.sessionId] as const,
+    ([target, value]) => target?.setSessionId(value),
   );
-  createEffect(() => surface()?.setFontSize(props.fontSize ?? ctx.fontSize));
-  createEffect(() => surface()?.setShowCursor(props.showCursor));
-  createEffect(() => surface()?.setOnRender(props.onRender));
-  createEffect(() =>
-    surface()?.setAdvanceRatio(props.advanceRatio ?? ctx.advanceRatio),
+  createEffect(
+    () => [surface(), props.palette ?? ctx.palette] as const,
+    ([target, value]) => target?.setPalette(value),
   );
-  createEffect(() => surface()?.setTextGamma(props.textGamma ?? ctx.textGamma));
-  createEffect(() => surface()?.setReadOnly(props.readOnly));
-  createEffect(() => surface()?.setResizable(props.resizable));
-  createEffect(() => surface()?.setFitWidth(props.fitWidth));
+  createEffect(
+    () => [surface(), props.fontFamily ?? ctx.fontFamily] as const,
+    ([target, value]) => target?.setFontFamily(value),
+  );
+  createEffect(
+    () => [surface(), props.fontSize ?? ctx.fontSize] as const,
+    ([target, value]) => target?.setFontSize(value),
+  );
+  createEffect(
+    () => [surface(), props.showCursor] as const,
+    ([target, value]) => target?.setShowCursor(value),
+  );
+  createEffect(
+    () => [surface(), props.onRender] as const,
+    ([target, value]) => target?.setOnRender(value),
+  );
+  createEffect(
+    () => [surface(), props.advanceRatio ?? ctx.advanceRatio] as const,
+    ([target, value]) => target?.setAdvanceRatio(value),
+  );
+  createEffect(
+    () => [surface(), props.textGamma ?? ctx.textGamma] as const,
+    ([target, value]) => target?.setTextGamma(value),
+  );
+  createEffect(
+    () => [surface(), props.readOnly] as const,
+    ([target, value]) => target?.setReadOnly(value),
+  );
+  createEffect(
+    () => [surface(), props.resizable] as const,
+    ([target, value]) => target?.setResizable(value),
+  );
+  createEffect(
+    () => [surface(), props.fitWidth] as const,
+    ([target, value]) => target?.setFitWidth(value),
+  );
 
   // Re-send dimensions only when this session's connection becomes ready.
   // Reading snapshot() directly in the effect made every unrelated workspace
@@ -131,10 +152,12 @@ export function YasTerminal(props: YasTerminalProps) {
       : null;
     return connection?.status === "connected" ? props.sessionId : null;
   });
-  createEffect(() => {
-    const s = surface();
-    if (readySessionId() !== null) s?.resendSize();
-  });
+  createEffect(
+    () => [surface(), readySessionId()] as const,
+    ([target, id]) => {
+      if (id !== null) target?.resendSize();
+    },
+  );
 
   return (
     <div

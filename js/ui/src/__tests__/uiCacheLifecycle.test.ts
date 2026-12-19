@@ -1,3 +1,4 @@
+import { flush } from "solid-js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   dropConnectionTabState,
@@ -25,6 +26,7 @@ describe("connection-scoped UI cache teardown", () => {
     pickTab("peer-a", "extensions");
     setShownTab("peer-a", "xdg-desktop");
     pickTab("peer-b", "clients");
+    flush();
 
     dropConnectionTabState("peer-a");
 

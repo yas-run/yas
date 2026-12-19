@@ -1,4 +1,5 @@
-import { createEffect, createSignal, onCleanup, type JSX } from "solid-js";
+import { createSignal, createEffect } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { Marked } from "marked";
 import { renderMermaid } from "../mermaid";
 import type { Theme } from "../theme";
@@ -102,40 +103,43 @@ export function CommitMarkdown(props: {
   let host: HTMLDivElement | undefined;
   const diagramPrefix = `yas-commit-mermaid-${++markdownSerial}`;
 
-  createEffect(() => {
-    const diagrams: MarkdownDiagrams = new Map();
-    const marked = buildMarked(props.theme, diagrams, diagramPrefix);
-    const rendered = marked.parse(props.children ?? "", { async: false });
-    setHtml(typeof rendered === "string" ? rendered : "");
+  createEffect(
+    () => [props.theme, props.children] as const,
+    ([theme, text]) => {
+      const diagrams: MarkdownDiagrams = new Map();
+      const marked = buildMarked(theme, diagrams, diagramPrefix);
+      const rendered = marked.parse(text ?? "", { async: false });
+      setHtml(typeof rendered === "string" ? rendered : "");
 
-    if (diagrams.size === 0) return;
-    let cancelled = false;
-    onCleanup(() => {
-      cancelled = true;
-    });
-    queueMicrotask(() => {
-      void (async () => {
-        for (const [id, source] of diagrams) {
-          if (cancelled) return;
-          const target = host?.querySelector<HTMLElement>(`#${id}`);
-          if (!target) continue;
-          try {
-            const svg = await renderMermaid(`${id}-svg`, source, props.theme);
-            if (!cancelled) target.innerHTML = svg;
-          } catch (err) {
+      if (diagrams.size === 0) return;
+      let cancelled = false;
+      queueMicrotask(() => {
+        void (async () => {
+          for (const [id, source] of diagrams) {
             if (cancelled) return;
-            // A malformed diagram shows its source rather than vanishing: the
-            // author is the one who can fix it.
-            target.textContent = source;
-            target.setAttribute(
-              "title",
-              err instanceof Error ? err.message : String(err),
-            );
+            const target = host?.querySelector<HTMLElement>(`#${id}`);
+            if (!target) continue;
+            try {
+              const svg = await renderMermaid(`${id}-svg`, source, theme);
+              if (!cancelled) target.innerHTML = svg;
+            } catch (err) {
+              if (cancelled) return;
+              // A malformed diagram shows its source rather than vanishing: the
+              // author is the one who can fix it.
+              target.textContent = source;
+              target.setAttribute(
+                "title",
+                err instanceof Error ? err.message : String(err),
+              );
+            }
           }
-        }
-      })();
-    });
-  });
+        })();
+      });
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
 
   return (
     <div

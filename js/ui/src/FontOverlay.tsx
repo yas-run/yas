@@ -1,5 +1,12 @@
 import { TapButton } from "./TapButton";
-import { createSignal, createEffect, onMount, Show, For } from "solid-js";
+import {
+  createSignal,
+  onSettled,
+  Show,
+  For,
+  createEffect,
+  untrack,
+} from "solid-js";
 import type { TerminalPalette } from "@yas-run/core";
 import { scrollbarStyle, themeFor, ui, uiScale } from "./theme";
 import { OverlayBackdrop, OverlayHeader, OverlayPanel } from "./Overlay";
@@ -21,11 +28,15 @@ export function FontOverlay(props: {
   onPreview: (font: string, size: number, gamma: number) => void;
   onClose: () => void;
 }) {
-  const theme = themeFor(props.palette);
-  const scale = uiScale(props.fontSize);
-  const originalFamily = props.currentFamily;
-  const originalSize = props.currentSize;
-  const originalGamma = props.currentGamma;
+  const { theme, scale, originalFamily, originalSize, originalGamma } = untrack(
+    () => ({
+      theme: themeFor(props.palette),
+      scale: uiScale(props.fontSize),
+      originalFamily: props.currentFamily,
+      originalSize: props.currentSize,
+      originalGamma: props.currentGamma,
+    }),
+  );
   const initialFamily = originalFamily.trim();
   /** Choices come from the host, or from the server's installed families —
    *  where the family is its own label. */
@@ -37,8 +48,8 @@ export function FontOverlay(props: {
       : props.serverFonts.map((f) => ({ label: f, stack: f }));
   const [query, setQuery] = createSignal(initialFamily);
   const [filterQuery, setFilterQuery] = createSignal("");
-  const [size, setSize] = createSignal(props.currentSize);
-  const [gamma, setGamma] = createSignal(props.currentGamma);
+  const [size, setSize] = createSignal(originalSize);
+  const [gamma, setGamma] = createSignal(originalGamma);
   // Keep the choice independently of the server catalogue, which disappears
   // during a disconnect and may return in a different order.
   const [selectedFamily, setSelectedFamily] = createSignal<string | null>(
@@ -125,7 +136,7 @@ export function FontOverlay(props: {
     }
   };
 
-  onMount(() => {
+  onSettled(() => {
     // Curated: the list is the whole control, so it takes the focus the
     // search box would have had, and arrow keys work on open.
     if (curated()) listRef?.focus();
@@ -136,8 +147,7 @@ export function FontOverlay(props: {
   });
 
   // Scroll selected item into view
-  createEffect(() => {
-    const idx = selectedIdx();
+  createEffect(selectedIdx, (idx) => {
     if (idx >= 0) {
       const el = listRef?.children[idx] as HTMLElement | undefined;
       el?.scrollIntoView({ block: "nearest" });
@@ -225,7 +235,7 @@ export function FontOverlay(props: {
                   <li style={{ "list-style": "none" }}>
                     <TapButton
                       type="button"
-                      aria-pressed={i() === selectedIdx()}
+                      aria-pressed={i() === selectedIdx() ? "true" : "false"}
                       style={{
                         display: "block",
                         width: "100%",

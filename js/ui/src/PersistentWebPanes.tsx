@@ -1,13 +1,12 @@
 import {
   For,
   Show,
-  createEffect,
   createMemo,
   createSignal,
   onCleanup,
-  type JSX,
+  createEffect,
 } from "solid-js";
-import { Portal } from "solid-js/web";
+import { type JSX, Portal } from "@solidjs/web";
 import { parseWebAssignment } from "./layout/store";
 import { WebPane, type WebPaneHandle } from "./WebPane";
 import type {
@@ -133,36 +132,38 @@ export function PersistentWebPanes(props: {
   const [mounted, setMounted] = createSignal<string[]>([]);
   const removalTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-  createEffect(() => {
-    const next = new Set(props.assignments);
-    for (const assignment of next) {
-      const timer = removalTimers.get(assignment);
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        removalTimers.delete(assignment);
+  createEffect(
+    () => new Set(props.assignments),
+    (next) => {
+      for (const assignment of next) {
+        const timer = removalTimers.get(assignment);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          removalTimers.delete(assignment);
+        }
       }
-    }
-    setMounted((previous) => {
-      const additions = Array.from(next).filter(
-        (assignment) => !previous.includes(assignment),
-      );
-      for (const assignment of previous) {
-        if (next.has(assignment) || removalTimers.has(assignment)) continue;
-        removalTimers.set(
-          assignment,
-          setTimeout(() => {
-            removalTimers.delete(assignment);
-            if (!props.assignments.includes(assignment)) {
-              setMounted((current) =>
-                current.filter((value) => value !== assignment),
-              );
-            }
-          }, 0),
+      setMounted((previous) => {
+        const additions = Array.from(next).filter(
+          (assignment) => !previous.includes(assignment),
         );
-      }
-      return additions.length > 0 ? [...previous, ...additions] : previous;
-    });
-  });
+        for (const assignment of previous) {
+          if (next.has(assignment) || removalTimers.has(assignment)) continue;
+          removalTimers.set(
+            assignment,
+            setTimeout(() => {
+              removalTimers.delete(assignment);
+              if (!props.assignments.includes(assignment)) {
+                setMounted((current) =>
+                  current.filter((value) => value !== assignment),
+                );
+              }
+            }, 0),
+          );
+        }
+        return additions.length > 0 ? [...previous, ...additions] : previous;
+      });
+    },
+  );
 
   onCleanup(() => {
     for (const timer of removalTimers.values()) clearTimeout(timer);

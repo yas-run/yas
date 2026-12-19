@@ -1,14 +1,12 @@
 import {
-  onMount,
-  onCleanup,
+  untrack,
+  onSettled,
   createEffect,
   createMemo,
   createSignal,
-  on,
-  untrack,
   Show,
-  type JSX,
 } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import {
   YasSurfaceCanvas,
   detectCodecSupport,
@@ -75,7 +73,7 @@ export function YasSurfaceView(props: YasSurfaceViewProps) {
   const [mounted, setMounted] = createSignal<YasSurfaceCanvas | null>(null);
   const [videoError, setVideoError] = createSignal<string | null>(null);
 
-  onMount(() => {
+  onSettled(() => {
     // Unconditional: a page showing only passive previews still needs the probe,
     // or its subscribes carry codec_support=0 ("accept anything") forever.
     detectCodecSupport();
@@ -100,26 +98,34 @@ export function YasSurfaceView(props: YasSurfaceViewProps) {
         setVideoError(conn.surfaceStore.videoUnavailableReason);
       }
     });
-    onCleanup(() => unsub?.());
+    return () => {
+      unsub?.();
+      surface.dispose();
+    };
   });
 
-  onCleanup(() => {
-    mounted()?.dispose();
-    setMounted(null);
-  });
-
-  createEffect(() => mounted()?.setConnectionId(props.connectionId));
-  createEffect(() => mounted()?.setSurfaceId(props.surfaceId));
-  createEffect(() => mounted()?.setLive(props.live !== false));
-  createEffect(() => mounted()?.setTouchMode(props.touchMode ?? "direct"));
+  createEffect(
+    () => [mounted(), props.connectionId] as const,
+    ([target, value]) => target?.setConnectionId(value),
+  );
+  createEffect(
+    () => [mounted(), props.surfaceId] as const,
+    ([target, value]) => target?.setSurfaceId(value),
+  );
+  createEffect(
+    () => [mounted(), props.live !== false] as const,
+    ([target, value]) => target?.setLive(value),
+  );
+  createEffect(
+    () => [mounted(), props.touchMode ?? "direct"] as const,
+    ([target, value]) => target?.setTouchMode(value),
+  );
 
   // Focus the canvas when props.focus is true AND the surface is mounted.
-  createEffect(() => {
-    const s = mounted();
-    if (props.focus && s) {
-      s.canvasElement?.focus();
-    }
-  });
+  createEffect(
+    () => (props.focus ? mounted() : null),
+    (target) => target?.canvasElement?.focus(),
+  );
 
   /** Set by the resize effect while it owns an observer; re-sends the
    *  current box after the zoom factor changes. */
@@ -131,42 +137,47 @@ export function YasSurfaceView(props: YasSurfaceViewProps) {
   // every binding drives it identically; this only wires it to Solid's
   // lifecycle.  The canvas resolution is set immediately via setDisplaySize so
   // there is no CSS-scaling gap while waiting for the Wayland app to resize.
-  createEffect(() => {
-    const s = mounted();
-    if (!resizable() || !s) return;
-    // Read zoom untracked: a zoom change must not tear this effect down and
-    // rebuild the observer (that unsubscribes the view and costs a keyframe).
-    // The dedicated effect below re-applies the last box instead.
-    const driver = driveSurfaceResize(s, containerRef, () => ({
-      zoom: untrack(() => props.zoom),
-      mode: untrack(() => props.zoomMode),
-    }));
-    reapplyZoom = () => driver.reapply();
-    remeasure = () => driver.remeasure();
-    onCleanup(() => {
-      reapplyZoom = null;
-      remeasure = null;
-      driver.dispose();
-    });
-  });
+  createEffect(
+    () => (resizable() ? mounted() : null),
+    (s) => {
+      if (!s) return;
+      // The apply phase is untracked: a zoom change must not tear this effect down and
+      // rebuild the observer (that unsubscribes the view and costs a keyframe).
+      // The dedicated effect below re-applies the last box instead.
+      const driver = driveSurfaceResize(s, containerRef, () => ({
+        zoom: untrack(() => props.zoom),
+        mode: untrack(() => props.zoomMode),
+      }));
+      reapplyZoom = () => driver.reapply();
+      remeasure = () => driver.remeasure();
+      return () => {
+        reapplyZoom = null;
+        remeasure = null;
+        driver.dispose();
+      };
+    },
+  );
 
   // Tracks the zoom controls only, and `defer` skips the mount run — the
   // effect above has already applied the initial box with them.
   createEffect(
-    on([() => props.zoom, () => props.zoomMode], () => reapplyZoom?.(), {
+    () => [props.zoom, props.zoomMode],
+    () => reapplyZoom?.(),
+    {
       defer: true,
-    }),
+    },
   );
 
   // Wait until every ancestor has applied its display/flex changes. Hidden
   // siblings release their size claims above; the visible view then offers
   // its final box. Cancel stale work on another toggle or unmount.
   createEffect(
-    on([mounted, resizable, () => props.resizeKey], () => {
-      if (!mounted() || !resizable()) return;
+    () => [mounted(), resizable(), props.resizeKey] as const,
+    ([target, active]) => {
+      if (!target || !active) return;
       const frame = requestAnimationFrame(() => remeasure?.());
-      onCleanup(() => cancelAnimationFrame(frame));
-    }),
+      return () => cancelAnimationFrame(frame);
+    },
   );
 
   return (

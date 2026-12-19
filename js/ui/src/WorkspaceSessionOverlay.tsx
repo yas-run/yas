@@ -1,12 +1,5 @@
 import { TapButton } from "./TapButton";
-import {
-  For,
-  Show,
-  createMemo,
-  createSignal,
-  onCleanup,
-  onMount,
-} from "solid-js";
+import { For, Show, createMemo, createSignal, onSettled } from "solid-js";
 import type { TerminalPalette } from "@yas-run/core";
 import type { WorkspaceSessionController } from "./workspaceSession";
 import { themeFor, ui, z } from "./theme";
@@ -36,7 +29,7 @@ export function WorkspaceSessionOverlay(props: {
       ),
   );
 
-  onMount(() => {
+  onSettled(() => {
     const keydown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && visible()) {
         event.preventDefault();
@@ -44,9 +37,9 @@ export function WorkspaceSessionOverlay(props: {
       }
     };
     window.addEventListener("keydown", keydown);
-    onCleanup(() => {
+    return () => {
       window.removeEventListener("keydown", keydown);
-    });
+    };
   });
 
   const run = async (action: () => Promise<void>) => {
@@ -268,7 +261,7 @@ export function WorkspaceSessionOverlay(props: {
                                 <input
                                   aria-label={t("sessions.rename")}
                                   value={renameValue()}
-                                  maxLength={128}
+                                  maxlength={128}
                                   style={{
                                     ...input(),
                                     flex: "1",

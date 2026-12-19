@@ -5,7 +5,7 @@
  * (color, changed) so a token that's only partly changed still colours right.
  */
 
-import type { JSX } from "solid-js";
+import type { JSX } from "@solidjs/web";
 
 const dec = new TextDecoder();
 

@@ -25,7 +25,7 @@
  */
 
 import { TapButton } from "../TapButton";
-import { ErrorBoundary, Show } from "solid-js";
+import { Errored, Show } from "solid-js";
 import type {
   YasWorkspace,
   ConnectionId,
@@ -156,11 +156,11 @@ export function YasTile(props: {
   return (
     <Show when={props.assignment} keyed>
       {(assignment) => (
-        <ErrorBoundary
-          fallback={(err: unknown, reset: () => void) => (
+        <Errored
+          fallback={(err, reset) => (
             <TileError
               assignment={assignment}
-              err={err}
+              err={err()}
               reset={reset}
               theme={props.theme}
               scale={props.scale}
@@ -170,7 +170,7 @@ export function YasTile(props: {
           )}
         >
           {view(assignment)}
-        </ErrorBoundary>
+        </Errored>
       )}
     </Show>
   );

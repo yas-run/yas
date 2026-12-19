@@ -1,9 +1,8 @@
 import {
-  createEffect,
   createMemo,
   createSignal,
-  onCleanup,
-  onMount,
+  onSettled,
+  createTrackedEffect,
 } from "solid-js";
 import {
   ACTIVE_CAMERA,
@@ -388,7 +387,7 @@ export function createMediaDevices(props: {
     return mask;
   });
 
-  createEffect(() => {
+  createTrackedEffect(() => {
     // The server accepts at most one capability update per second. Wait for
     // the asynchronous codec probe so the initial advertisement is final
     // instead of racing a baseline-only update against the Opus result.
@@ -703,7 +702,6 @@ export function createMediaDevices(props: {
    */
   const speakerTargets = createMemo<Connection[]>(
     () => entries().map((entry) => entry.connection),
-    [],
     { equals: sameConnections },
   );
   const applySpeakerDevice = () => {
@@ -756,7 +754,7 @@ export function createMediaDevices(props: {
    *  rather than offered and silently ignored. */
   const speakerSelectionSupported = AudioPlayer.outputSelectionSupported;
 
-  onMount(() => {
+  onSettled(() => {
     void Promise.all([probeOpusMicrophone(), probeCameraCodecs()])
       .then(
         ([opus, videoCodecs]) => {
@@ -774,18 +772,17 @@ export function createMediaDevices(props: {
     void refreshDevices();
     const onDeviceChange = () => void refreshDevices();
     navigator.mediaDevices?.addEventListener?.("devicechange", onDeviceChange);
-    onCleanup(() =>
+    return () =>
       navigator.mediaDevices?.removeEventListener?.(
         "devicechange",
         onDeviceChange,
-      ),
-    );
+      );
   });
 
   // New connections start their player on the default sink, so the choice is
   // re-applied whenever the set of connections changes — and, thanks to
   // `speakerTargets`, only then.
-  createEffect(applySpeakerDevice);
+  createTrackedEffect(applySpeakerDevice);
 
   return {
     entries,

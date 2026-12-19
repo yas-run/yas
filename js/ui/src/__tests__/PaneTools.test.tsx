@@ -1,5 +1,5 @@
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PaneTools, PaneToolsSlot, type PaneToolActions } from "../PaneTools";
 import { darkTheme, uiScale } from "../theme";
@@ -90,6 +90,7 @@ describe("PaneTools tab-bar actions", () => {
       onPark: () => liveCalls++,
       onClose: () => liveCalls++,
     });
+    flush();
 
     expect(action("floating")).toBe(pressed);
     expect(pressed.getAttribute("aria-pressed")).toBe("true");
@@ -128,6 +129,7 @@ describe("PaneTools tab-bar actions", () => {
     let floatingButton = action("floating");
     expect(mouseDown(floatingButton).defaultPrevented).toBe(true);
     floatingButton.click();
+    flush();
     expect(floating()).toBe(true);
     floatingButton = action("floating");
     expect(floatingButton.getAttribute("aria-pressed")).toBe("true");
@@ -135,6 +137,7 @@ describe("PaneTools tab-bar actions", () => {
       "Return to tiling",
     );
     floatingButton.click();
+    flush();
     expect(floating()).toBe(false);
     expect(action("floating").getAttribute("aria-label")).toContain(
       "Make floating",
@@ -143,6 +146,7 @@ describe("PaneTools tab-bar actions", () => {
     let soloButton = action("solo");
     expect(mouseDown(soloButton).defaultPrevented).toBe(true);
     soloButton.click();
+    flush();
     expect(solo()).toBe(true);
     soloButton = action("solo");
     expect(soloButton.getAttribute("aria-pressed")).toBe("true");
@@ -150,6 +154,7 @@ describe("PaneTools tab-bar actions", () => {
       "Restore all panes",
     );
     soloButton.click();
+    flush();
     expect(solo()).toBe(false);
     expect(action("solo").getAttribute("aria-label")).toContain(
       "Zoom this pane",

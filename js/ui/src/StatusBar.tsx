@@ -1,8 +1,8 @@
 import { TerminalBadge } from "./TerminalIndicators";
 import { WebPaneNav } from "./WebPaneNav";
 import type { WebPaneHandle } from "./WebPane";
-import { Show, For, Index, createMemo, createSignal, type JSX } from "solid-js";
-import { onMount, onCleanup } from "solid-js";
+import { Show, For, createMemo, createSignal, onSettled } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import type {
   YasSession,
   YasSurface,
@@ -337,15 +337,15 @@ export function StatusBar(props: {
     if (!next) setMenuOpen(false);
   };
 
-  onMount(() => {
+  onSettled(() => {
     measure();
+    let ro: ResizeObserver | undefined;
     if (typeof ResizeObserver !== "undefined") {
       // Both ends move on their own: the identity with the window, the cluster
       // with what the bar carries (an editor brings Save/Def/Refs with it).
-      const ro = new ResizeObserver(() => measure());
+      ro = new ResizeObserver(() => measure());
       if (identityEl) ro.observe(identityEl);
       if (clusterEl) ro.observe(clusterEl);
-      onCleanup(() => ro.disconnect());
     }
     const onPressStart = (e: PointerEvent | TouchEvent) => {
       if (menuOpen() && clusterEl && !clusterEl.contains(e.target as Node))
@@ -371,11 +371,12 @@ export function StatusBar(props: {
     // pointer event, especially when a touched control owns touch activation.
     document.addEventListener("touchstart", onPressStart, true);
     document.addEventListener("keydown", onKeyDown, true);
-    onCleanup(() => {
+    return () => {
+      ro?.disconnect();
       document.removeEventListener("pointerdown", onPressStart, true);
       document.removeEventListener("touchstart", onPressStart, true);
       document.removeEventListener("keydown", onKeyDown, true);
-    });
+    };
   });
 
   // Count connections by bucket: ok / busy / bad
@@ -726,7 +727,7 @@ export function StatusBar(props: {
             title={t("statusbar.more")}
             aria-label={t("statusbar.more")}
             aria-haspopup="menu"
-            aria-expanded={menuOpen()}
+            aria-expanded={menuOpen() ? "true" : "false"}
           >
             {"\u22EF"}
           </TapButton>
@@ -817,7 +818,9 @@ export function StatusBar(props: {
           role="status"
           aria-label={worstStatus()}
           aria-haspopup={!props.onRemotes ? "dialog" : undefined}
-          aria-expanded={!props.onRemotes ? connectionOpen() : undefined}
+          aria-expanded={
+            !props.onRemotes ? (connectionOpen() ? "true" : "false") : undefined
+          }
           onActivate={activateConnectionStatus}
           disabled={!connectionActionable()}
           style={{
@@ -1014,7 +1017,7 @@ function ConnectionStatusPopover(props: {
         "z-index": z.statusMenu,
       }}
     >
-      <Index each={props.connections}>
+      <For keyed={false} each={props.connections}>
         {(connection, index) => (
           <div
             data-yas-connection-status={connection().status}
@@ -1137,7 +1140,7 @@ function ConnectionStatusPopover(props: {
             </Show>
           </div>
         )}
-      </Index>
+      </For>
     </div>
   );
 }
@@ -2152,7 +2155,7 @@ function RenderTimeline(props: {
   const pixelW = Math.max(1, Math.ceil(W * dpr));
   const columnMaxMs = new Float32Array(pixelW);
 
-  onMount(() => {
+  onSettled(() => {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     const draw = () => {
@@ -2224,9 +2227,9 @@ function RenderTimeline(props: {
     };
     draw();
     timer = setInterval(draw, DEBUG_GRAPH_INTERVAL_MS);
-    onCleanup(() => {
+    return () => {
       if (timer !== undefined) clearInterval(timer);
-    });
+    };
   });
 
   return (
@@ -2253,7 +2256,7 @@ function NetTimeline(props: {
   const rxColumns = new Uint32Array(pixelW);
   const txColumns = new Uint32Array(pixelW);
 
-  onMount(() => {
+  onSettled(() => {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     const draw = () => {
@@ -2322,9 +2325,9 @@ function NetTimeline(props: {
     };
     draw();
     timer = setInterval(draw, DEBUG_GRAPH_INTERVAL_MS);
-    onCleanup(() => {
+    return () => {
       if (timer !== undefined) clearInterval(timer);
-    });
+    };
   });
 
   return (
@@ -2356,7 +2359,7 @@ function SurfaceTimeline(props: {
   const byteColumns = new Uint32Array(pixelW);
   const keyColumns = new Uint8Array(pixelW);
 
-  onMount(() => {
+  onSettled(() => {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     const draw = () => {
@@ -2421,9 +2424,9 @@ function SurfaceTimeline(props: {
     };
     draw();
     timer = setInterval(draw, DEBUG_GRAPH_INTERVAL_MS);
-    onCleanup(() => {
+    return () => {
       if (timer !== undefined) clearInterval(timer);
-    });
+    };
   });
 
   return (

@@ -1,6 +1,6 @@
 import { defineConfig } from "vite";
 import { dropWasmUrlFallback } from "../vite-wasm-fallback.mts";
-import solid from "vite-plugin-solid";
+import solid from "@solidjs/vite-plugin";
 import tailwindcss from "@tailwindcss/vite";
 import { lezer } from "@lezer/generator/rollup";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -13,7 +13,7 @@ const isBuild = process.argv.includes("build");
 
 export default defineConfig({
   plugins: [
-    solid({ hot: false }),
+    solid({ refresh: false }),
     tailwindcss(),
     lezer(),
     {
@@ -51,7 +51,7 @@ export default bytes.buffer;
         "../../crates/browser/pkg/yas_browser.js",
       ),
     },
-    dedupe: ["solid-js"],
+    dedupe: ["solid-js", "@solidjs/web"],
   },
   server: {
     hmr: false,

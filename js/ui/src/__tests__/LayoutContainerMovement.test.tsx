@@ -1,8 +1,8 @@
 import { PALETTES, type YasWorkspace } from "@yas-run/core";
 import { enumeratePanes, type WorkspaceLayout } from "@yas-run/core/layout";
 import { YasWorkspaceProvider } from "@yas-run/solid";
-import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
+import { flush, createSignal } from "solid-js";
+import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { handlePrefixKey, disarmPrefix } from "../keyPrefix";
 import { LayoutContainer } from "../layout/LayoutContainer";
@@ -200,6 +200,7 @@ it.each(["horizontal", "vertical"] as const)(
     };
     for (let iteration = 0; iteration < 3; iteration++) {
       split("surface:dev:9", "0", direction);
+      flush();
       await Promise.resolve();
       vi.advanceTimersByTime(50);
       check();
@@ -208,6 +209,7 @@ it.each(["horizontal", "vertical"] as const)(
         "0",
         direction === "horizontal" ? "vertical" : "horizontal",
       );
+      flush();
       await Promise.resolve();
       vi.advanceTimersByTime(50);
       check();
@@ -230,6 +232,7 @@ it.each(["horizontal", "vertical"] as const)(
     check();
     for (let toggle = 0; toggle < 2; toggle++) {
       (actions as PaneToolActions | null)?.floating?.onToggle();
+      flush();
       await Promise.resolve();
       vi.advanceTimersByTime(50);
       check();
@@ -423,6 +426,7 @@ it("moves through the tiled tree without geometry and leaves floating frames unt
     handlePrefixKey(
       new KeyboardEvent("keydown", { key: "ArrowLeft", shiftKey: true }),
     );
+    flush();
   };
   moveLeft();
   expect(assignments!.assignments).toEqual({
@@ -446,6 +450,7 @@ it("moves through the tiled tree without geometry and leaves floating frames unt
   expect(layout()).toBe(edge);
   // A floating move with no usable viewport is a no-op, never a tiled edit.
   focusPane!("0");
+  flush();
   moveLeft();
   expect(layout()).toBe(edge);
   expect(assignments!.assignments[focus!]).toBe("surface:dev:7");

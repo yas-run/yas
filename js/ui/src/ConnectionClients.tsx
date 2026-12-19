@@ -14,7 +14,7 @@
  */
 
 import { TapButton } from "./TapButton";
-import { createSignal, Index, onCleanup, Show } from "solid-js";
+import { createSignal, For, onCleanup, Show } from "solid-js";
 import type {
   YasClientInfo,
   YasClientList,
@@ -230,11 +230,9 @@ export function ConnectionClients(props: {
               </PanelEmpty>
             }
           >
-            {/* Index, not For: every catalog push allocates fresh objects, so a
-                reference-keyed For would dispose and rebuild each row once a
-                second and drop keyboard focus mid-confirmation. Rows are sorted
-                by client id, so position is stable. */}
-            <Index each={list().clients}>
+            {/* Keep rows by position to preserve keyboard focus during confirmation.
+                Each catalog push creates new objects sorted by client id. */}
+            <For keyed={false} each={list().clients}>
               {(client) => (
                 <PanelRow theme={theme()} scale={scale()}>
                   <div
@@ -367,7 +365,7 @@ export function ConnectionClients(props: {
                       // A coarse paste guard only — maxLength counts UTF-16
                       // units, so reasonTooLong() is what actually enforces
                       // the cap.
-                      maxLength={CLIENT_DISCONNECT_REASON_MAX_BYTES}
+                      maxlength={CLIENT_DISCONNECT_REASON_MAX_BYTES}
                       placeholder={t("clients.reasonPlaceholder")}
                       aria-label={t("clients.reasonLabel")}
                       // autofocus is only honoured at parse time, and this
@@ -424,7 +422,7 @@ export function ConnectionClients(props: {
                         </div>
                       }
                     >
-                      <Index each={client().subscriptions}>
+                      <For keyed={false} each={client().subscriptions}>
                         {(subscription) => (
                           <div>
                             {formatClientSubscription(
@@ -435,7 +433,7 @@ export function ConnectionClients(props: {
                             )}
                           </div>
                         )}
-                      </Index>
+                      </For>
                     </Show>
                   </div>
 
@@ -453,7 +451,7 @@ export function ConnectionClients(props: {
                         </div>
                       }
                     >
-                      <Index each={client().terminals}>
+                      <For keyed={false} each={client().terminals}>
                         {(terminal) => (
                           <div
                             style={{
@@ -476,7 +474,7 @@ export function ConnectionClients(props: {
                             </code>
                           </div>
                         )}
-                      </Index>
+                      </For>
                     </Show>
                   </div>
 
@@ -494,7 +492,7 @@ export function ConnectionClients(props: {
                         </div>
                       }
                     >
-                      <Index each={client().surfaces}>
+                      <For keyed={false} each={client().surfaces}>
                         {(surface) => (
                           <div
                             style={{
@@ -518,12 +516,12 @@ export function ConnectionClients(props: {
                             </code>
                           </div>
                         )}
-                      </Index>
+                      </For>
                     </Show>
                   </div>
                 </PanelRow>
               )}
-            </Index>
+            </For>
           </Show>
         )}
       </Show>

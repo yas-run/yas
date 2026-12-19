@@ -25,7 +25,7 @@
  */
 
 import { TapButton } from "./TapButton";
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { createSignal, For, Show, createEffect } from "solid-js";
 import type {
   YasSession,
   YasSurface,
@@ -77,31 +77,33 @@ export function ConnectionPanels(props: {
 
   // One watch per connection, for both extension channels at once — the answer
   // is a property of the server's registry, not of either panel.
-  createEffect(() => {
-    const connection = props.workspace.getConnection(props.connectionId);
-    setServed(new Set<string>());
-    if (!connection) return;
-    let live = true;
-    let stop: (() => void) | null = null;
-    void followChannelNames(
-      connection,
-      [XDG_DESKTOP_CHANNEL, MUSTER_CHANNEL, SYSTEMD_CHANNEL],
-      (present) => {
-        // Copied, because the watch keeps one set and mutates it in place: a
-        // signal handed the same object twice never sees a change.
-        if (live) setServed(new Set(present));
-      },
-    ).then((release) => {
-      // A watch that arrives after this effect was torn down is released at
-      // once; it holds a channel ID on the server until it is.
-      if (live) stop = release;
-      else release();
-    });
-    onCleanup(() => {
-      live = false;
-      stop?.();
-    });
-  });
+  createEffect(
+    () => props.workspace.getConnection(props.connectionId),
+    (connection) => {
+      setServed(new Set<string>());
+      if (!connection) return;
+      let live = true;
+      let stop: (() => void) | null = null;
+      void followChannelNames(
+        connection,
+        [XDG_DESKTOP_CHANNEL, MUSTER_CHANNEL, SYSTEMD_CHANNEL],
+        (present) => {
+          // Copied, because the watch keeps one set and mutates it in place: a
+          // signal handed the same object twice never sees a change.
+          if (live) setServed(new Set(present));
+        },
+      ).then((release) => {
+        // A watch that arrives after this effect was torn down is released at
+        // once; it holds a channel ID on the server until it is.
+        if (live) stop = release;
+        else release();
+      });
+      return () => {
+        live = false;
+        stop?.();
+      };
+    },
+  );
 
   const tabs = (): Tab[] => {
     const available: Tab[] = [];
@@ -124,7 +126,10 @@ export function ConnectionPanels(props: {
   // Published for the tile's own card, which has to name this tab while these
   // panels are unmounted (`connectionTab.ts`). Only the mounted panels know
   // which tabs the server serves, so only they can resolve it.
-  createEffect(() => setShownTab(props.connectionId, tab()));
+  createEffect(
+    () => [props.connectionId, tab()] as const,
+    ([id, current]) => setShownTab(id, current),
+  );
 
   return (
     <Show
@@ -177,7 +182,7 @@ export function ConnectionPanels(props: {
                 type="button"
                 role="tab"
                 data-connection-tab={name}
-                aria-selected={tab() === name}
+                aria-selected={tab() === name ? "true" : "false"}
                 onClick={() => pickTab(props.connectionId, name)}
                 style={{
                   ...ui.btn,

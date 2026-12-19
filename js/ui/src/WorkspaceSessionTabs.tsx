@@ -209,7 +209,7 @@ function WorkspaceSessionTabControls(
                   ref={(element) => tabRefs.set(id, element)}
                   type="button"
                   role="tab"
-                  aria-selected={selected()}
+                  aria-selected={selected() ? "true" : "false"}
                   tabindex={selected() ? 0 : -1}
                   title={session().name}
                   style={mergeStyle(ui.btn, {
