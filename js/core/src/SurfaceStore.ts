@@ -1748,7 +1748,16 @@ export class SurfaceStore {
       return;
     }
 
-    if (entry.pendingKeyframe && !isKey) {
+    // Only the encoded extent identifies a stream transition. A composite
+    // resize can arrive on either side of the keyframe or leave this
+    // viewer's downscaled stream unchanged.
+    const streamDimensionsChanged =
+      entry.lastConfiguredWidth > 0 &&
+      entry.lastConfiguredHeight > 0 &&
+      (width !== entry.lastConfiguredWidth ||
+        height !== entry.lastConfiguredHeight);
+    if (!isKey && (entry.pendingKeyframe || streamDimensionsChanged)) {
+      entry.pendingKeyframe = true;
       this._diag.dropped++;
       this._surfaceDrops.set(
         surfaceId,
@@ -1759,7 +1768,7 @@ export class SurfaceStore {
       // Deltas arriving while we wait mean the keyframe this flag was set
       // for may never come on its own — the reconfigure path relies on the
       // server's promise that a rebuilt session opens with one, and that
-      // opening frame can be lost.  Ask instead of dropping forever.  The
+      // opening frame can be lost.  Ask instead of dropping forever.
       // Share the recovery budget with decoder errors. An asynchronous
       // decoder failure removes its decoder; without the shared budget, the
       // first delta seen by each replacement decoder could send a second
@@ -1784,11 +1793,6 @@ export class SurfaceStore {
     // flushed asynchronously; its output callback rejects it by identity.
     // Discard presentation and correlation state with it so nothing from
     // the thumbnail stream can be painted or matched after the restore.
-    const streamDimensionsChanged =
-      entry.lastConfiguredWidth > 0 &&
-      entry.lastConfiguredHeight > 0 &&
-      (width !== entry.lastConfiguredWidth ||
-        height !== entry.lastConfiguredHeight);
     if (isKey && streamDimensionsChanged) {
       entry = this.replaceDecoder(surfaceId, codec, width, height);
       if (!entry) {
@@ -2295,8 +2299,6 @@ export class SurfaceStore {
       // mounted canvases would retain the geometry from the start of the drag
       // while pointer coordinates kept following the server.
       if (!significant) return;
-      const resolutionChanged =
-        surface.width !== width || surface.height !== height;
       // Surface objects are change tokens for mounted canvases. Replacing the
       // value makes a resize trigger a fresh layout/input geometry pass;
       // mutating it in place made `prev !== current` stay false and left the
@@ -2319,31 +2321,6 @@ export class SurfaceStore {
             : surface.logicalHeight,
       };
       this.surfaces.set(surfaceId, resized);
-      // Only the physical size reaches the decoder.  A logical-only
-      // change is a presentation change — the stream keeps arriving at
-      // the same resolution, so tearing the presenter down and spending a
-      // keyframe on it would cost a visible stall for nothing.
-      if (resolutionChanged) {
-        // Flush any queued frames from the old resolution.  Without this,
-        // stale VideoFrames occupy the decode buffer pool and the presenter
-        // draws a wrong-sized frame, stalling the pipeline.  Discarding
-        // resets `initialized` so the first frame at the new resolution
-        // paints synchronously (fast path).
-        this.discardPresenter(surfaceId);
-        // Proactively ask the server for a keyframe at the new dimensions
-        // and drop any delta frames that arrive before it.  The decoder
-        // must be reconfigured with the new SPS/PPS (H.264) or size hint
-        // anyway, so a keyframe is mandatory; waiting passively for the
-        // server to produce one adds an extra round-trip to the recovery.
-        const entry = this.decoders.get(surfaceId);
-        if (entry) {
-          entry.pendingKeyframe = true;
-          if (!entry.keyframeRequested) {
-            entry.keyframeRequested = true;
-            this._keyframeSender?.(surfaceId);
-          }
-        }
-      }
       this.emitChange();
     }
   }

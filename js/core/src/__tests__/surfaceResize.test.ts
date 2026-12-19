@@ -307,6 +307,20 @@ describe("driveSurfaceResize", () => {
     ]);
   });
 
+  it("waits only for the remaining throttle time since the last send", () => {
+    const { target, resizes } = fakeTarget();
+    const driver = driveSurfaceResize(target, container(800, 600));
+    vi.advanceTimersByTime(24);
+    resizeTo(820, 600);
+    vi.advanceTimersByTime(6);
+    expect(resizes.at(-1)).toEqual([820, 600, 120]);
+    vi.advanceTimersByTime(40);
+    resizeTo(820, 600);
+    vi.stubGlobal("devicePixelRatio", 2);
+    driver.reapply();
+    expect(resizes.at(-1)).toEqual([1640, 1200, 240]);
+  });
+
   it("keeps forwarding the latest size during a sustained drag", () => {
     const { target, resizes } = fakeTarget();
     driveSurfaceResize(target, container(800, 600));

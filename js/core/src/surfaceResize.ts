@@ -59,14 +59,6 @@ export function clampZoom(zoom: number | undefined): number {
  */
 const RESIZE_THROTTLE_MS = 30;
 
-/**
- * If no resize event for this long, the next one is treated as the start of a
- * fresh drag and fires immediately — so each user-visible drag gets a
- * leading-edge dispatch and the perceived reaction is bounded by RTT rather
- * than the trailing edge of the throttle.
- */
-const DRAG_GAP_MS = 250;
-
 function fallbackScale120(): number {
   return Math.round((globalThis.devicePixelRatio || 1) * 120);
 }
@@ -93,12 +85,7 @@ export function driveSurfaceResize(
 
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingResize: { w: number; h: number; scale120: number } | null = null;
-  /** Negative infinity rather than 0, so the *first* box a view ever reports
-   *  always counts as a drag start and dispatches at wire speed.  Anchoring at
-   *  0 made that depend on when in the page's life the view happened to mount:
-   *  within the first {@link DRAG_GAP_MS} of load the first size waited out the
-   *  throttle interval, and after it did not. */
-  let lastResizeAt = Number.NEGATIVE_INFINITY;
+  let lastSentAt = Number.NEGATIVE_INFINITY;
   let lastSentW = 0;
   let lastSentH = 0;
   let lastSentScale120 = 0;
@@ -107,6 +94,7 @@ export function driveSurfaceResize(
   const send = (w: number, h: number, scale120: number) => {
     if (w === lastSentW && h === lastSentH && scale120 === lastSentScale120)
       return;
+    lastSentAt = performance.now();
     lastSentW = w;
     lastSentH = h;
     lastSentScale120 = scale120;
@@ -131,7 +119,7 @@ export function driveSurfaceResize(
       resizeTimer = undefined;
       pendingResize = null;
       lastSentW = lastSentH = lastSentScale120 = 0;
-      lastResizeAt = Number.NEGATIVE_INFINITY;
+      lastSentAt = Number.NEGATIVE_INFINITY;
       if (lastBox) target.setDisplaySize(null);
       lastBox = null;
       return;
@@ -169,25 +157,16 @@ export function driveSurfaceResize(
     );
     target.setDisplaySize(w, h, scale120, cssScale120);
     lastBox = { cssW, cssH };
-    const now = performance.now();
-    const isDragStart = now - lastResizeAt > DRAG_GAP_MS;
-    lastResizeAt = now;
+    // Throttle from the last actual send. Duplicate layout notifications
+    // must not delay the next resize or zoom by another full interval.
+    const remaining = RESIZE_THROTTLE_MS - (performance.now() - lastSentAt);
     pendingResize = { w, h, scale120 };
-    // Leading edge: first event of a new interaction dispatches at wire speed
-    // so the server pipeline (configure -> repaint -> encode) starts as soon as
-    // possible.
-    if (isDragStart) {
+    if (remaining <= 0) {
       clearTimeout(resizeTimer);
-      resizeTimer = undefined;
       flushPendingResize();
-      return;
+    } else if (resizeTimer === undefined) {
+      resizeTimer = setTimeout(flushPendingResize, Math.ceil(remaining));
     }
-    // Keep one timer alive instead of resetting it for every observer event.
-    // Its callback forwards the newest box seen in the interval, making this a
-    // latest-value throttle during a drag and its trailing-edge delivery after
-    // the drag ends.
-    if (resizeTimer === undefined)
-      resizeTimer = setTimeout(flushPendingResize, RESIZE_THROTTLE_MS);
   };
 
   let observer: ResizeObserver | null = null;
