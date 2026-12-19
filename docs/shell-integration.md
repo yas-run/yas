@@ -151,7 +151,7 @@ shell emits nothing keeps an empty journal; `yas terminal journal` says so.
 In the browser, press **Ctrl+B**, release it, then press **PageUp** to put
 the previous prompt at the top of the terminal. **Ctrl+B PageDown** moves
 forward and returns to live output after the last scrollable prompt.
-**Ctrl+B ?** lists these keys.
+**Ctrl+B ?** lists these keys in [keyboard help](screenshots/terminal-prompt-help.png).
 
 YAS uses prompt starts (`OSC 133;A` or `OSC 633;A`) in retained scrollback.
 The shortcuts need an enabled journal and a shell that emits those markers.
@@ -186,6 +186,8 @@ Progress appears along the bottom edge of the terminal, preview and switcher
 entry. Normal progress takes a percentage from 0 to 100. Error and pause
 accept an optional percentage.
 
+![The left pane requests attention at 64% while the focused right pane shows 38%](screenshots/terminal-progress.png)
+
 YAS routes notifications through the browser's existing notification center.
 The [kitty OSC 99](https://sw.kovidgoyal.net/kitty/desktop-notifications/)
 subset includes multipart title, body and buttons, base64 chunks, urgency,
@@ -195,3 +197,5 @@ prepared to read the response from its PTY. YAS keeps four active messages
 per terminal, each with up to 8 KiB of text and eight buttons. Badges accept
 up to 256 UTF-8 bytes. YAS displays plain text and skips badge interpolation,
 notification images and sounds.
+
+![A terminal notification with a Review action](screenshots/terminal-notification.png)
