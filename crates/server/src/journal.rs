@@ -70,7 +70,7 @@ pub enum MarkKind {
 /// reads. A cap is required rather than merely tidy: without one, a stream
 /// that opens an OSC and never terminates it would grow this buffer without
 /// bound.
-pub const CARRY_MAX: usize = 512;
+pub const CARRY_MAX: usize = 16 * 1024;
 
 /// Longest command line retained per record.
 pub fn command_max() -> usize {
@@ -196,20 +196,19 @@ fn decode_vscode_command(params: &[u8]) -> String {
 /// not end mid-sequence. Only an OSC introducer counts: a trailing `ESC`
 /// alone is also retained, since the `]` may be the next chunk's first byte.
 pub fn unterminated_osc_tail(data: &[u8]) -> Option<usize> {
-    // Scan backwards for the last ESC; if any terminator follows it, the
-    // sequence closed inside this chunk and nothing needs carrying.
-    let esc = data.iter().rposition(|&b| b == 0x1b)?;
-    if esc + 1 < data.len() && data[esc + 1] != b']' {
-        return None;
+    // A final ESC might be the first byte of ST. Keep the introducer
+    // with it until the following byte disambiguates ESC ] and ESC \.
+    let before_st = data.strip_suffix(b"\x1b").unwrap_or(data);
+    if let Some(esc) = before_st.iter().rposition(|&b| b == 0x1b)
+        && data.len() - esc <= CARRY_MAX
+        && before_st[esc..].starts_with(b"\x1b]")
+        && !before_st[esc..]
+            .iter()
+            .any(|b| matches!(b, 0x07 | 0x18 | 0x1a))
+    {
+        return Some(esc);
     }
-    let mut i = esc + 2;
-    while i < data.len() {
-        if data[i] == 0x07 || (data[i] == 0x1b && i + 1 < data.len() && data[i + 1] == b'\\') {
-            return None;
-        }
-        i += 1;
-    }
-    (data.len() - esc <= CARRY_MAX).then_some(esc)
+    (before_st.len() < data.len()).then_some(before_st.len())
 }
 
 /// What the journal state machine is waiting for.
@@ -230,6 +229,8 @@ enum State {
 /// is running now.
 pub struct CommandJournal {
     records: VecDeque<CommandRecord>,
+    /// Prompt starts include the current prompt, even before a command runs.
+    prompts: VecDeque<u64>,
     state: State,
     /// The record for the running command, moved into `records` on `D`.
     open: Option<CommandRecord>,
@@ -250,6 +251,7 @@ impl Default for CommandJournal {
     fn default() -> Self {
         Self {
             records: VecDeque::new(),
+            prompts: VecDeque::new(),
             state: State::Idle,
             open: None,
             declared_command: None,
@@ -274,6 +276,34 @@ pub struct MarkContext<'a> {
 }
 
 impl CommandJournal {
+    /// Place the adjacent retained prompt at the top of the viewport.
+    /// Moving forward past the last scrollable prompt returns to live output.
+    pub fn prompt_offset(
+        &self,
+        oldest: u64,
+        history: usize,
+        current: usize,
+        previous: bool,
+    ) -> usize {
+        if !self.prompts.iter().any(|&seq| seq >= oldest) {
+            return current;
+        }
+        let top = oldest.saturating_add(history as u64);
+        let here = top.saturating_sub(current as u64);
+        if previous {
+            self.prompts
+                .iter()
+                .rev()
+                .find(|&&seq| seq >= oldest && seq < here)
+                .map_or(current, |&seq| (top - seq) as usize)
+        } else {
+            self.prompts
+                .iter()
+                .find(|&&seq| seq > here)
+                .map_or(0, |&seq| top.saturating_sub(seq) as usize)
+        }
+    }
+
     pub fn next_index(&self) -> u64 {
         self.next_index
     }
@@ -330,6 +360,12 @@ impl CommandJournal {
         }
         match &mark.kind {
             MarkKind::PromptStart => {
+                if self.prompts.back().copied() != Some(ctx.cursor_seq) {
+                    self.prompts.push_back(ctx.cursor_seq);
+                    if self.prompts.len() > self.max_records {
+                        self.prompts.pop_front();
+                    }
+                }
                 // A prompt while a command is running means the command ended
                 // without saying so — Ctrl-C, a shell that only emits A, or a
                 // reset. Close it honestly rather than leaving it running
@@ -441,6 +477,7 @@ impl CommandJournal {
     /// commands describe output that has been reset away.
     pub fn reset(&mut self) {
         self.records.clear();
+        self.prompts.clear();
         self.open = None;
         self.declared_command = None;
         self.state = State::Idle;
@@ -715,6 +752,20 @@ mod tests {
             journal.apply(mark, &ctx(*seq, 0));
         }
         journal
+    }
+
+    #[test]
+    fn prompt_navigation_skips_duplicate_and_evicted_rows() {
+        let prompt = |seq| (mark(MarkKind::PromptStart), seq);
+        let mut journal = run(&[prompt(1), prompt(15), prompt(23), prompt(23), prompt(32)]);
+        // Live viewport starts on row 30 and row 1 is gone.
+        assert_eq!(journal.prompt_offset(10, 20, 0, true), 7);
+        assert_eq!(journal.prompt_offset(10, 20, 7, true), 15);
+        assert_eq!(journal.prompt_offset(10, 20, 15, true), 15);
+        assert_eq!(journal.prompt_offset(10, 20, 15, false), 7);
+        assert_eq!(journal.prompt_offset(10, 20, 7, false), 0);
+        journal.reset();
+        assert_eq!(journal.prompt_offset(10, 20, 7, false), 7);
     }
 
     #[test]

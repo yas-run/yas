@@ -9,6 +9,7 @@ const state = vi.hoisted(() => {
   const changes = new Set<() => void>();
   const activations = new Set<(id: bigint) => void>();
   const connection = {
+    onTermAttention: () => () => {},
     surfaceStore: {
       getSurfaces: () => surfaces,
       onChange: (fn: () => void) => {

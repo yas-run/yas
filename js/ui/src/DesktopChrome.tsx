@@ -13,6 +13,11 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import {
+  YAS_TERMINAL_NOTIFICATION_ACTIVATE,
+  YAS_TERMINAL_NOTIFICATION_DISMISS,
+  YAS_TERMINAL_NOTIFICATION_FOCUS,
+  YAS_TERMINAL_NOTIFICATION_INVISIBLE,
+  YAS_TERMINAL_NOTIFICATION_UNFOCUSED,
   MENU_NODE_CHECKMARK,
   MENU_NODE_ENABLED,
   MENU_NODE_RADIO,
@@ -82,6 +87,7 @@ type NotificationEntry = {
   bootGeneration: bigint | null;
   readOnly: boolean;
   item: DesktopNotification;
+  terminal?: { id: string; generation: number; focus: boolean };
 };
 
 type Toast = NotificationEntry & { key: string };
@@ -1506,6 +1512,9 @@ function MenuNodes(props: {
 }
 
 export function DesktopChrome(props: {
+  focusedAssignment?: string | null;
+  isTerminalVisible?: (id: string) => boolean;
+  onFocusTerminal?: (id: string) => void;
   workspace: YasWorkspace;
   connections: readonly YasConnectionSnapshot[];
   connectionLabels: ReadonlyMap<string, string>;
@@ -1605,8 +1614,11 @@ export function DesktopChrome(props: {
   const desktopEnabled = createMemo(() =>
     props.connections.some((connection) => connection.supportsDesktop),
   );
+  const [terminalEntries, setTerminalEntries] = createSignal<
+    NotificationEntry[]
+  >([]);
   const notifications = createMemo<NotificationEntry[]>(() => {
-    const entries: NotificationEntry[] = [];
+    const entries = [...terminalEntries()];
     for (const snapshot of props.connections) {
       const connection = props.workspace.getConnection(snapshot.id);
       if (!snapshot.supportsDesktop || !connection) continue;
@@ -1623,8 +1635,45 @@ export function DesktopChrome(props: {
     return entries;
   });
 
+  const actOnTerminal = async (entry: NotificationEntry, action: number) => {
+    const origin = entry.terminal;
+    const connection = props.workspace.getConnection(entry.connectionId);
+    if (
+      !origin ||
+      !connection ||
+      connection.getSnapshot().bootGeneration !== entry.bootGeneration
+    )
+      return;
+    try {
+      await connection.terminalNotificationAction(
+        origin.id,
+        origin.generation,
+        entry.item.revision,
+        action,
+      );
+      if (
+        action !== YAS_TERMINAL_NOTIFICATION_DISMISS &&
+        origin.focus &&
+        connection.getSession(origin.id)?.generation === origin.generation
+      ) {
+        setBellOpen(false);
+        props.onFocusTerminal?.(origin.id);
+      }
+    } catch {
+      // A replacement, restart or action from another viewer won the race.
+      // Never focus a different generation or replay an action after reconnect.
+    }
+  };
+
   const invoke = (entry: NotificationEntry, key: string | null) => {
     if (entry.readOnly) return;
+    if (entry.terminal) {
+      void actOnTerminal(
+        entry,
+        key === null ? YAS_TERMINAL_NOTIFICATION_ACTIVATE : Number(key),
+      );
+      return;
+    }
     const store = props.workspace.getConnection(
       entry.connectionId,
     )?.desktopStore;
@@ -1636,6 +1685,10 @@ export function DesktopChrome(props: {
   };
   const dismiss = (entry: NotificationEntry) => {
     if (entry.readOnly) return;
+    if (entry.terminal) {
+      void actOnTerminal(entry, YAS_TERMINAL_NOTIFICATION_DISMISS);
+      return;
+    }
     props.workspace
       .getConnection(entry.connectionId)
       ?.desktopStore.dismiss(entry.item.notificationId, entry.item.revision);
@@ -1701,6 +1754,97 @@ export function DesktopChrome(props: {
     }
   };
 
+  // Catalogue replacement and unrelated grid updates must not re-toast an
+  // old entry. Remember suppressed occasions too, until their revision retires.
+  let seen = new Map<string, NotificationEntry | null>();
+  const pendingDelivery = new WeakSet<NotificationEntry>();
+  const emptyImage = { width: 0, height: 0, png: new Uint8Array() };
+  createEffect(() => {
+    const next = new Map<string, NotificationEntry | null>();
+    const entries: NotificationEntry[] = [];
+    for (const snapshot of props.connections) {
+      for (const session of snapshot.sessions ?? []) {
+        if (session.state === "closed" || !session.generation) continue;
+        for (const notice of session.notifications ?? []) {
+          // Native Desktop handles are positive u64s. A negative composite
+          // keeps terminal identities distinct even in service-worker clicks.
+          const notificationId = -(
+            (session.ptyId << 96n) |
+            (BigInt(session.generation) << 64n) |
+            notice.revision
+          );
+          const key =
+            notificationKey(snapshot.id, notificationId) +
+            "/" +
+            snapshot.bootGeneration;
+          let entry = seen.get(key);
+          if (entry === undefined) {
+            const visible = document.visibilityState === "visible";
+            const suppressed =
+              visible &&
+              ((notice.flags & YAS_TERMINAL_NOTIFICATION_UNFOCUSED &&
+                props.focusedAssignment === session.id &&
+                document.hasFocus()) ||
+                (notice.flags & YAS_TERMINAL_NOTIFICATION_INVISIBLE &&
+                  props.isTerminalVisible?.(session.id)));
+            entry = suppressed
+              ? null
+              : {
+                  connectionId: snapshot.id,
+                  connectionLabel:
+                    props.connectionLabels.get(snapshot.id) ?? "",
+                  bootGeneration: snapshot.bootGeneration,
+                  readOnly: props.readOnlyConnections.has(snapshot.id),
+                  terminal: {
+                    id: session.id,
+                    generation: session.generation,
+                    focus: !!(notice.flags & YAS_TERMINAL_NOTIFICATION_FOCUS),
+                  },
+                  item: {
+                    notificationId,
+                    revision: notice.revision,
+                    urgency: notice.urgency,
+                    flags: 0,
+                    timeoutMs: 0,
+                    appName: "Terminal " + session.ptyId,
+                    desktopEntry: "",
+                    summary: notice.title,
+                    body: notice.body,
+                    icon: emptyImage,
+                    image: emptyImage,
+                    actions: [
+                      { key: "default", label: "" },
+                      ...notice.buttons.map((label, index) => ({
+                        key: String(
+                          YAS_TERMINAL_NOTIFICATION_ACTIVATE + index + 1,
+                        ),
+                        label,
+                      })),
+                    ],
+                  },
+                };
+            if (
+              entry &&
+              snapshot.ready &&
+              !entry.readOnly &&
+              notice.revision > (session.initialNotificationRevision ?? 0n)
+            )
+              pendingDelivery.add(entry);
+          }
+          next.set(key, entry);
+          if (entry) entries.push(entry);
+        }
+      }
+    }
+    seen = next;
+    setTerminalEntries((old) =>
+      old.length === entries.length &&
+      old.every((item, i) => item === entries[i])
+        ? old
+        : entries,
+    );
+  });
+
   createEffect(() => {
     const cleanups: (() => void)[] = [];
     for (const snapshot of props.connections) {
@@ -1760,6 +1904,10 @@ export function DesktopChrome(props: {
         ),
       ),
     );
+    // Deliver only after the new catalogue is visible to the toast filter.
+    for (const entry of terminalEntries()) {
+      if (pendingDelivery.delete(entry)) raise(entry);
+    }
     for (const [key, shown] of nativeShown) {
       const current = notifications().find(
         (entry) =>
@@ -2070,8 +2218,8 @@ export function DesktopChrome(props: {
       </Show>
       <Show
         when={
-          desktopEnabled() &&
-          (notifications().length > 0 || permission() !== "granted")
+          notifications().length > 0 ||
+          (desktopEnabled() && permission() !== "granted")
         }
       >
         <TapButton

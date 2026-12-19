@@ -39,6 +39,7 @@ export function HelpOverlay(props: {
         ["Shift+Space", t("help.toggleFloating")],
         ["Enter / Shift+Enter", t("help.openTabOrBeside")],
         ["Tab / Shift+Tab", t("help.prevNextPane")],
+        ["PageUp / PageDown", t("help.promptNavigation")],
         ["z", t("help.soloPane")],
         ["=", t("help.balanceWorkspace")],
         ["q / x", t("help.removeOrClose")],

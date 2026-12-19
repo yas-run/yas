@@ -948,6 +948,7 @@ pub(crate) async fn start_interactive_view_task(
                             let requested = match mode {
                                 terminal::ScrollMode::Absolute => amount,
                                 terminal::ScrollMode::Relative => offset.saturating_add(amount),
+                                terminal::ScrollMode::Prompt => offset,
                             };
                             let rendered =
                                 retained_grid(&mut client, record, &grid, dimensions, requested)

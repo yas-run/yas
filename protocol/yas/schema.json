@@ -999,6 +999,15 @@
           "compression": "allowed",
           "datagram": "forbidden",
           "layout": "max_results:u32 in 1..=MAX_QUERY_RECORDS,query:string_u32 UTF-8 <= MAX_CATALOG_SEARCH_QUERY_BYTES,Extensions; server trims query and performs a case-insensitive regex search across every terminal title, visible grid, and scrollback; invalid or empty regex returns no entries; ResultPrefix + CatalogSearchResult"
+        },
+        {
+          "name": "NOTIFICATION_ACTION",
+          "kind": 22,
+          "direction": "client_to_server",
+          "sensitive": "required",
+          "compression": "allowed",
+          "datagram": "forbidden",
+          "layout": "terminal_handle:u64,generation:u32,revision:u64,action:u8 (0 dismiss, 1 activate, 2..9 button); ResultPrefix"
         }
       ],
       "events": [
@@ -1259,6 +1268,10 @@
         {
           "name": "SCROLL_RELATIVE",
           "value": 1
+        },
+        {
+          "name": "SCROLL_PROMPT",
+          "value": 2
         },
         {
           "name": "SIGNAL_INTERRUPT",
@@ -1555,6 +1568,74 @@
         {
           "name": "STATE_RESOURCE_TAG_EXTENSION",
           "value": 8
+        },
+        {
+          "name": "STATE_ATTENTION_REVISION_EXTENSION",
+          "value": 9
+        },
+        {
+          "name": "STATE_PROGRESS_EXTENSION",
+          "value": 10
+        },
+        {
+          "name": "STATE_BADGE_EXTENSION",
+          "value": 11
+        },
+        {
+          "name": "STATE_NOTIFICATIONS_EXTENSION",
+          "value": 12
+        },
+        {
+          "name": "MAX_BADGE_BYTES",
+          "value": 256
+        },
+        {
+          "name": "MAX_NOTIFICATIONS",
+          "value": 4
+        },
+        {
+          "name": "MAX_NOTIFICATION_TEXT_BYTES",
+          "value": 8192
+        },
+        {
+          "name": "MAX_NOTIFICATION_BUTTONS",
+          "value": 8
+        },
+        {
+          "name": "NOTIFICATION_FOCUS",
+          "value": 1
+        },
+        {
+          "name": "NOTIFICATION_UNFOCUSED",
+          "value": 2
+        },
+        {
+          "name": "NOTIFICATION_INVISIBLE",
+          "value": 4
+        },
+        {
+          "name": "NOTIFICATION_DISMISS",
+          "value": 0
+        },
+        {
+          "name": "NOTIFICATION_ACTIVATE",
+          "value": 1
+        },
+        {
+          "name": "PROGRESS_NORMAL",
+          "value": 1
+        },
+        {
+          "name": "PROGRESS_ERROR",
+          "value": 2
+        },
+        {
+          "name": "PROGRESS_INDETERMINATE",
+          "value": 3
+        },
+        {
+          "name": "PROGRESS_PAUSED",
+          "value": 4
         },
         {
           "name": "LAUNCH_DEADLINE_AFTER_NS_EXTENSION",

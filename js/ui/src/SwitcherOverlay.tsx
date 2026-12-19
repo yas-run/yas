@@ -1,3 +1,4 @@
+import { TerminalBadge, TerminalProgress } from "./TerminalIndicators";
 import { TapArea, TapButton } from "./TapButton";
 import {
   createSignal,
@@ -844,6 +845,7 @@ export function SwitcherOverlay(props: {
       if (
         session.tag.toLowerCase().includes(needle) ||
         (session.title ?? "").toLowerCase().includes(needle) ||
+        (session.badge ?? "").toLowerCase().includes(needle) ||
         (session.command ?? "").toLowerCase().includes(needle) ||
         labelConnIds.has(session.connectionId)
       ) {
@@ -2013,6 +2015,7 @@ export function SwitcherOverlay(props: {
                                   setSelectedIdx(index());
                               }}
                               style={{
+                                position: "relative",
                                 display: "flex",
                                 "align-items": "stretch",
                                 gap: `${scale().tightGap}px`,
@@ -2033,6 +2036,19 @@ export function SwitcherOverlay(props: {
                               }}
                             >
                               <ItemSquare item={item} selected={selected()} />
+                              <Show
+                                when={
+                                  item.type === "session" &&
+                                  sessionsById().get(item.sessionId)
+                                }
+                              >
+                                {(session) => (
+                                  <TerminalProgress
+                                    progress={session().progress}
+                                    theme={theme()}
+                                  />
+                                )}
+                              </Show>
 
                               <div
                                 style={{
@@ -2090,6 +2106,19 @@ export function SwitcherOverlay(props: {
                                   </span>
                                   <Show
                                     when={
+                                      item.type === "session" &&
+                                      sessionsById().get(item.sessionId)
+                                    }
+                                  >
+                                    {(session) => (
+                                      <TerminalBadge
+                                        session={session()}
+                                        theme={theme()}
+                                      />
+                                    )}
+                                  </Show>
+                                  <Show
+                                    when={
                                       (item.type === "session" &&
                                         (item as SessionItem).focused) ||
                                       (item.type === "surface" &&
@@ -2106,8 +2135,10 @@ export function SwitcherOverlay(props: {
                                       reads as decoration. */}
                                   <Show
                                     when={
-                                      item.type === "surface" &&
-                                      (item as SurfaceItem).attention
+                                      (item.type === "surface" &&
+                                        item.attention) ||
+                                      (item.type === "session" &&
+                                        props.hasAttention?.(item.sessionId))
                                     }
                                   >
                                     {/* ui.badge's metrics written out rather

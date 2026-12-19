@@ -110,6 +110,7 @@ import {
   YAS_TERMINAL_QUERY_REPRESENTATION_PLAIN,
   YAS_TERMINAL_SCROLL_ABSOLUTE,
   YAS_TERMINAL_SCROLL_RELATIVE,
+  YAS_TERMINAL_SCROLL_PROMPT,
   YAS_TERMINAL_SIGNAL_HANGUP,
   YAS_TERMINAL_SIGNAL_INTERRUPT,
   YAS_TERMINAL_SIGNAL_KILL,
@@ -468,6 +469,10 @@ export class YasNativeWorkspaceConnection {
   private surface: YasSurfaceClient | null = null;
   private readonly store: TerminalStore;
   private readonly listeners = new Set<() => void>();
+  private hasTerminalSnapshot = false;
+  private readonly termAttentionListeners = new Set<
+    (id: SessionId, requested: boolean) => void
+  >();
   private readonly termCwdListeners = new Set<
     (sessionId: SessionId, cwd: string) => void
   >();
@@ -874,6 +879,7 @@ export class YasNativeWorkspaceConnection {
     this.mediaStore.reset();
     this.listeners.clear();
     this.termCwdListeners.clear();
+    this.termAttentionListeners.clear();
     this.readyListeners.clear();
   }
 
@@ -1084,13 +1090,18 @@ export class YasNativeWorkspaceConnection {
     this.requestScroll(sessionId, offset, lines, YAS_TERMINAL_SCROLL_RELATIVE);
   }
 
+  scrollToPrompt(sessionId: SessionId, direction: 1 | -1): void {
+    this.requestScroll(sessionId, null, direction, YAS_TERMINAL_SCROLL_PROMPT);
+  }
+
   private requestScroll(
     sessionId: SessionId,
-    offset: number,
+    offset: number | null,
     amount: number,
     mode:
       | typeof YAS_TERMINAL_SCROLL_ABSOLUTE
-      | typeof YAS_TERMINAL_SCROLL_RELATIVE,
+      | typeof YAS_TERMINAL_SCROLL_RELATIVE
+      | typeof YAS_TERMINAL_SCROLL_PROMPT,
   ): void {
     const handle = this.handleForSession(sessionId);
     const state = this.views.get(handle);
@@ -1110,7 +1121,7 @@ export class YasNativeWorkspaceConnection {
           )
             return;
           state.scrollRequest = undefined;
-          if (applied !== BigInt(offset))
+          if (offset === null || applied !== BigInt(offset))
             this.emitScrollAnchor(sessionId, Number(applied));
         }),
     );
@@ -1242,6 +1253,27 @@ export class YasNativeWorkspaceConnection {
       initialReceiveCredit: BigInt(MAX_QUERY_BYTES),
     });
     return textDecoder.decode(await result.bytes());
+  }
+
+  onTermAttention(
+    listener: (id: SessionId, requested: boolean) => void,
+  ): () => void {
+    this.termAttentionListeners.add(listener);
+    return () => this.termAttentionListeners.delete(listener);
+  }
+
+  async terminalNotificationAction(
+    id: SessionId,
+    generation: number,
+    revision: bigint,
+    action: number,
+  ): Promise<void> {
+    await this.terminal.notificationAction(
+      this.handleForSession(id),
+      generation,
+      revision,
+      action,
+    );
   }
 
   onTermCwd(listener: (sessionId: SessionId, cwd: string) => void): () => void {
@@ -2765,6 +2797,7 @@ export class YasNativeWorkspaceConnection {
       this.terminalClient = null;
       this.records.clear();
       this.sessions.clear();
+      this.hasTerminalSnapshot = false;
     }
     if (this.supportsSurfaceCatalogue()) {
       const surface = (this.surface ??= new YasSurfaceClient(this.session));
@@ -2909,6 +2942,17 @@ export class YasNativeWorkspaceConnection {
       this.records.set(record.handle, record);
       const id = this.sessionId(record.handle);
       this.sessions.set(id, this.publicSession(record));
+      // Initial hydration establishes a baseline. A bell that rang hours
+      // before this viewer attached must not light up on every reload.
+      if (
+        this.hasTerminalSnapshot &&
+        (previous?.attentionRevision !== record.attentionRevision ||
+          (record.attentionRevision !== undefined &&
+            previous?.generation !== record.generation))
+      ) {
+        for (const listener of this.termAttentionListeners)
+          listener(id, record.attentionRevision !== undefined);
+      }
       if (
         record.cwd &&
         (!previous?.cwd || !sameBytes(previous.cwd, record.cwd))
@@ -2923,6 +2967,7 @@ export class YasNativeWorkspaceConnection {
       if (!previous && this.desiredTerminalViews.has(record.handle))
         this.scheduleTerminalViewAdmissions();
     }
+    this.hasTerminalSnapshot = true;
     this.refreshSnapshot();
   }
 
@@ -3740,10 +3785,21 @@ export class YasNativeWorkspaceConnection {
   }
 
   private publicSession(record: YasTerminalRecord): YasSession {
+    const id = this.sessionId(record.handle);
+    const previous = this.sessions.get(id);
     return {
-      id: this.sessionId(record.handle),
+      id,
       connectionId: this.id,
       ptyId: record.handle,
+      generation: record.generation,
+      progress: record.progress,
+      badge: record.badge,
+      notifications: record.notifications,
+      initialNotificationRevision: !this.hasTerminalSnapshot
+        ? record.notifications?.[record.notifications.length - 1]?.revision
+        : previous?.generation === record.generation
+          ? previous.initialNotificationRevision
+          : undefined,
       tag: record.resourceTag ?? "",
       title: record.title ?? null,
       usedRows: record.usedRows,

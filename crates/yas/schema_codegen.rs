@@ -1227,6 +1227,16 @@ fn vectors(artifact: &Artifact) -> VectorArtifact {
         "terminal.close_view.payload",
         &terminal_close_view,
     );
+    let mut terminal_action = Vec::new();
+    push_u64(&mut terminal_action, 42);
+    push_u32(&mut terminal_action, 3);
+    push_u64(&mut terminal_action, 5);
+    terminal_action.push(family_constant(artifact, "yas.terminal", "NOTIFICATION_ACTIVATE") as u8);
+    push_vector(
+        &mut vectors,
+        "terminal.notification_action.payload",
+        &terminal_action,
+    );
     let mut terminal_query_inline = vec![
         family_constant(artifact, "yas.terminal", "QUERY_INLINE") as u8,
         family_constant(artifact, "yas.terminal", "CONTENT_TEXT") as u8,

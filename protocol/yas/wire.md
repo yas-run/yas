@@ -194,6 +194,7 @@ Every Request kind has a correlated Result with the same family and kind.
 | `0x0013` | `COPY_RANGE` | `client_to_server` | `required` | `allowed` | `forbidden` | terminal_handle:u64,generation:u32,representation:u8,reserved:[u8;3]=0,start_row:i64,start_col:u32,end_row:i64,end_col:u32,max_bytes:u32,initial_receive_credit:u64,Extensions; rows are inclusive oldest-retained coordinates with negative values relative to one-past-tail, end_col is exclusive; ResultPrefix + QueryBody |
 | `0x0014` | `CLOSE_VIEW` | `client_to_server` | `allowed` | `allowed` | `forbidden` | view_id:u32; ResultPrefix |
 | `0x0015` | `SEARCH_CATALOG` | `client_to_server` | `required` | `allowed` | `forbidden` | max_results:u32 in 1..=MAX_QUERY_RECORDS,query:string_u32 UTF-8 <= MAX_CATALOG_SEARCH_QUERY_BYTES,Extensions; server trims query and performs a case-insensitive regex search across every terminal title, visible grid, and scrollback; invalid or empty regex returns no entries; ResultPrefix + CatalogSearchResult |
+| `0x0016` | `NOTIFICATION_ACTION` | `client_to_server` | `required` | `allowed` | `forbidden` | terminal_handle:u64,generation:u32,revision:u64,action:u8 (0 dismiss, 1 activate, 2..9 button); ResultPrefix |
 
 Every Request kind has a correlated Result with the same family and kind.
 

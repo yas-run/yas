@@ -46,6 +46,7 @@ const state = vi.hoisted(() => {
     focusedSessionId: session.id,
   };
   const connection = {
+    onTermAttention: () => () => {},
     surfaceStore: {
       getSurfaces: () => new Map(),
       onChange: (fn: () => void) => {

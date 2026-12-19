@@ -16,6 +16,7 @@ import type { WorkspaceSessionBinding } from "../workspaceSession";
 const state = vi.hoisted(() => {
   const snapshot = { connections: [], sessions: [], focusedSessionId: null };
   const connection = {
+    onTermAttention: () => () => {},
     surfaceStore: {
       getSurfaces: () => new Map(),
       onChange: () => () => {},

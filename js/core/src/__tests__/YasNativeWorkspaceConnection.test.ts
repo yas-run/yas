@@ -1152,6 +1152,7 @@ describe("YasNativeWorkspaceConnection", () => {
       mediaStore: { reset },
       listeners: new Set(),
       termCwdListeners: new Set(),
+      termAttentionListeners: new Set(),
       readyListeners: new Set(),
     });
 
@@ -1790,6 +1791,7 @@ describe("YasNativeWorkspaceConnection", () => {
       records: new Map(),
       sessions: new Map(),
       termCwdListeners: new Set(),
+      termAttentionListeners: new Set(),
       session: { ready: true },
       terminalClient: {
         openView,
@@ -4274,4 +4276,52 @@ describe("YasNativeWorkspaceConnection", () => {
       await flush();
     },
   );
+});
+
+it("answers each attention edge once and keeps old notices silent on attach", () => {
+  const connection = Object.create(
+    YasNativeWorkspaceConnection.prototype,
+  ) as YasNativeWorkspaceConnection;
+  const sessions = new Map();
+  Object.assign(connection, {
+    sessions,
+    records: new Map(),
+    termAttentionListeners: new Set(),
+    desiredTerminalViews: new Set(),
+    refreshSnapshot: vi.fn(),
+    sessionId: () => "s1",
+  });
+  const listener = vi.fn();
+  const unsubscribe = connection.onTermAttention(listener);
+  const lifecycle = connection as unknown as {
+    applyTerminalCatalog(records: readonly unknown[]): void;
+  };
+  const publish = (attentionRevision?: bigint, generation = 1) =>
+    lifecycle.applyTerminalCatalog([
+      {
+        handle: 1n,
+        generation,
+        attentionRevision,
+        lifecycle: 0,
+        notifications: [{ revision: 5n }],
+      },
+    ]);
+  publish(1n);
+  publish(1n);
+  expect(listener).not.toHaveBeenCalled();
+  expect(sessions.get("s1").initialNotificationRevision).toBe(5n);
+  publish(2n);
+  publish(2n);
+  publish(undefined);
+  publish(3n);
+  publish(3n, 2);
+  expect(sessions.get("s1").initialNotificationRevision).toBeUndefined();
+  unsubscribe();
+  publish(4n, 2);
+  expect(listener.mock.calls).toEqual([
+    ["s1", true],
+    ["s1", false],
+    ["s1", true],
+    ["s1", true],
+  ]);
 });

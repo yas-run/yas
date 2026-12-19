@@ -189,6 +189,15 @@ compression = "allowed"
 datagram = "forbidden"
 layout = "max_results:u32 in 1..=MAX_QUERY_RECORDS,query:string_u32 UTF-8 <= MAX_CATALOG_SEARCH_QUERY_BYTES,Extensions; server trims query and performs a case-insensitive regex search across every terminal title, visible grid, and scrollback; invalid or empty regex returns no entries; ResultPrefix + CatalogSearchResult"
 
+[[request]]
+name = "NOTIFICATION_ACTION"
+kind = 0x0016
+direction = "client_to_server"
+sensitive = "required"
+compression = "allowed"
+datagram = "forbidden"
+layout = "terminal_handle:u64,generation:u32,revision:u64,action:u8 (0 dismiss, 1 activate, 2..9 button); ResultPrefix"
+
 [[event]]
 name = "STATE"
 kind = 0x0000
@@ -330,6 +339,9 @@ value = 0
 [[constant]]
 name = "SCROLL_RELATIVE"
 value = 1
+[[constant]]
+name = "SCROLL_PROMPT"
+value = 2
 [[constant]]
 name = "SIGNAL_INTERRUPT"
 value = 0
@@ -552,6 +564,57 @@ value = 7
 [[constant]]
 name = "STATE_RESOURCE_TAG_EXTENSION"
 value = 8
+[[constant]]
+name = "STATE_ATTENTION_REVISION_EXTENSION"
+value = 9
+[[constant]]
+name = "STATE_PROGRESS_EXTENSION"
+value = 10
+[[constant]]
+name = "STATE_BADGE_EXTENSION"
+value = 11
+[[constant]]
+name = "STATE_NOTIFICATIONS_EXTENSION"
+value = 12
+[[constant]]
+name = "MAX_BADGE_BYTES"
+value = 256
+[[constant]]
+name = "MAX_NOTIFICATIONS"
+value = 4
+[[constant]]
+name = "MAX_NOTIFICATION_TEXT_BYTES"
+value = 8192
+[[constant]]
+name = "MAX_NOTIFICATION_BUTTONS"
+value = 8
+[[constant]]
+name = "NOTIFICATION_FOCUS"
+value = 1
+[[constant]]
+name = "NOTIFICATION_UNFOCUSED"
+value = 2
+[[constant]]
+name = "NOTIFICATION_INVISIBLE"
+value = 4
+[[constant]]
+name = "NOTIFICATION_DISMISS"
+value = 0
+[[constant]]
+name = "NOTIFICATION_ACTIVATE"
+value = 1
+[[constant]]
+name = "PROGRESS_NORMAL"
+value = 1
+[[constant]]
+name = "PROGRESS_ERROR"
+value = 2
+[[constant]]
+name = "PROGRESS_INDETERMINATE"
+value = 3
+[[constant]]
+name = "PROGRESS_PAUSED"
+value = 4
 [[constant]]
 name = "LAUNCH_DEADLINE_AFTER_NS_EXTENSION"
 value = 1

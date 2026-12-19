@@ -147,7 +147,8 @@ import { DesktopChrome } from "./DesktopChrome";
 import { mprisSurfaceMatchScore } from "./desktopPresentation";
 import { LeftDock, LEFT_PANELS, type LeftPanel } from "./LeftDock";
 import { createDockSections } from "./dockSections";
-import { settleAttention } from "./surfaceAttention";
+import { settleAttention, updateAttention } from "./surfaceAttention";
+import { TerminalBadge, TerminalProgress } from "./TerminalIndicators";
 import {
   observeTopLevelSurface,
   pendingSurfacePlacementIsRetired,
@@ -790,8 +791,9 @@ function WorkspaceScreen(props: {
       // or dismiss the viewer's menu.
       cleanups.push(
         conn.surfaceStore.onActivated((surfaceId) =>
-          activateSurface(surfaceId, spec.id),
+          markAttention(surfaceAssignment(spec.id, surfaceId), true),
         ),
+        conn.onTermAttention(markAttention),
       );
     }
     // Also refresh on workspace state changes (connection status
@@ -1745,16 +1747,7 @@ function WorkspaceScreen(props: {
   const [focusedSurfaceConnId, setFocusedSurfaceConnId] =
     createSignal<ConnectionId | null>(null);
 
-  // Surfaces that asked to come forward (xdg_activation_v1) and were answered
-  // with a mark rather than the view — see ./surfaceAttention.ts. One set for
-  // every place a mark can appear (dock card, pane, surface count, switcher) and
-  // no timers anywhere: a mark waits until the window is looked at.
-  //
-  // Only the signal lives here. What settles it needs `inLayout` and
-  // `layoutFocusedSurface`, both declared far below, and Solid runs a memo body
-  // eagerly at setup — so a memo reading them from here dies in their temporal
-  // dead zone before the first render finishes. The reader is down beside them
-  // instead; see `frontSurfaceAssignment`.
+  // One per-viewer mark per pane assignment, shared by every indicator.
   const [pendingAttention, setPendingAttention] = createSignal<
     ReadonlySet<string>
   >(new Set());
@@ -3207,6 +3200,12 @@ function WorkspaceScreen(props: {
     ),
   );
   const previewPanelVisible = () => previewPanelState().visible;
+  const visiblePreviewIds = createMemo(() =>
+    previewPanelVisible() ? watchedPreviewSessions().map((s) => s.id) : [],
+  );
+  const isTerminalVisible = (id: SessionId) =>
+    visiblePreviewIds().includes(id) ||
+    !offScreenSessions().some((s) => s.id === id);
   let paneDragDepth = 0;
   const paneDragEnter = (e: DragEvent) => {
     if (!isPaneDrag(e)) return;
@@ -4339,35 +4338,27 @@ function WorkspaceScreen(props: {
     );
   }, null);
 
-  /**
-   * Retire the badge's entries: the surface the viewer is now looking at has
-   * answered its own request, and one that has gone away can no longer make it.
-   *
-   * Lives down here rather than beside `pendingAttention` because it reads
-   * `inLayout` and `layoutFocusedSurface`, and a memo declared above them runs its
-   * body inside their temporal dead zone at setup — an eager
-   * `Cannot access 'inLayout' before initialization` that takes the whole workspace
-   * down to the error screen, with nothing in tsc or the unit tests to catch it.
-   * The same hazard is called out on `parkedSessionId` above.
-   */
-  const frontSurfaceAssignment = createMemo(() => {
-    if (inLayout()) {
-      const f = layoutFocusedSurface();
-      return f ? surfaceAssignment(f.connectionId, f.surfaceId) : null;
-    }
-    const sid = focusedSurfaceId();
-    const connId = focusedSurfaceConnId();
-    return sid != null && connId != null
-      ? surfaceAssignment(connId, sid)
-      : null;
-  });
+  // The core retains terminal focus even under another view. Use the
+  // actual pane assignment, accounting for parked terminals and tiles.
+  const frontAssignment = createMemo(() =>
+    inLayout() && !layoutFocusedPaneId() ? null : focusedAssignment(),
+  );
+  const terminalAttentionCount = createMemo(
+    () =>
+      [...pendingAttention()].filter((id) => !isSurfaceAssignment(id)).length,
+  );
   createEffect(() => {
-    const front = frontSurfaceAssignment();
-    const live = new Set(
-      surfaces().map((s) => surfaceAssignment(s.connectionId, s.surfaceId)),
-    );
+    const front = frontAssignment();
+    const windows = surfaces();
+    const terminals = sessions();
     setPendingAttention((prev) =>
-      settleAttention(prev, front, (a) => live.has(a)),
+      settleAttention(prev, front, (a) =>
+        isSurfaceAssignment(a)
+          ? windows.some(
+              (s) => surfaceAssignment(s.connectionId, s.surfaceId) === a,
+            )
+          : terminals.some((s) => s.id === a && s.state !== "closed"),
+      ),
     );
   });
 
@@ -4503,47 +4494,9 @@ function WorkspaceScreen(props: {
     if (target) selectSurface(target.surfaceId, target.connectionId, true);
   }
 
-  /**
-   * A Wayland client asked for its own toplevel (xdg_activation_v1 — an
-   * Electron app reacting to a notification click). It is answered with a
-   * highlight where the surface already is, and nothing else: the view is the
-   * user's, and an app that wants it can only ask to be looked at.
-   *
-   * Raising instead is what made the dock unusable next to a talkative client.
-   * Tokens are cheap and their delivery unacknowledged, so a client repeats the
-   * request several times a second, and each repeat landed after whatever the
-   * user had just picked — their choice appearing for an instant and being
-   * dragged back off, with repeated clicking working only when one fell in a
-   * gap. Under a layout it was worse: each repeat re-focused a pane out from
-   * under them. See ./surfaceAttention.ts.
-   */
-  function activateSurface(surfaceId: SurfaceId, connectionId: ConnectionId) {
-    // Already on top: the user is looking straight at it, so lighting it up
-    // would be noise rather than news.
-    //
-    // "On top" is a different slot in each mode: focusedSurfaceId is the
-    // single-view main view, which is left null under a layout, so testing only
-    // that would leave this dead in a layout. There the equivalent question is
-    // whether the surface already occupies the focused pane.
-    if (inLayout()) {
-      const focused = layoutFocusedSurface();
-      if (
-        focused?.surfaceId === surfaceId &&
-        focused?.connectionId === connectionId
-      ) {
-        return;
-      }
-    } else if (
-      focusedSurfaceId() === surfaceId &&
-      focusedSurfaceConnId() === connectionId
-    ) {
-      return;
-    }
-    // Already marked: a repeat is the same request arriving again, and adding it
-    // twice would say nothing new. Returning `prev` keeps it out of the render.
-    const target = surfaceAssignment(connectionId, surfaceId);
+  function markAttention(target: string, requested: boolean) {
     setPendingAttention((prev) =>
-      prev.has(target) ? prev : new Set(prev).add(target),
+      updateAttention(prev, target, requested && frontAssignment() !== target),
     );
   }
 
@@ -5538,6 +5491,10 @@ function WorkspaceScreen(props: {
                                           bindTerminalLinks(s);
                                         }}
                                       />
+                                      <TerminalProgress
+                                        progress={focusedSession()?.progress}
+                                        theme={theme()}
+                                      />
                                     </TerminalDropTarget>
                                     <Show
                                       when={
@@ -5698,11 +5655,7 @@ function WorkspaceScreen(props: {
                     )}
                     hasAttention={hasAttention}
                     manageVisibility={overlay() !== "expose"}
-                    extraVisibleSessions={
-                      previewPanelVisible()
-                        ? watchedPreviewSessions().map((s) => s.id)
-                        : []
-                    }
+                    extraVisibleSessions={visiblePreviewIds()}
                     onAssignmentsChange={setLayoutAssignments}
                     storedParkedPlacements={parkedPlacements()}
                     onParkedPlacementsChange={setParkedPlacements}
@@ -6431,7 +6384,8 @@ function WorkspaceScreen(props: {
             activities={activities()}
             sessions={sessions()}
             surfaceCount={surfaces().length}
-            attentionCount={pendingAttention().size}
+            attentionCount={pendingAttention().size - terminalAttentionCount()}
+            terminalAttentionCount={terminalAttentionCount()}
             // Displayed panes plus docked tabs: backgroundTiles already
             // excludes whatever a pane (or the single-view slot) displays, so
             // the two never double count — and a parked editor still shows
@@ -6522,6 +6476,9 @@ function WorkspaceScreen(props: {
                 focusedConnectionId={
                   focusedSurfaceConnId() ?? activeConnectionId()
                 }
+                focusedAssignment={frontAssignment()}
+                isTerminalVisible={isTerminalVisible}
+                onFocusTerminal={switchSession}
                 onRaisePlayer={raiseMediaPlayer}
               />
             )}
@@ -6791,6 +6748,7 @@ function PreviewPanel(props: {
             {(s) => (
               <SessionThumbnail
                 session={s()}
+                attention={props.hasAttention(s().id)}
                 connectionLabel={props.connectionLabels?.get(s().connectionId)}
                 theme={props.theme}
                 scale={props.scale}
@@ -7022,6 +6980,9 @@ function PreviewPanel(props: {
                                             <Show when={run().showTerminal}>
                                               <SessionThumbnail
                                                 session={run().session}
+                                                attention={props.hasAttention(
+                                                  run().session.id,
+                                                )}
                                                 titlePrefix={
                                                   run().isSequence
                                                     ? `#${run().label}`
@@ -7377,6 +7338,7 @@ function Thumbnail(props: {
 
 function SessionThumbnail(props: {
   session: YasSession;
+  attention: boolean;
   titlePrefix?: string;
   connectionLabel?: string;
   theme: Theme;
@@ -7395,6 +7357,7 @@ function SessionThumbnail(props: {
       isMobileTouch={props.isMobileTouch}
       // A terminal's pane assignment is its bare session id.
       assignment={props.session.id}
+      attention={props.attention}
       onFocus={props.onFocus}
       onClose={props.onClose}
       closeTitle={t("workspace.closeTerminal")}
@@ -7418,6 +7381,11 @@ function SessionThumbnail(props: {
             {" \u203A "}
             {sessionName(props.session)}
           </span>
+          <TerminalBadge session={props.session} theme={props.theme} />
+          <TerminalProgress
+            progress={props.session.progress}
+            theme={props.theme}
+          />
           <Show when={props.session.state === "exited"}>
             <mark
               style={{

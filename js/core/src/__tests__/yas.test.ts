@@ -6,6 +6,8 @@ import type {
 } from "../types";
 import {
   YAS_CLASS_EVENT,
+  encodeTerminalNotificationAction,
+  YAS_TERMINAL_NOTIFICATION_ACTIVATE,
   YAS_CLASS_REQUEST,
   YAS_CLASS_RESULT,
   YAS_CODEC_LZ4,
@@ -1468,6 +1470,15 @@ describe("YAS v1", () => {
         .finish(),
     );
     matches("terminal.close_view.payload", new YasWriter().u32(7).finish());
+    matches(
+      "terminal.notification_action.payload",
+      encodeTerminalNotificationAction(
+        42n,
+        3,
+        5n,
+        YAS_TERMINAL_NOTIFICATION_ACTIVATE,
+      ),
+    );
     const queryBytes = fromHex(vector("terminal.query_inline.payload"));
     const queryBody = decodeTerminalQueryBody(queryBytes);
     matches(

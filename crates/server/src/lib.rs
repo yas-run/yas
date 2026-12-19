@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use terminal_osc::TerminalIndicators;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use yas_compositor::{CompositorCommand, CompositorEvent, CompositorHandle};
@@ -76,6 +77,7 @@ mod software_decode;
 mod surface_color_encoder;
 mod surface_creation;
 mod surface_encoder;
+mod terminal_osc;
 pub mod thread_name;
 #[cfg(target_os = "linux")]
 mod vaapi_decode;
@@ -512,6 +514,7 @@ trait PtyDriver: Send {
     fn size(&self) -> (u16, u16);
     fn resize(&mut self, rows: u16, cols: u16);
     fn process(&mut self, data: &[u8]);
+    fn take_bell(&mut self) -> bool;
     fn take_keyboard_replies(&mut self) -> Vec<u8>;
     fn title(&self) -> &str;
     fn search_result(&self, query: &str) -> Option<PtySearchResult>;
@@ -566,6 +569,10 @@ impl PtyDriver for AlacrittyDriver {
 
     fn process(&mut self, data: &[u8]) {
         AlacrittyDriver::process(self, data);
+    }
+
+    fn take_bell(&mut self) -> bool {
+        AlacrittyDriver::take_bell(self)
     }
 
     fn take_keyboard_replies(&mut self) -> Vec<u8> {
@@ -1111,6 +1118,7 @@ struct Pty {
     /// tracking").  Last write wins; None until shell integration first
     /// reports (then Terminal Cwd falls back to the kernel's view).
     osc7_cwd: Option<String>,
+    indicators: TerminalIndicators,
     /// Commands this PTY's shell announced through OSC 133
     /// (docs/design/term-journal.md).  Empty and free for every shell
     /// without integration.
@@ -7740,6 +7748,11 @@ fn xterm256_color(idx: u8) -> (u16, u16, u16) {
     let scale = |v: u8| (v as u16) << 8 | v as u16;
     (scale(r8), scale(g8), scale(b8))
 }
+enum TerminalMark {
+    Journal(journal::SemanticMark),
+    CancelAttention { at: usize },
+}
+
 /// Result of scanning a PTY output chunk in `parse_terminal_queries`.
 struct TerminalScan {
     /// Query responses to write back into the PTY (DA1, DSR, OSC color
@@ -7749,11 +7762,8 @@ struct TerminalScan {
     /// (docs/protocol.md, "Working directory tracking"): a percent-decoded
     /// absolute local path of at most [`TERM_CWD_MAX`] bytes.
     osc7_cwd: Option<String>,
-    /// OSC 133/633 semantic-prompt markers in the chunk, in order, each
-    /// carrying the offset it ended at (docs/design/term-journal.md). Empty
-    /// for every shell without integration, which is the common case and
-    /// costs one failed prefix comparison per OSC.
-    marks: Vec<journal::SemanticMark>,
+    /// Shell integration and terminal indicators, in stream order.
+    marks: Vec<TerminalMark>,
 }
 
 /// This machine's hostname, for filtering OSC 7 host components.  Cached
@@ -7826,7 +7836,17 @@ fn parse_osc7_url(url: &[u8], local_host: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+#[cfg(test)]
 fn parse_terminal_queries(data: &[u8], size: (u16, u16), cursor: (u16, u16)) -> TerminalScan {
+    scan_terminal_output(data, size, cursor, &mut TerminalIndicators::default())
+}
+
+fn scan_terminal_output(
+    data: &[u8],
+    size: (u16, u16),
+    cursor: (u16, u16),
+    indicators: &mut TerminalIndicators,
+) -> TerminalScan {
     const DA1_RESPONSE: &[u8] = b"\x1b[?64;1;2;6;9;15;18;21;22c";
 
     let mut results = Vec::new();
@@ -7845,15 +7865,14 @@ fn parse_terminal_queries(data: &[u8], size: (u16, u16), cursor: (u16, u16)) -> 
             // Find the terminator: BEL (\x07) or ST (\x1b\\)
             let mut end = osc_start;
             while end < data.len() {
-                if data[end] == 0x07 {
-                    break;
-                }
-                if data[end] == 0x1b && end + 1 < data.len() && data[end + 1] == b'\\' {
+                if matches!(data[end], 0x07 | 0x18 | 0x1a | 0x1b) {
                     break;
                 }
                 end += 1;
             }
-            if end < data.len() {
+            // CAN, SUB and a new escape cancel an unfinished OSC. Leave
+            // the escape for the next iteration in case it starts another.
+            if end < data.len() && (data[end] == 0x07 || data[end..].starts_with(b"\x1b\\")) {
                 let payload = &data[osc_start..end];
                 // OSC 11 ; ? — query background color
                 if payload == b"11;?" {
@@ -7884,19 +7903,24 @@ fn parse_terminal_queries(data: &[u8], size: (u16, u16), cursor: (u16, u16)) -> 
                     osc7_cwd = Some(cwd);
                 }
                 i = end + if data[end] == 0x07 { 1 } else { 2 };
-                // OSC 133/633 — shell integration says where each command
-                // begins and ends (docs/design/term-journal.md). The offset
-                // matters: a marker means whatever the cursor is when the
-                // bytes *before* it have been drawn, so the caller replays
-                // the chunk in segments split here.
-                if journal::enabled()
-                    && let Some((kind, dialect)) = journal::parse_mark(payload)
-                {
-                    marks.push(journal::SemanticMark {
-                        kind,
-                        dialect,
-                        at: i,
-                    });
+                match payload {
+                    b"1337;RequestAttention=yes" | b"1337;RequestAttention=once" => {
+                        indicators.request_attention()
+                    }
+                    b"1337;RequestAttention=no" => {
+                        indicators.attention_requested = false;
+                        marks.push(TerminalMark::CancelAttention { at: i });
+                    }
+                    _ if journal::enabled()
+                        && let Some((kind, dialect)) = journal::parse_mark(payload) =>
+                    {
+                        marks.push(TerminalMark::Journal(journal::SemanticMark {
+                            kind,
+                            dialect,
+                            at: i,
+                        }));
+                    }
+                    _ => indicators.osc(payload, &mut results),
                 }
                 continue;
             }
@@ -7958,16 +7982,8 @@ fn parse_terminal_queries(data: &[u8], size: (u16, u16), cursor: (u16, u16)) -> 
     }
 }
 
-/// Feed one PTY output chunk to the terminal model: answer the queries in it,
-/// note any OSC 7 report, and apply any shell-integration markers.
-///
-/// Markers are positional. `OSC 133 ; C` means "output starts *here*", and
-/// here is wherever the cursor lands once every byte before the marker has
-/// been drawn — so a chunk carrying markers is handed to the driver in
-/// segments split at each one. A chunk carrying none, which is every chunk
-/// for every shell without integration, takes the single-call path it always
-/// took; the only added cost is a failed prefix comparison per OSC.
-///
+/// Feed one PTY output chunk to the terminal model, preserving the order
+/// of shell markers, explicit attention requests and parser-generated bells.
 fn feed_pty_chunk(pty: &mut Pty, data: &[u8]) {
     // A sequence split across a read boundary is invisible to a scan of
     // either half, so the unterminated tail of the last chunk goes back in
@@ -7982,46 +7998,61 @@ fn feed_pty_chunk(pty: &mut Pty, data: &[u8]) {
         std::borrow::Cow::Owned(buf)
     };
 
-    let mut scan =
-        parse_terminal_queries(&scanned, pty.driver.size(), pty.driver.cursor_position());
+    let mut scan = scan_terminal_output(
+        &scanned,
+        pty.driver.size(),
+        pty.driver.cursor_position(),
+        &mut pty.indicators,
+    );
 
-    if journal::enabled() {
-        pty.osc_carry.clear();
-        if let Some(tail) = journal::unterminated_osc_tail(&scanned) {
-            pty.osc_carry.extend_from_slice(&scanned[tail..]);
-        }
+    pty.osc_carry.clear();
+    if let Some(tail) = journal::unterminated_osc_tail(&scanned) {
+        pty.osc_carry.extend_from_slice(&scanned[tail..]);
     }
 
-    if scan.marks.is_empty() {
-        pty.driver.process(data);
-    } else {
-        let mut fed = 0usize;
-        for mark in &scan.marks {
-            let split = mark.at.saturating_sub(carry_len).min(data.len());
-            if split > fed {
-                pty.driver.process(&data[fed..split]);
-                fed = split;
-            }
-            let Pty {
-                driver, journal, ..
-            } = pty;
-            let (cursor_seq, cursor_col) = driver.cursor_seq();
-            journal.apply(
-                mark,
-                &journal::MarkContext {
-                    cursor_seq,
-                    cursor_col,
-                    read: &|seq, col, end_seq| {
-                        driver
-                            .seq_text(seq, col, Some(end_seq + 1), journal::command_max())
-                            .text
-                    },
+    let mut fed = 0;
+    for mark in &scan.marks {
+        // Only journal positions and cancellation need an exact parser
+        // boundary. A run of progress reports still costs one grid update.
+        let at = match mark {
+            TerminalMark::CancelAttention { at } => *at,
+            TerminalMark::Journal(mark) => mark.at,
+        };
+        let split = at.saturating_sub(carry_len).min(data.len());
+        if split > fed {
+            pty.driver.process(&data[fed..split]);
+            fed = split;
+        }
+        let TerminalMark::Journal(mark) = mark else {
+            // Discard bells before the cancellation, never ones after it.
+            pty.driver.take_bell();
+            continue;
+        };
+        let Pty {
+            driver, journal, ..
+        } = pty;
+        if driver.alt_screen() {
+            continue;
+        }
+        let (cursor_seq, cursor_col) = driver.cursor_seq();
+        journal.apply(
+            mark,
+            &journal::MarkContext {
+                cursor_seq,
+                cursor_col,
+                read: &|seq, col, end_seq| {
+                    driver
+                        .seq_text(seq, col, Some(end_seq + 1), journal::command_max())
+                        .text
                 },
-            );
-        }
-        if fed < data.len() {
-            pty.driver.process(&data[fed..]);
-        }
+            },
+        );
+    }
+    if fed < data.len() {
+        pty.driver.process(&data[fed..]);
+    }
+    if pty.driver.take_bell() {
+        pty.indicators.request_attention();
     }
 
     // Reply to Kitty probes before the DA response used as their detection
@@ -12648,6 +12679,11 @@ async fn tick(state: &AppState) -> TickOutcome {
         let Some(pty) = sess.ptys.get_mut(&id) else {
             continue;
         };
+        pty.indicators.expire(now, |reply| {
+            if let Some(&fd) = state.pty_fds.read().unwrap().get(&id) {
+                pty::pty_write_all(fd, reply.as_bytes());
+            }
+        });
         let has_subscriber = ptys_with_subscribers.contains(&id);
         let mut budget = PTY_PARSE_BUDGET_PER_TICK;
         loop {
@@ -13971,6 +14007,51 @@ mod tests {
     #[tokio::test]
     async fn sync_output_exit_drains_with_descendant_holding_slave() {
         assert_sync_output_drained(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_indicators_survive_fragmentation_and_respect_bell_order() {
+        let state = process_transport::test_state(process::Server::new(false, true));
+        let mut pty = pty::spawn_pty(
+            "/bin/sh",
+            "",
+            24,
+            80,
+            1,
+            "",
+            pty::ChildSpec {
+                command: Some("exit 0"),
+                ..Default::default()
+            },
+            None,
+            100,
+            state,
+            None,
+        )
+        .unwrap();
+        let data = b"\x1b]9;4;1;65\x07\x1b]1337;SetBadgeFormat=ZGV2\x1b\\\x1b]9;done\x07";
+        for byte in data {
+            feed_pty_chunk(&mut pty, &[*byte]);
+        }
+        assert_eq!(pty.indicators.progress.unwrap().percent, 65);
+        assert_eq!(pty.indicators.badge, "dev");
+        assert_eq!(pty.indicators.notifications().0.len(), 1);
+        assert!(!pty.indicators.attention_requested);
+        feed_pty_chunk(&mut pty, b"\x07\x1b]1337;RequestAttention=no\x07");
+        assert!(!pty.indicators.attention_requested);
+        feed_pty_chunk(&mut pty, b"\x1b]1337;RequestAttention=no\x07\x07");
+        assert!(pty.indicators.attention_requested);
+        feed_pty_chunk(&mut pty, b"\x1b]1337;RequestAttention=no\x1b\\");
+        assert!(!pty.indicators.attention_requested);
+        for byte in b"\x1b]1337;RequestAttention=once\x1b\\" {
+            feed_pty_chunk(&mut pty, &[*byte]);
+        }
+        assert!(pty.indicators.attention_requested);
+        assert_eq!(pty.indicators.attention_revision, 2);
+        feed_pty_chunk(&mut pty, b"\x1b]9;discard\x18\x1b]9;discard\x1b]9;4;0\x07");
+        assert_eq!(pty.indicators.notifications().0.len(), 1);
+        assert!(pty.indicators.progress.is_none());
     }
 
     #[cfg(unix)]

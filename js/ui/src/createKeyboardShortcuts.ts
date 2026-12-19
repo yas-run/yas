@@ -572,6 +572,14 @@ export function createKeyboardShortcuts(h: KeyboardShortcutHandlers): void {
       h.seedSwitcher(mode);
       h.toggleOverlay("expose");
     };
+    const scrollPrompt = (direction: 1 | -1) => {
+      const assignment = h.focusedAssignment();
+      const session = assignment && h.workspace.getSession(assignment);
+      if (session)
+        h.workspace
+          .getConnection(session.connectionId)
+          ?.scrollToPrompt(session.id, direction);
+    };
     const bindings: [string, () => void, string][] = [
       ["prefix", h.forwardPrefix, t("help.sendPrefix")],
       ["?", () => h.toggleOverlay("help"), t("help.title")],
@@ -608,6 +616,8 @@ export function createKeyboardShortcuts(h: KeyboardShortcutHandlers): void {
       ["n", h.createWorkspaceTab, t("help.newWorkspace")],
       ["a", h.openWorkspaceManager, t("help.attachWorkspace")],
       ["d", h.detachWorkspaceTab, t("help.detachWorkspace")],
+      ["PageUp", () => scrollPrompt(1), t("help.previousPrompt")],
+      ["PageDown", () => scrollPrompt(-1), t("help.nextPrompt")],
       ["ArrowLeft", h.navigateBack, t("help.navBack")],
       ["ArrowRight", h.navigateForward, t("help.navForward")],
     ];

@@ -1382,6 +1382,7 @@ vectors repeat these layouts; they do not fill in wire details omitted here.
 | Request | `0x0013` | COPY_RANGE     |
 | Request | `0x0014` | CLOSE_VIEW     |
 | Request | `0x0015` | SEARCH_CATALOG |
+| Request | `0x0016` | NOTIFICATION_ACTION |
 | Event   | `0x0000` | STATE          |
 | Event   | `0x0001` | STATE_ACK      |
 | Event   | `0x0010` | WRITE          |
@@ -1441,6 +1442,31 @@ Initial state extension tags are:
 |   6 | `app_handle`         | `u64`                    |
 |   7 | `journal_cursor`     | `u64`                    |
 |   8 | `resource_tag`       | UTF-8                    |
+|   9 | `attention_revision` | nonzero `u64`            |
+|  10 | `progress`           | `state:u8, percent:u8`   |
+|  11 | `badge`              | UTF-8, max 256 bytes     |
+|  12 | `notifications`      | notification list        |
+
+Each generation starts with empty indicators. An attention revision changes
+on a bell or explicit request. Removal withdraws it. Viewers establish a
+baseline on attach and acknowledge new requests locally on focus. Progress
+states are 1 normal, 2 error, 3 indeterminate and 4 paused. Percent is 0–100,
+zero for indeterminate. Omitting progress on replacement clears the bar.
+
+A notification list starts with `count:u8` (at most four). Each item carries
+`revision:u64, flags:u8, urgency:u8, button_count:u8`, then title, body and
+up to eight button labels as UTF-8 strings with `u16` byte lengths. The text
+total is at most 8192 bytes per item. Titles and labels must be nonempty.
+Revisions are nonzero and strictly increasing. Flag 1 requests focus on
+activation. Flags 2 (unfocused only) and 4 (invisible only) are mutually
+exclusive. Urgency ranges from 0 to 2.
+
+NOTIFICATION_ACTION is a sensitive request with
+`terminal_handle:u64, generation:u32, revision:u64, action:u8`. Action 0
+dismisses, 1 activates and 2–9 select buttons in order. The server validates
+the button and consumes the live revision once, returning STALE for an
+expired, superseded or already handled item. Only the server constructs PTY
+reports from the original application ID and its report preferences.
 
 Lifecycle values are 0 RUNNING and 1 EXITED. Exit records distinguish an exit
 code, a portable termination reason, and optional platform detail. REMOVE is
@@ -1649,7 +1675,10 @@ SCROLL is:
 ```
 
 Mode 0 applies an absolute line offset and mode 1 applies a relative delta to
-the server's current offset. The Result contains the applied `i64` offset.
+the server's current offset. Mode 2 moves to the previous (amount 1) or
+next (amount -1) retained OSC 133 or 633 prompt relative to the top of the
+viewport. It leaves the offset unchanged without markers or in the alternate
+screen. The Result contains the applied `i64` offset.
 Relative scroll is safe without an operation ID because the view is
 session-scoped: a live session resolves the Request exactly once, while a lost
 session destroys the view and makes retry impossible.

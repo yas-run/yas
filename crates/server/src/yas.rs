@@ -5068,6 +5068,29 @@ async fn terminal_catalogue_snapshot(state: &AppState) -> TerminalCatalogue {
                     value: pty.tag.as_bytes().to_vec(),
                 },
             ];
+            if pty.indicators.attention_requested {
+                extensions.push(Extension {
+                    tag: yas_wire::schema::terminal::STATE_ATTENTION_REVISION_EXTENSION as u16,
+                    required: false,
+                    value: pty.indicators.attention_revision.to_le_bytes().to_vec(),
+                });
+            }
+            if !pty.exited
+                && let Some(progress) = pty.indicators.progress
+            {
+                extensions.push(progress.extension().expect("valid PTY progress"));
+            }
+            if !pty.indicators.badge.is_empty() {
+                extensions.push(Extension {
+                    tag: yas_wire::schema::terminal::STATE_BADGE_EXTENSION as u16,
+                    required: false,
+                    value: pty.indicators.badge.as_bytes().to_vec(),
+                });
+            }
+            let notifications = pty.indicators.notifications();
+            if !notifications.0.is_empty() {
+                extensions.push(notifications.extension().expect("valid PTY notifications"));
+            }
             if let Some(cwd) = super::resolve_term_cwd(pty.osc7_cwd.as_deref(), || {
                 super::pty::pty_cwd(&pty.handle)
             }) {
@@ -6026,6 +6049,7 @@ fn install_terminal_child(
     pty.command.clone_from(&prepared.list_command);
     pty.spec = prepared.spec.clone();
     pty.osc7_cwd = None;
+    pty.indicators = Default::default();
     pty.journal.reset();
     pty.osc_carry.clear();
 }
@@ -8365,6 +8389,9 @@ impl Session {
             yas_wire::schema::terminal::request::RESIZE => self.resize_terminal(frame).await,
             yas_wire::schema::terminal::request::SET_FOCUS => self.set_terminal_focus(frame).await,
             yas_wire::schema::terminal::request::SCROLL => self.scroll_terminal(frame).await,
+            yas_wire::schema::terminal::request::NOTIFICATION_ACTION => {
+                self.terminal_notification_action(frame).await
+            }
             yas_wire::schema::terminal::request::OPEN_VIEW => self.open_terminal_view(frame).await,
             yas_wire::schema::terminal::request::CONFIGURE_VIEW => {
                 self.configure_terminal_view(frame).await
@@ -15267,6 +15294,37 @@ impl Session {
         self.send_result(&frame, Status::Ok, Vec::new()).await
     }
 
+    async fn terminal_notification_action(&mut self, frame: Frame) -> Result<(), ()> {
+        let Ok(action) = yas_terminal::NotificationAction::decode(&frame.payload) else {
+            return self.send_result(&frame, Status::Invalid, Vec::new()).await;
+        };
+        let state = self.native.as_ref().ok_or(())?.state.clone();
+        let status = {
+            // Resolve and consume under the same lock as replacement and restart.
+            let mut session = state.session.lock().await;
+            if let Some(id) = session.terminal_backend(action.terminal_handle)
+                && let Some(pty) = session.ptys.get_mut(&id)
+                && pty.generation.max(1) == u64::from(action.generation)
+                && let Some(reply) = pty.indicators.act(action.revision, action.action)
+            {
+                if !pty.exited
+                    && !reply.is_empty()
+                    && let Some(&fd) = state.pty_fds.read().unwrap().get(&id)
+                {
+                    super::pty::pty_write_all(fd, reply.as_bytes());
+                }
+                Status::Ok
+            } else {
+                Status::Stale
+            }
+        };
+        self.send_result(&frame, status, Vec::new()).await?;
+        if status == Status::Ok && self.refresh_terminal_catalogue().await {
+            self.publish_terminal_catalogue();
+        }
+        Ok(())
+    }
+
     async fn scroll_terminal(&mut self, frame: Frame) -> Result<(), ()> {
         let request = match yas_terminal::Scroll::decode(&frame.payload) {
             Ok(request) => request,
@@ -15289,6 +15347,7 @@ impl Session {
                 };
                 offset
             }
+            yas_terminal::ScrollMode::Prompt => view.scroll_offset.max(0) as usize,
             yas_terminal::ScrollMode::Relative => {
                 if request.amount < 0 {
                     view.scroll_offset
@@ -15305,6 +15364,18 @@ impl Session {
             if let Some(pty) = session.ptys.get(&pty_id) {
                 let rows = usize::from(pty.driver.size().0);
                 let maximum = pty.driver.total_lines().saturating_sub(rows as u32) as usize;
+                let requested = if request.mode == yas_terminal::ScrollMode::Prompt
+                    && !pty.driver.alt_screen()
+                {
+                    pty.journal.prompt_offset(
+                        pty.driver.oldest_seq(),
+                        maximum,
+                        requested,
+                        request.amount > 0,
+                    )
+                } else {
+                    requested
+                };
                 let applied = requested.min(maximum);
                 if session
                     .native_terminal_views
@@ -29391,6 +29462,7 @@ fn family_descriptors(
                 accepts_request(yas_wire::schema::terminal::request::WAIT),
                 accepts_request(yas_wire::schema::terminal::request::COPY_RANGE),
                 accepts_request(yas_wire::schema::terminal::request::SEARCH_CATALOG),
+                accepts_request(yas_wire::schema::terminal::request::NOTIFICATION_ACTION),
                 accepts_request(yas_wire::schema::terminal::request::CLOSE_VIEW),
                 sends_event(yas_wire::schema::terminal::event::STATE),
                 accepts_event(yas_wire::schema::terminal::event::STATE_ACK),
@@ -37504,6 +37576,42 @@ fn maximal_terminal_state_record() -> yas_wire::state::Record {
             required: false,
             value: vec![b'r'; MAX_TERMINAL_RESOURCE_TAG_BYTES],
         },
+        Extension {
+            tag: yas_wire::schema::terminal::STATE_ATTENTION_REVISION_EXTENSION as u16,
+            required: false,
+            value: u64::MAX.to_le_bytes().to_vec(),
+        },
+        yas_terminal::Progress {
+            state: yas_terminal::ProgressState::Normal,
+            percent: 100,
+        }
+        .extension()
+        .expect("valid maximum Terminal progress"),
+        Extension {
+            tag: yas_wire::schema::terminal::STATE_BADGE_EXTENSION as u16,
+            required: false,
+            value: vec![b'b'; yas_wire::schema::terminal::MAX_BADGE_BYTES as usize],
+        },
+        yas_terminal::Notifications(
+            (1..=yas_wire::schema::terminal::MAX_NOTIFICATIONS)
+                .map(|revision| {
+                    let count = yas_wire::schema::terminal::MAX_NOTIFICATION_BUTTONS as usize;
+                    yas_terminal::Notification {
+                        revision,
+                        flags: 0,
+                        urgency: 1,
+                        title: "t".repeat(
+                            yas_wire::schema::terminal::MAX_NOTIFICATION_TEXT_BYTES as usize
+                                - count,
+                        ),
+                        body: String::new(),
+                        buttons: vec![String::from("b"); count],
+                    }
+                })
+                .collect(),
+        )
+        .extension()
+        .expect("valid maximum Terminal notifications"),
     ];
     extensions.sort_unstable_by_key(|extension| extension.tag);
     yas_terminal::TerminalRecord {

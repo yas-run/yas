@@ -1,3 +1,4 @@
+import { TerminalBadge } from "./TerminalIndicators";
 import { WebPaneNav } from "./WebPaneNav";
 import type { WebPaneHandle } from "./WebPane";
 import { Show, For, Index, createMemo, createSignal, type JSX } from "solid-js";
@@ -139,6 +140,7 @@ export function StatusBar(props: {
   /** Surfaces that asked to come forward and have not been looked at yet.
    *  Always on screen, so it is the one signal that survives a closed dock. */
   attentionCount: number;
+  terminalAttentionCount?: number;
   /** Editor/diff/commit tiles on screen. */
   tileCount: number;
   /** Web panes on screen. */
@@ -425,7 +427,19 @@ export function StatusBar(props: {
         title={t("statusbar.menuTitle")}
       >
         <YasMark size={iconSize()} />
-        {tp("statusbar.terminals", { count: visible().length })}
+        <span>
+          {tp("statusbar.terminals", { count: visible().length })}
+          <Show when={props.terminalAttentionCount}>
+            {(count) => (
+              <span
+                title={tp("statusbar.terminalAttention", { count: count() })}
+                style={{ color: theme().errorText, "font-weight": "bold" }}
+              >
+                {tp("statusbar.attentionCount", { count: count() })}
+              </span>
+            )}
+          </Show>
+        </span>
         <Show when={exited() > 0}>
           <span style={{ opacity: 0.65 }}>
             {tp("statusbar.exited", { count: exited() })}
@@ -556,6 +570,10 @@ export function StatusBar(props: {
                             <span style={{ "flex-shrink": 0 }}>
                               {sessionName(session())}
                             </span>
+                            <TerminalBadge
+                              session={session()}
+                              theme={theme()}
+                            />
                             {/* The cwd is the first thing to give up when the bar
                         runs out of room, and it truncates from the left:
                         the tail of a path identifies it, the leading

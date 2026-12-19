@@ -1,3 +1,4 @@
+import { TerminalProgress } from "../TerminalIndicators";
 /**
  * A sway-like container workspace. Horizontal, vertical, tabbed, and stacking
  * containers compose freely; floating windows share that workspace through a
@@ -3299,6 +3300,10 @@ function LeafPane(props: PaneContentProps) {
                     setTermSurface(s);
                     ctx.onTerminalSurface?.(s);
                   }}
+                />
+                <TerminalProgress
+                  progress={session()?.progress}
+                  theme={theme()}
                 />
               </TerminalDropTarget>
               <Show when={session()?.state === "exited"}>
