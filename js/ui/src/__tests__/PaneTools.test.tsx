@@ -1,8 +1,11 @@
 import { flush, createSignal } from "solid-js";
 import { render } from "@solidjs/web";
+import { PALETTES } from "@yas-run/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PaneTools, PaneToolsSlot, type PaneToolActions } from "../PaneTools";
-import { darkTheme, uiScale } from "../theme";
+import { darkTheme, themeFor, uiScale } from "../theme";
+import { WorkspaceSessionTabs } from "../WorkspaceSessionTabs";
+import type { WorkspaceSessionController } from "../workspaceSession";
 
 let dispose: (() => void) | null = null;
 
@@ -30,6 +33,62 @@ function mouseDown(button: HTMLButtonElement): MouseEvent {
 }
 
 describe("PaneTools tab-bar actions", () => {
+  it("matches the session controls to the pane actions across palette changes", () => {
+    const sessions = [
+      { id: "one", name: "One" },
+      { id: "two", name: "Two" },
+    ];
+    const controller = {
+      attachedSessions: () => sessions,
+      current: () => sessions[0],
+      error: () => null,
+      warnings: () => [],
+    } as unknown as WorkspaceSessionController;
+    const [palette, setPalette] = createSignal(PALETTES[0]);
+    dispose = render(
+      () => (
+        <WorkspaceSessionTabs
+          controller={controller}
+          paneActions={{
+            solo: { active: true, onToggle: vi.fn() },
+            onClose: vi.fn(),
+          }}
+          palette={palette()}
+          fontFamily="monospace"
+          fontSize={14}
+        />
+      ),
+      document.body,
+    );
+
+    const manager = document.querySelector<HTMLElement>("nav > button")!;
+    const [active, idle] = Array.from(
+      document.querySelectorAll<HTMLElement>('[role="tab"]'),
+      (tab) => tab.parentElement!,
+    );
+    const colors = ({ style }: HTMLElement) => [
+      style.color,
+      style.backgroundColor,
+      style.opacity,
+    ];
+    for (const entry of PALETTES) {
+      setPalette(entry);
+      flush();
+      const theme = themeFor(entry);
+      expect(colors(manager)).toEqual(colors(action("close")));
+      expect(colors(idle)).toEqual(colors(action("close")));
+      expect(colors(active)).toEqual(colors(action("solo")));
+      expect(active.style.backgroundColor).toBe(theme.selectedBg);
+      expect(active.style.boxShadow).toContain(theme.accent);
+      expect(manager.style.color).not.toBe(theme.solidPanelBg);
+      expect(active.style.color).not.toBe(theme.selectedBg);
+      for (const button of active.querySelectorAll("button")) {
+        expect(button.style.background).toBe("none");
+        expect(button.style.color).toBe("inherit");
+      }
+    }
+  });
+
   it("parks on each first touch release with no compatibility click", () => {
     const parked = vi.fn();
     dispose = render(

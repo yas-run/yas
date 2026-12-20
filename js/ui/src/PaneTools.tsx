@@ -8,7 +8,7 @@ import { TapButton } from "./TapButton";
 import { Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import type { Theme, UIScale } from "./theme";
-import { workspaceBarSizing } from "./theme";
+import { tabBarControlStyle, workspaceBarSizing } from "./theme";
 import { t } from "./i18n";
 import { startPaneTileDrag, startPanePointerDrag } from "./ide/tileDrag";
 
@@ -190,12 +190,10 @@ export function PaneTools(
     "justify-content": "center",
     "min-width": `${bar().buttonWidth}px`,
     padding: 0,
-    "background-color": active ? props.theme.selectedBg : "transparent",
+    ...tabBarControlStyle(props.theme, active),
     border: "none",
     "border-left": `1px solid ${props.theme.subtleBorder}`,
     "border-radius": "0",
-    color: props.theme.fg,
-    opacity: active ? 1 : 0.78,
     "font-family": "system-ui, sans-serif",
     "font-size": `${props.scale.xs}px`,
     "touch-action": touchAction,

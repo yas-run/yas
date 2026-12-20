@@ -41,6 +41,7 @@ export interface Theme {
   fg: string;
   dimFg: string;
   panelBg: string;
+  panelFg: string;
   solidPanelBg: string;
   inputBg: string;
   solidInputBg: string;
@@ -48,6 +49,7 @@ export interface Theme {
   subtleBorder: string;
   hoverBg: string;
   selectedBg: string;
+  selectedFg: string;
   accent: string;
   error: string;
   errorText: string;
@@ -120,6 +122,18 @@ export function workspaceBarStyle(
   };
 }
 
+/** Shared by the session controls and pane actions at either end of the tab bar. */
+export function tabBarControlStyle(
+  theme: Theme,
+  active = false,
+): JSX.CSSProperties {
+  return {
+    color: active ? theme.selectedFg : theme.panelFg,
+    "background-color": active ? theme.selectedBg : "transparent",
+    opacity: active ? 1 : 0.78,
+  };
+}
+
 /**
  * What the chrome looks like before a palette is known.
  *
@@ -134,6 +148,7 @@ export const darkTheme: Theme = {
   fg: "#e0e0e0",
   dimFg: "#808080",
   panelBg: "#000000",
+  panelFg: "#e0e0e0",
   solidPanelBg: "#000000",
   inputBg: "#1a1a1a",
   solidInputBg: "#1a1a1a",
@@ -141,6 +156,7 @@ export const darkTheme: Theme = {
   subtleBorder: "#1a1a1a",
   hoverBg: "#1a1a1a",
   selectedBg: "#808080",
+  selectedFg: "#1a1a1a",
   accent: "#58f",
   error: "#a44",
   errorText: "#f55",
@@ -153,6 +169,7 @@ export const lightTheme: Theme = {
   fg: "#333333",
   dimFg: "#808080",
   panelBg: "#ffffff",
+  panelFg: "#333333",
   solidPanelBg: "#ffffff",
   inputBg: "#f5f5f5",
   solidInputBg: "#f5f5f5",
@@ -160,6 +177,7 @@ export const lightTheme: Theme = {
   subtleBorder: "#f5f5f5",
   hoverBg: "#f5f5f5",
   selectedBg: "#c0c0c0",
+  selectedFg: "#333333",
   accent: "#58f",
   error: "#a44",
   errorText: "#f55",
@@ -192,23 +210,38 @@ function themeFromPalette(palette: TerminalPalette): Theme {
   const raise = palette.dark ? entry(8, palette.fg) : entry(7, palette.fg);
   const accent = entry(12, entry(4, palette.fg));
 
+  const fg = rgb(palette.fg);
+  const bg = rgb(palette.bg);
+  // Some light palettes use dark ANSI whites, even the foreground itself.
+  // Choose whichever of the two terminal colours is farther from the fill.
+  const luma = ([r, g, b]: TerminalPalette["fg"]) =>
+    0.2126 * r + 0.7152 * g + 0.0722 * b;
+  const fgLuma = luma(palette.fg);
+  const bgLuma = luma(palette.bg);
+  const textOn = (fill: TerminalPalette["bg"]) => {
+    const level = luma(fill);
+    return Math.abs(level - fgLuma) >= Math.abs(level - bgLuma) ? fg : bg;
+  };
+
   return {
-    bg: rgb(palette.bg),
-    fg: rgb(palette.fg),
+    bg,
+    fg,
     // The palette's own dim tone. On both polarities that is the eighth entry:
     // "bright black" is what a scheme picks for text that is present but not
     // being read.
     dimFg: rgb(entry(8, palette.fg)),
     panelBg: rgb(recede),
+    panelFg: textOn(recede),
     solidPanelBg: rgb(recede),
-    inputBg: rgb(palette.bg),
-    solidInputBg: rgb(palette.bg),
+    inputBg: bg,
+    solidInputBg: bg,
     border: rgb(raise),
     // A hairline of the terminal's background against a receded panel: seen
     // where it separates, unnoticed where it does not.
-    subtleBorder: rgb(palette.bg),
-    hoverBg: rgb(palette.bg),
+    subtleBorder: bg,
+    hoverBg: bg,
     selectedBg: rgb(raise),
+    selectedFg: textOn(raise),
     accent: rgb(accent),
     error: rgb(entry(1, palette.fg)),
     errorText: rgb(entry(9, entry(1, palette.fg))),

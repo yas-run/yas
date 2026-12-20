@@ -3,6 +3,7 @@ import type { TerminalPalette } from "@yas-run/core";
 import type { WorkspaceSessionController } from "./workspaceSession";
 import {
   mergeStyle,
+  tabBarControlStyle,
   themeFor,
   ui,
   uiScale,
@@ -45,7 +46,7 @@ export function WorkspaceSessionTabs(props: WorkspaceSessionTabsProps) {
         display: "flex",
         "align-items": "stretch",
         "min-width": 0,
-        color: theme().fg,
+        color: theme().panelFg,
         "background-color": theme().solidPanelBg,
         "border-bottom": `1px solid ${theme().bg}`,
         "font-family": props.fontFamily,
@@ -125,12 +126,9 @@ function WorkspaceSessionTabControls(
             : t("sessions.openManager")
         }
         title={managerNotice() ?? t("sessions.openManager")}
-        style={mergeStyle(ui.btn, {
-          color: theme().fg,
-          opacity: 1,
-          border: "none",
-          "border-right": `1px solid ${theme().accent}`,
-          "background-color": theme().solidInputBg,
+        style={mergeStyle(ui.btn, tabBarControlStyle(theme()), {
+          "border-right": `1px solid ${theme().subtleBorder}`,
+          "border-radius": "0",
           "min-width": `${bar().buttonWidth}px`,
           padding: 0,
           cursor: "pointer",
@@ -196,10 +194,8 @@ function WorkspaceSessionTabControls(
                   "flex-shrink": 0,
                   width: "max-content",
                   "max-width": px(180),
-                  "background-color": selected()
-                    ? theme().fg
-                    : theme().solidPanelBg,
-                  "border-right": `1px solid ${theme().bg}`,
+                  ...tabBarControlStyle(theme(), selected()),
+                  "border-right": `1px solid ${theme().subtleBorder}`,
                   "box-shadow": selected()
                     ? `inset 0 -2px ${theme().accent}`
                     : "none",
@@ -213,12 +209,7 @@ function WorkspaceSessionTabControls(
                   tabindex={selected() ? 0 : -1}
                   title={session().name}
                   style={mergeStyle(ui.btn, {
-                    color: selected() ? theme().bg : theme().fg,
                     opacity: 1,
-                    border: "none",
-                    "background-color": selected()
-                      ? theme().fg
-                      : theme().solidPanelBg,
                     padding: `0 ${px(2)} 0 ${px(4)}`,
                     "font-size": "inherit",
                     "line-height": 1,
@@ -245,12 +236,7 @@ function WorkspaceSessionTabControls(
                   })}
                   title={t("sessions.detachTab")}
                   style={mergeStyle(ui.btn, {
-                    color: selected() ? theme().bg : theme().fg,
                     opacity: 1,
-                    border: "none",
-                    "background-color": selected()
-                      ? theme().fg
-                      : theme().solidPanelBg,
                     padding: `0 ${px(2)} ${px(1)} 0`,
                     width: `${bar().buttonWidth}px`,
                     "flex-shrink": 0,
