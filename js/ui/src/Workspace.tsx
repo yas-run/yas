@@ -667,6 +667,8 @@ function WorkspaceScreen(props: {
   });
 
   const [surfaces, setSurfaces] = createSignal<YasSurface[]>([]);
+  const [sampledSurfaceConnections, setSampledSurfaceConnections] =
+    createSignal<ReadonlySet<ConnectionId>>(new Set());
 
   // Per-surface signature of the fields that drive reactive surface consumers
   // (parent, title, appId, origin, and both size pairs — see
@@ -790,9 +792,11 @@ function WorkspaceScreen(props: {
           }
         }
       };
+      const sampled = new Set<ConnectionId>();
       for (const spec of specs) {
         const conn = workspace.getConnection(spec.id);
         if (!conn) continue;
+        if (streaming) sampled.add(spec.id);
         cleanups.push(conn.surfaceStore.onChange(syncAll));
         // Activation requests only mark attention; they do not select a surface
         // or dismiss the viewer's menu.
@@ -810,6 +814,9 @@ function WorkspaceScreen(props: {
       // frames, pacing, ping).
       cleanups.push(workspace.subscribe(syncAll));
       syncAll();
+      // Switching workspaces reuses ready connections. Publish which stores
+      // we read alongside their first snapshot, even when it was empty.
+      setSampledSurfaceConnections(sampled);
       return () => cleanups.forEach((fn) => fn());
     },
   );
@@ -4235,8 +4242,9 @@ function WorkspaceScreen(props: {
         }
       }
     }
-    for (const connectionId of readyConnections) {
-      initialSurfaceCataloguesComplete.add(connectionId);
+    for (const connectionId of sampledSurfaceConnections()) {
+      if (readyConnections.has(connectionId))
+        initialSurfaceCataloguesComplete.add(connectionId);
     }
     for (const assignment of added) {
       // LayoutContainer resolves stable references from the restored workspace.
