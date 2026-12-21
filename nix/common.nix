@@ -5,7 +5,7 @@ let
     overlays = [ inputs.rust-overlay.overlays.default ];
   };
 
-  version = "0.7.3";
+  version = "0.7.4";
 
   cargoLockConfig = {
     lockFile = ../Cargo.lock;
