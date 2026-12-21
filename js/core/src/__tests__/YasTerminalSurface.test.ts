@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import * as browserImage from "../browserImage";
 import {
   YasTerminalSurface,
   terminalSurfaceForInput,
@@ -482,6 +483,13 @@ describe("YasTerminalSurface sizing", () => {
   });
 });
 
+function imageClipboardItem(bytes: Uint8Array): ClipboardItem {
+  return {
+    types: ["image/png"],
+    getType: () => Promise.resolve(new Blob([bytes], { type: "image/png" })),
+  } as unknown as ClipboardItem;
+}
+
 describe("YasTerminalSurface mobile copy/paste API", () => {
   beforeEach(() => {
     // jsdom doesn't ship a clipboard mock; install one we can spy on.
@@ -519,13 +527,6 @@ describe("YasTerminalSurface mobile copy/paste API", () => {
     // @ts-expect-error — connection exposing a connected transport + clipboard.
     s["_yasConn"] = { transport: { status: "connected" }, sendClipboard };
     return { s, sendInput, sendClipboard };
-  }
-
-  function imageClipboardItem(bytes: Uint8Array): ClipboardItem {
-    return {
-      types: ["image/png"],
-      getType: () => Promise.resolve(new Blob([bytes], { type: "image/png" })),
-    } as unknown as ClipboardItem;
   }
 
   it("starts with no selection", () => {
@@ -1194,6 +1195,19 @@ describe("YasTerminalSurface Ctrl+V image paste", () => {
     return { s, input, sendClipboard };
   }
 
+  function pressCtrlV(input: HTMLTextAreaElement) {
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "v",
+        code: "KeyV",
+        ctrlKey: true,
+        bubbles: true,
+      }),
+    );
+  }
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
   function firePaste(input: HTMLTextAreaElement, file: File | null) {
     const item: DataTransferItem = {
       kind: file ? "file" : "string",
@@ -1389,19 +1403,260 @@ describe("YasTerminalSurface Ctrl+V image paste", () => {
     );
   });
 
+  it("reads during Ctrl+V activation on macOS and waits for image commit before sending the negotiated chord", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    const bytes = new Uint8Array([137, 80, 78, 71]);
+    const item = imageClipboardItem(bytes);
+    const getType = vi.fn(item.getType);
+    const read = vi
+      .fn()
+      .mockResolvedValue([
+        { types: ["text/plain", "image/jpeg", "image/png"], getType },
+      ]);
+    Object.assign(navigator.clipboard, { read });
+    const sendInput = vi.fn();
+    const { s, input, sendClipboard } = attach(sendInput);
+    s["terminal"] = {
+      keyboard_flags: () => 11,
+      app_cursor: () => false,
+    } as never;
+    let commit!: () => void;
+    sendClipboard.mockReturnValue(
+      new Promise<void>((resolve) => {
+        commit = resolve;
+      }),
+    );
+
+    pressCtrlV(input);
+    expect(read).toHaveBeenCalledOnce();
+    await settle();
+    expect(getType).toHaveBeenCalledWith("image/png");
+    expect(sendClipboard).toHaveBeenCalledWith("image/png", bytes);
+    const repeat = new KeyboardEvent("keydown", {
+      key: "v",
+      code: "KeyV",
+      ctrlKey: true,
+      repeat: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(repeat);
+    expect(repeat.defaultPrevented).toBe(true);
+    expect(sendInput).not.toHaveBeenCalled();
+
+    commit();
+    await settle();
+    expect(
+      sendInput.mock.calls.map((call) => new TextDecoder().decode(call[1])),
+    ).toEqual(["\x1b[118;5u", "\x1b[118;5:3u"]);
+    s["teardownKeyboard"]();
+  });
+
+  it("tries the structured clipboard when the paste event is empty", async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const read = vi.fn().mockResolvedValue([imageClipboardItem(bytes)]);
+    Object.assign(navigator.clipboard, { read });
+    const sendInput = vi.fn();
+    const { input, sendClipboard } = attach(sendInput);
+
+    pressCtrlV(input);
+    expect(firePaste(input, null).defaultPrevented).toBe(true);
+    await settle();
+
+    expect(read).toHaveBeenCalledOnce();
+    expect(sendClipboard).toHaveBeenCalledWith("image/png", bytes);
+    expect(sendInput.mock.calls.map((call) => Array.from(call[1]))).toEqual([
+      [0x16],
+    ]);
+  });
+
+  it("lets a late native paste claim the chord during a pending clipboard read", async () => {
+    let finish!: (items: ClipboardItem[]) => void;
+    const read = vi.fn().mockReturnValue(
+      new Promise<ClipboardItem[]>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    Object.assign(navigator.clipboard, { read });
+    const sendInput = vi.fn();
+    const { input, sendClipboard } = attach(sendInput);
+
+    pressCtrlV(input);
+    await settle();
+    expect(read).toHaveBeenCalledOnce();
+    const bytes = new Uint8Array([2]);
+    firePaste(input, new File([bytes], "clip.png", { type: "image/png" }));
+    finish([imageClipboardItem(new Uint8Array([1]))]);
+    await settle();
+
+    expect(sendClipboard).toHaveBeenCalledExactlyOnceWith("image/png", bytes);
+    expect(sendInput).toHaveBeenCalledOnce();
+  });
+
+  it("keeps quoted insert on denied and text-only reads, without pasting text", async () => {
+    const read = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException("Denied", "NotAllowedError"))
+      .mockResolvedValueOnce([{ types: ["text/plain"] }]);
+    Object.assign(navigator.clipboard, { read });
+    const sendInput = vi.fn();
+    const { input, sendClipboard } = attach(sendInput);
+
+    pressCtrlV(input);
+    await settle();
+    pressCtrlV(input);
+    await settle();
+
+    expect(sendClipboard).not.toHaveBeenCalled();
+    expect(sendInput.mock.calls.map((call) => Array.from(call[1]))).toEqual([
+      [0x16],
+      [0x16],
+    ]);
+  });
+
+  it.each(["Ctrl+V", "Cmd+V", "read-only mode"])(
+    "drops a late read overtaken by %s",
+    async (action) => {
+      let finish!: (items: ClipboardItem[]) => void;
+      const read = vi.fn().mockReturnValue(
+        new Promise<ClipboardItem[]>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      Object.assign(navigator.clipboard, { read });
+      const sendInput = vi.fn();
+      const { s, input, sendClipboard } = attach(sendInput);
+
+      pressCtrlV(input);
+      await settle();
+      if (action === "read-only mode") {
+        s.setReadOnly(true);
+      } else {
+        if (action === "Ctrl+V") pressCtrlV(input);
+        else
+          input.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: "v",
+              code: "KeyV",
+              metaKey: true,
+            }),
+          );
+        fireTextPaste(input, "text");
+      }
+      finish([imageClipboardItem(new Uint8Array([1]))]);
+      await settle();
+
+      expect(read).toHaveBeenCalledOnce();
+      expect(sendClipboard).not.toHaveBeenCalled();
+      const expected =
+        action === "read-only mode"
+          ? []
+          : [action === "Ctrl+V" ? "\x16" : "text"];
+      expect(
+        sendInput.mock.calls.map((call) => new TextDecoder().decode(call[1])),
+      ).toEqual(expected);
+    },
+  );
+
+  it("does not trigger a stale paste when a native image is inaccessible and permission is denied", async () => {
+    const read = vi
+      .fn()
+      .mockRejectedValue(new DOMException("Denied", "NotAllowedError"));
+    Object.assign(navigator.clipboard, { read });
+    const sendInput = vi.fn();
+    const { input, sendClipboard } = attach(sendInput);
+
+    pressCtrlV(input);
+    const paste = new Event("paste", { cancelable: true });
+    Object.defineProperty(paste, "clipboardData", {
+      value: {
+        items: [{ kind: "file", type: "image/png", getAsFile: () => null }],
+        getData: () => "image description",
+      },
+    });
+    input.dispatchEvent(paste);
+    await settle();
+    expect(paste.defaultPrevented).toBe(true);
+    expect(read).toHaveBeenCalledOnce();
+    expect(sendClipboard).not.toHaveBeenCalled();
+    expect(sendInput).not.toHaveBeenCalled();
+  });
+
+  it.each(["image/jpeg", "image/webp"])(
+    "publishes a %s-only image as PNG for terminal readers",
+    async (type) => {
+      const bytes = new Uint8Array([137, 80, 78, 71]);
+      const convert = vi
+        .spyOn(browserImage, "imageToPng")
+        .mockResolvedValue(new Blob([bytes], { type: "image/png" }));
+      const sendInput = vi.fn();
+      const { input, sendClipboard } = attach(sendInput);
+      const file = new File(["photo"], "clip", { type });
+
+      pressCtrlV(input);
+      firePaste(input, file);
+      await settle();
+
+      expect(convert).toHaveBeenCalledWith(file);
+      expect(sendClipboard).toHaveBeenCalledExactlyOnceWith("image/png", bytes);
+      expect(sendInput).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("drops images that exceed the size cap after PNG conversion", async () => {
+    const png = new Blob([], { type: "image/png" });
+    Object.defineProperty(png, "size", { value: 8 * 1024 * 1024 + 1 });
+    const arrayBuffer = vi.spyOn(png, "arrayBuffer");
+    const convert = vi.spyOn(browserImage, "imageToPng").mockResolvedValue(png);
+    const sendInput = vi.fn();
+    const { input, sendClipboard } = attach(sendInput);
+
+    pressCtrlV(input);
+    firePaste(input, new File(["photo"], "clip.jpg", { type: "image/jpeg" }));
+    await settle();
+
+    expect(convert).toHaveBeenCalledOnce();
+    expect(arrayBuffer).not.toHaveBeenCalled();
+    expect(sendClipboard).not.toHaveBeenCalled();
+    expect(sendInput).not.toHaveBeenCalled();
+  });
+
+  it("drops native images over the size cap before reading the bytes", async () => {
+    const sendInput = vi.fn();
+    const { input, sendClipboard } = attach(sendInput);
+    const file = new File([], "large.png", { type: "image/png" });
+    Object.defineProperty(file, "size", { value: 8 * 1024 * 1024 + 1 });
+    const arrayBuffer = vi.spyOn(file, "arrayBuffer");
+    pressCtrlV(input);
+    firePaste(input, file);
+    await settle();
+    expect(arrayBuffer).not.toHaveBeenCalled();
+    expect(sendClipboard).not.toHaveBeenCalled();
+    expect(sendInput).not.toHaveBeenCalled();
+  });
+
+  it("does not trigger a stale paste if the fallback image cannot be read", async () => {
+    const read = vi.fn().mockResolvedValue([
+      {
+        types: ["image/png"],
+        getType: vi.fn().mockRejectedValue(new Error("unreadable")),
+      },
+    ]);
+    Object.assign(navigator.clipboard, { read });
+    const sendInput = vi.fn();
+    const { input, sendClipboard } = attach(sendInput);
+
+    pressCtrlV(input);
+    await settle();
+    expect(sendClipboard).not.toHaveBeenCalled();
+    expect(sendInput).not.toHaveBeenCalled();
+  });
+
   it("forwards a pasted image to the server clipboard then sends ^V", async () => {
     const sendInput = vi.fn();
     const { input, sendClipboard } = attach(sendInput);
 
     // Arm the Ctrl+V deferral, as a real keydown would.
-    input.dispatchEvent(
-      new KeyboardEvent("keydown", {
-        key: "v",
-        code: "KeyV",
-        ctrlKey: true,
-        bubbles: true,
-      }),
-    );
+    pressCtrlV(input);
 
     const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]); // PNG magic
     const file = new File([bytes], "clip.png", { type: "image/png" });
@@ -1409,9 +1664,7 @@ describe("YasTerminalSurface Ctrl+V image paste", () => {
 
     // The textarea paste is consumed so it doesn't also emit an input event.
     expect(ev.defaultPrevented).toBe(true);
-    // arrayBuffer() resolves on a microtask; let it settle.
-    await Promise.resolve();
-    await Promise.resolve();
+    await settle();
 
     expect(sendClipboard).toHaveBeenCalledTimes(1);
     expect(sendClipboard.mock.calls[0][0]).toBe("image/png");
@@ -1428,26 +1681,18 @@ describe("YasTerminalSurface Ctrl+V image paste", () => {
   it("cancels the fallback ^V once the image paste is handled", async () => {
     const sendInput = vi.fn();
     const { input, sendClipboard } = attach(sendInput);
+    const read = vi.fn();
+    Object.assign(navigator.clipboard, { read });
 
-    input.dispatchEvent(
-      new KeyboardEvent("keydown", {
-        key: "v",
-        code: "KeyV",
-        ctrlKey: true,
-        bubbles: true,
-      }),
-    );
+    pressCtrlV(input);
     const file = new File([new Uint8Array([1, 2, 3])], "clip.png", {
       type: "image/png",
     });
     firePaste(input, file);
 
-    await Promise.resolve();
-    await Promise.resolve();
-    // Let the (now-cancelled) fallback timer window elapse.
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await settle();
 
-    // Exactly one ^V — the fallback timer must not double-send.
+    expect(read).not.toHaveBeenCalled();
     expect(sendClipboard).toHaveBeenCalledTimes(1);
     expect(sendInput).toHaveBeenCalledTimes(1);
   });

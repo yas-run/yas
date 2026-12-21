@@ -449,6 +449,13 @@ The compositor is optionally enabled for terminals that need GUI app support. It
 
 All PTYs forked after the compositor starts inherit `WAYLAND_DISPLAY` pointing at the shared compositor socket. Any program — shell, TUI, or GUI app — can open Wayland surfaces from any PTY.
 
+YAS exposes `ext_data_control_manager_v1` to Wayland clients running as
+the compositor's Unix user. They can read and set CLIPBOARD and PRIMARY
+without keyboard focus or a window. This lets terminal applications connect
+after Ctrl+V and read the image already on the clipboard. The compositor
+uses bounded workers for clipboard pipe I/O so clients can wait for a
+Wayland round trip before draining large images.
+
 Each compositor starts a private D-Bus session whose activation environment points at its Wayland socket, and PTYs receive that bus through `DBUS_SESSION_BUS_ADDRESS`. Desktop apps such as Spotify require a session bus, while out-of-process portal services must inherit the compositor's `WAYLAND_DISPLAY` so their windows map as yas surfaces rather than escaping to the host desktop. The private PipeWire runtime, MPRIS bridge, and compositor-specific portal frontend/backend share this bus; yas never exposes the host session bus. If `dbus-daemon` is unavailable, the variable stays unset and those optional services stay unavailable.
 
 ### Surface lifecycle

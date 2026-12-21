@@ -7,11 +7,12 @@ import {
 
 import {
   type ClipboardPayload,
-  IMAGE_MIME_PREFERENCE,
   MAX_CLIPBOARD_BYTES,
+  pickClipboardFile,
   readClipboardImagePayload,
   textPayload,
 } from "./clipboardAuthority.js";
+import { imageToPng } from "./browserImage.js";
 import { plannedDropExtension, plannedDropName } from "./surfaceDrop.js";
 import type { ConnectionId, SurfaceId, YasSurface } from "./types.js";
 import type { YasNativeFsSyncHandle } from "./yas/nativeWorkspaceFs.js";
@@ -903,37 +904,6 @@ function selectedPayload(): ClipboardPayload | null {
 }
 
 /**
- * The image a clipboard payload carries, if the image is what the paste means.
- *
- * Rich sources put several representations on the clipboard at once — a
- * spreadsheet range arrives as text *and* as a picture of itself — and the
- * text is what pasting is expected to produce. So an image only wins when
- * there is no plain text at all, which is exactly the screenshot and
- * copied-image case this exists for.
- *
- * `getAsFile()` has to run while the event is being dispatched; the `File` it
- * returns stays readable afterwards.
- */
-function clipboardImage(dt: DataTransfer | null): File | null {
-  if (!dt || dt.getData("text/plain")) return null;
-  const items = dt.items;
-  if (!items) return null;
-  const images: File[] = [];
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i];
-    if (it.kind !== "file" || !it.type.startsWith("image/")) continue;
-    const file = it.getAsFile();
-    if (file) images.push(file);
-  }
-  if (images.length === 0) return null;
-  for (const mime of IMAGE_MIME_PREFERENCE) {
-    const match = images.find((f) => f.type === mime);
-    if (match) return match;
-  }
-  return images[0];
-}
-
-/**
  * Largest inline drop payload admitted to the native Surface operation.
  *
  * The request rides one correlated YAS frame. Stay a full 1 MiB under its
@@ -1189,36 +1159,15 @@ async function compatibleIPadDropFile(
     return { file, mime };
 
   try {
-    const bitmap = await createImageBitmap(file);
-    try {
-      if (bitmap.width < 1 || bitmap.height < 1)
-        throw new Error("decoded image has no pixels");
-      const canvas = document.createElement("canvas");
-      canvas.width = bitmap.width;
-      canvas.height = bitmap.height;
-      const context = canvas.getContext("2d");
-      if (!context) throw new Error("2D canvas is unavailable");
-      context.drawImage(bitmap, 0, 0);
-      const png = await new Promise<Blob>((resolve, reject) => {
-        canvas.toBlob(
-          (blob) =>
-            blob
-              ? resolve(blob)
-              : reject(new Error("canvas returned no PNG data")),
-          "image/png",
-        );
-      });
-      const stem = file.name.replace(/\.(?:heic|heif)$/i, "") || "screenshot";
-      return {
-        file: new File([png], `${stem}.png`, {
-          type: "image/png",
-          lastModified: file.lastModified,
-        }),
-        mime: "image/png",
-      };
-    } finally {
-      bitmap.close();
-    }
+    const png = await imageToPng(file);
+    const stem = file.name.replace(/\.(?:heic|heif)$/i, "") || "screenshot";
+    return {
+      file: new File([png], `${stem}.png`, {
+        type: "image/png",
+        lastModified: file.lastModified,
+      }),
+      mime: "image/png",
+    };
   } catch (err) {
     console.warn(
       "yas: could not convert an iPad HEIC/HEIF drop to PNG; dropping the original",
@@ -5071,7 +5020,11 @@ export class YasSurfaceCanvas {
     const abandon = this._pendingPasteAbandon;
     this._pendingPasteFlush = null;
 
-    const image = clipboardImage(e.clipboardData);
+    // A spreadsheet range can offer both text and a picture of itself.
+    // Prefer plain text in app windows.
+    const text = e.clipboardData?.getData("text/plain") ?? "";
+    const image = text ? null : pickClipboardFile(e.clipboardData);
+
     if (image) {
       void image
         .arrayBuffer()
@@ -5103,7 +5056,6 @@ export class YasSurfaceCanvas {
       return;
     }
 
-    const text = e.clipboardData?.getData("text/plain") ?? "";
     if (flush) {
       if (text) flush(textPayload(text));
       else abandon?.();

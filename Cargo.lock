@@ -8204,6 +8204,7 @@ dependencies = [
  "libc",
  "moxcms 0.9.0",
  "rustc-hash",
+ "rustix",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",

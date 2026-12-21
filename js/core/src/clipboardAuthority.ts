@@ -1,3 +1,5 @@
+import { imageCanvas } from "./browserImage.js";
+
 /**
  * Browser clipboard authority is page-global, not connection-local.
  *
@@ -9,6 +11,7 @@ let browserClipboardEpoch = 0n;
 let observerCount = 0;
 let removeObservers: (() => void) | null = null;
 let mirrorEchoUntil = 0;
+let mirrorTypes: readonly string[] = [];
 const listeners = new Set<(recheck: boolean) => void>();
 
 /** Recheck on focus as well: the target surface may have been inactive
@@ -32,9 +35,10 @@ export function noteBrowserClipboardMayHaveChanged(): bigint {
 
 /** Chromium reports our own write just after the write promise resolves.
  * The write API doesn't return a changeId. Match at most one immediate
- * text-only echo, without reading the user's clipboard to compare bytes. */
-export function noteWaylandClipboardExport(): bigint {
+ * echo of the formats we wrote, without reading the clipboard to compare bytes. */
+export function noteWaylandClipboardExport(types: readonly string[]): bigint {
   const epoch = noteBrowserClipboardMayHaveChanged();
+  mirrorTypes = types;
   mirrorEchoUntil = performance.now() + 250;
   return epoch;
 }
@@ -65,7 +69,7 @@ export function retainBrowserClipboardObserver(): () => void {
       away = true;
       mirrorEchoUntil = 0;
       // With native notifications, a focus round trip alone should not
-      // replace a rich Wayland offer with the text we mirrored from it.
+      // replace a rich Wayland offer with the formats we mirrored from it.
       if (
         !clipboard ||
         !("onclipboardchange" in clipboard) ||
@@ -82,8 +86,8 @@ export function retainBrowserClipboardObserver(): () => void {
       lastChangeId = changeId;
       if (
         mirrorEchoUntil > performance.now() &&
-        types?.length === 1 &&
-        types[0] === "text/plain"
+        types?.length === mirrorTypes.length &&
+        mirrorTypes.every((mime) => types.includes(mime))
       ) {
         mirrorEchoUntil = 0;
         return;
@@ -132,30 +136,56 @@ export function textPayload(text: string): ClipboardPayload {
   };
 }
 
-/**
- * Largest clipboard payload admitted to the native Surface operation.
- *
- * Screenshots are the common case and land far below the family limit;
- * anything above it is not suitable for an inline paste.
- */
+/** Browser import limit, matching the compositor's Wayland clipboard reads. */
 export const MAX_CLIPBOARD_BYTES = 8 * 1024 * 1024;
 
 /** Image types to prefer when a clipboard carries several, most portable
  *  first.  `image/png` is what every toolkit asks for. */
 export const IMAGE_MIME_PREFERENCE = ["image/png", "image/webp", "image/jpeg"];
 
-export async function readClipboardImagePayload(
+/** Capture native files during dispatch, while getAsFile() still works.
+ * An advertised but inaccessible image (null) must not be mistaken for a
+ * clipboard with no image (undefined) and trigger a stale paste. */
+export function pickClipboardFile(
+  dt: DataTransfer | null,
+): File | null | undefined {
+  const images: File[] = [];
+  let offered = false;
+  for (const item of Array.from(dt?.items ?? [])) {
+    if (item.kind !== "file" || !item.type.startsWith("image/")) continue;
+    offered = true;
+    const file = item.getAsFile();
+    if (file) images.push(file);
+  }
+  for (const file of Array.from(dt?.files ?? [])) {
+    if (file.type.startsWith("image/")) images.push(file);
+  }
+  for (const mime of IMAGE_MIME_PREFERENCE) {
+    const file = images.find((image) => image.type === mime);
+    if (file) return file;
+  }
+  return images[0] ?? (offered ? null : undefined);
+}
+
+export function pickClipboardImage(
   items: readonly ClipboardItem[],
-): Promise<ClipboardPayload | null> {
+): { item: ClipboardItem; mime: string } | undefined {
   const images = items.flatMap((item) =>
     item.types
       .filter((mime) => mime.startsWith("image/"))
       .map((mime) => ({ item, mime })),
   );
-  const pick =
+  return (
     IMAGE_MIME_PREFERENCE.map((mime) =>
       images.find((image) => image.mime === mime),
-    ).find(Boolean) ?? images[0];
+    ).find(Boolean) ?? images[0]
+  );
+}
+
+export async function readClipboardImagePayload(
+  items: readonly ClipboardItem[],
+): Promise<ClipboardPayload | null> {
+  const pick = pickClipboardImage(items);
   if (!pick) return null;
   const blob = await pick.item.getType(pick.mime);
   if (blob.size > MAX_CLIPBOARD_BYTES) {
@@ -168,12 +198,35 @@ export async function readClipboardImagePayload(
   return data.length <= MAX_CLIPBOARD_BYTES ? { mime: pick.mime, data } : null;
 }
 
-/** Compare a focus or menu recheck without retaining clipboard contents. */
+async function digest(bytes: BufferSource): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return new Uint8Array(hash).join(",");
+}
+
+/** Compare a focus or menu recheck without retaining clipboard contents.
+ * Browsers can re-encode a PNG on write. Compare its dimensions and pixels
+ * so different compression or metadata cannot displace the Wayland owner. */
 export async function clipboardFingerprint(
-  payload: ClipboardPayload,
+  payload: ClipboardPayload | Blob,
 ): Promise<string> {
-  const bytes = await crypto.subtle.digest("SHA-256", payload.data);
-  return payload.mime + ":" + new Uint8Array(bytes).join(",");
+  const mime = payload instanceof Blob ? payload.type : payload.mime;
+  if (mime === "image/png" && typeof createImageBitmap === "function") {
+    try {
+      const image =
+        payload instanceof Blob
+          ? payload
+          : new Blob([payload.data], { type: mime });
+      const canvas = await imageCanvas(image);
+      const { width, height } = canvas;
+      const pixels = canvas.getContext("2d")?.getImageData(0, 0, width, height);
+      if (pixels) return `rgba:${width}x${height}:${await digest(pixels.data)}`;
+    } catch {
+      // If decoding or readback is unavailable, compare encoded bytes.
+    }
+  }
+  const bytes =
+    payload instanceof Blob ? await payload.arrayBuffer() : payload.data;
+  return mime + ":" + (await digest(bytes));
 }
 
 /** One read per change, with the same text-before-image policy as paste. */

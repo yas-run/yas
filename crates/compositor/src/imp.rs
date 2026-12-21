@@ -7,6 +7,8 @@
 
 #[path = "color_wayland.rs"]
 mod color_wayland;
+#[path = "data_control.rs"]
+mod data_control;
 #[path = "icc.rs"]
 mod icc;
 
@@ -16,6 +18,7 @@ use crate::pointer_focus::{
 };
 use crate::positioner::PositionerGeometry;
 use crate::touch_pacer::TouchPacer;
+use data_control::{ExtDataControlDeviceV1, ExtDataControlManagerV1, ExtDataControlSourceV1};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::Read;
@@ -1829,6 +1832,9 @@ struct DmaBufParamsPending {
 }
 
 struct ClientState {
+    /// Data control exposes the clipboard without keyboard focus. Only a
+    /// local peer running as the same user may bind that privileged global.
+    allow_data_control: bool,
     /// Set by the backend's disconnect callback so the compositor can avoid
     /// probing every live resource after every ordinary request batch.
     cleanup_needed: Arc<AtomicBool>,
@@ -1845,10 +1851,13 @@ fn accept_client(
     identity: Option<Arc<AppIdentity>>,
     monitor_cancel: &std::os::unix::net::UnixStream,
 ) {
+    let allow_data_control = rustix::net::sockopt::socket_peercred(&client_stream)
+        .is_ok_and(|peer| peer.uid == rustix::process::geteuid());
     let watched_stream = client_stream.try_clone().ok();
     match state.display_handle.insert_client(
         client_stream,
         Arc::new(ClientState {
+            allow_data_control,
             cleanup_needed: Arc::clone(&state.cleanup_needed),
         }),
     ) {
@@ -2046,32 +2055,36 @@ struct XdgToplevelDragData {
 }
 
 /// Stored state for the external (browser/CLI) clipboard selection.
-#[derive(Clone)]
 struct ExternalClipboard {
     items: Vec<(String, Vec<u8>)>,
 }
 
 const MAX_CLIPBOARD_READ_BYTES: usize = 8 * 1024 * 1024;
-const CLIPBOARD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
-const CLIPBOARD_READ_QUEUE: usize = 16;
-const CLIPBOARD_READ_WORKERS: usize = 2;
+const CLIPBOARD_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+const CLIPBOARD_IO_QUEUE: usize = 16;
+const CLIPBOARD_IO_WORKERS: usize = 2;
 
-struct ClipboardReadJob {
-    read_fd: OwnedFd,
-    generation: u64,
-    reply: mpsc::SyncSender<Option<Vec<u8>>>,
+enum ClipboardJob {
+    Read {
+        read_fd: OwnedFd,
+        generation: u64,
+        reply: mpsc::SyncSender<Option<Vec<u8>>>,
+    },
+    Write {
+        fd: OwnedFd,
+        source: Arc<ExternalClipboard>,
+        mime_type: String,
+    },
 }
 
-fn spawn_clipboard_reader(
-    current_generation: Arc<AtomicU64>,
-) -> mpsc::SyncSender<ClipboardReadJob> {
-    let (jobs, pending) = mpsc::sync_channel::<ClipboardReadJob>(CLIPBOARD_READ_QUEUE);
+fn spawn_clipboard_workers(current_generation: Arc<AtomicU64>) -> mpsc::SyncSender<ClipboardJob> {
+    let (jobs, pending) = mpsc::sync_channel::<ClipboardJob>(CLIPBOARD_IO_QUEUE);
     let pending = Arc::new(std::sync::Mutex::new(pending));
-    for worker in 0..CLIPBOARD_READ_WORKERS {
+    for worker in 0..CLIPBOARD_IO_WORKERS {
         let pending = Arc::clone(&pending);
         let current_generation = Arc::clone(&current_generation);
         std::thread::Builder::new()
-            .name(format!("compositor-clipboard-reader-{worker}"))
+            .name(format!("compositor-clipboard-{worker}"))
             .spawn(move || {
                 loop {
                     let job = match pending.lock() {
@@ -2079,20 +2092,71 @@ fn spawn_clipboard_reader(
                         Err(poisoned) => poisoned.into_inner().recv(),
                     };
                     let Ok(job) = job else { break };
-                    let bytes = (current_generation.load(Ordering::Acquire) == job.generation)
-                        .then(|| read_clipboard_fd(job.read_fd))
-                        .flatten()
-                        .filter(|_| current_generation.load(Ordering::Acquire) == job.generation);
-                    let _ = job.reply.send(bytes);
+                    match job {
+                        ClipboardJob::Read {
+                            read_fd,
+                            generation,
+                            reply,
+                        } => {
+                            let bytes = (current_generation.load(Ordering::Acquire) == generation)
+                                .then(|| read_clipboard_fd(read_fd))
+                                .flatten()
+                                .filter(|_| {
+                                    current_generation.load(Ordering::Acquire) == generation
+                                });
+                            let _ = reply.send(bytes);
+                        }
+                        ClipboardJob::Write {
+                            fd,
+                            source,
+                            mime_type,
+                        } => {
+                            if let Some(bytes) = source.data(&mime_type) {
+                                write_clipboard_fd(fd, bytes);
+                            }
+                        }
+                    }
                 }
             })
-            .expect("failed to spawn compositor clipboard reader");
+            .expect("failed to spawn compositor clipboard worker");
     }
     jobs
 }
 
+/// Some clients roundtrip the display after receive before draining their
+/// pipe. A synchronous write of a screenshot can deadlock that roundtrip.
+/// Bound the wait too, in case the client never starts reading.
+fn write_clipboard_fd(fd: OwnedFd, mut bytes: &[u8]) {
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::io::{Errno, ioctl_fionbio, write};
+
+    if ioctl_fionbio(&fd, true).is_err() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + CLIPBOARD_IO_TIMEOUT;
+    while !bytes.is_empty() {
+        match write(&fd, bytes) {
+            Ok(0) => break,
+            Ok(n) => bytes = &bytes[n..],
+            Err(Errno::INTR) => continue,
+            Err(Errno::AGAIN) => {
+                let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                let timeout = left.try_into().expect("short clipboard timeout");
+                match poll(&mut [PollFd::new(&fd, PollFlags::OUT)], Some(&timeout)) {
+                    Ok(0) => break,
+                    Ok(_) | Err(Errno::INTR) => continue,
+                    Err(_) => break,
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn read_clipboard_fd(read_fd: OwnedFd) -> Option<Vec<u8>> {
-    let deadline = std::time::Instant::now() + CLIPBOARD_READ_TIMEOUT;
+    let deadline = std::time::Instant::now() + CLIPBOARD_IO_TIMEOUT;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     loop {
@@ -2192,18 +2256,126 @@ impl ExternalClipboard {
 struct PrimarySourceData {
     mime_types: std::sync::Mutex<Vec<String>>,
 }
-struct PrimaryOfferData {
-    external: bool,
+
+#[derive(Clone, Copy)]
+enum SelectionSlot {
+    Clipboard,
+    Primary,
 }
 
-/// What backs a compositor-created `WlDataOffer`.
-///
+/// Ordinary Wayland devices and headless clipboard clients share the same
+/// selection. A Wayland source may add MIME types after taking ownership, so
+/// take a snapshot for each offer rather than freezing them on set_selection.
+enum Selection {
+    External(Arc<ExternalClipboard>),
+    Clipboard(WlDataSource),
+    Primary(ZwpPrimarySelectionSourceV1),
+    Control(ExtDataControlSourceV1, Vec<String>),
+}
+
+impl Selection {
+    fn external(items: Vec<(String, Vec<u8>)>) -> Option<Self> {
+        (!items.is_empty()).then(|| Self::External(Arc::new(ExternalClipboard { items })))
+    }
+
+    fn mime_types(&self) -> Vec<String> {
+        match self {
+            Self::External(source) => source.mime_types(),
+            Self::Clipboard(source) => source
+                .data::<DataSourceData>()
+                .unwrap()
+                .mime_types
+                .lock()
+                .unwrap()
+                .clone(),
+            Self::Primary(source) => source
+                .data::<PrimarySourceData>()
+                .unwrap()
+                .mime_types
+                .lock()
+                .unwrap()
+                .clone(),
+            Self::Control(_, types) => types.clone(),
+        }
+    }
+
+    fn id(&self) -> Option<ObjectId> {
+        match self {
+            Self::External(_) => None,
+            Self::Clipboard(source) => Some(source.id()),
+            Self::Primary(source) => Some(source.id()),
+            Self::Control(source, _) => Some(source.id()),
+        }
+    }
+
+    fn cancelled(&self) {
+        match self {
+            Self::Clipboard(source) if source.is_alive() => source.cancelled(),
+            Self::Primary(source) if source.is_alive() => source.cancelled(),
+            Self::Control(source, _) if source.is_alive() => source.cancelled(),
+            _ => {}
+        }
+    }
+
+    fn send(&self, mime_type: String, fd: std::os::fd::BorrowedFd<'_>) {
+        match self {
+            Self::Clipboard(source) => source.send(mime_type, fd),
+            Self::Primary(source) => source.send(mime_type, fd),
+            Self::Control(source, _) => source.send(mime_type, fd),
+            Self::External(_) => unreachable!("external clipboard is served from memory"),
+        }
+    }
+
+    fn receive(&self, compositor: &Compositor, offered: &[String], mime_type: String, fd: OwnedFd) {
+        if !offered.contains(&mime_type) {
+            return;
+        }
+        if let Self::External(source) = self {
+            // A full worker queue closes the fd, as with a missing MIME.
+            let _ = compositor.clipboard_io_tx.try_send(ClipboardJob::Write {
+                fd,
+                source: Arc::clone(source),
+                mime_type,
+            });
+        } else {
+            // Keep the fd alive through the flush that hands it to the owner.
+            self.send(mime_type, fd.as_fd());
+            let _ = compositor.display_handle.clone().flush_clients();
+        }
+    }
+}
+
+/// PRIMARY and data control retire offers when the selection changes.
+/// An uncollected offer must neither retain image bytes nor serve a successor.
+struct LiveSelectionOffer {
+    slot: SelectionSlot,
+    selection: std::sync::Weak<Selection>,
+    mime_types: Vec<String>,
+}
+
+impl LiveSelectionOffer {
+    fn new(slot: SelectionSlot, selection: &Arc<Selection>, mime_types: Vec<String>) -> Self {
+        Self {
+            slot,
+            selection: Arc::downgrade(selection),
+            mime_types,
+        }
+    }
+
+    fn receive(&self, state: &Compositor, mime_type: String, fd: OwnedFd) {
+        if let Some(current) = state.selection(self.slot)
+            && self.selection.as_ptr() == Arc::as_ptr(current)
+        {
+            current.receive(state, &self.mime_types, mime_type, fd);
+        }
+    }
+}
+
 /// Clipboard offers pin the selection that was current when the offer was
-/// announced.  Otherwise an old offer could paste a newer owner's bytes.
+/// announced. Otherwise an old offer could paste a newer owner's bytes.
 enum DataOfferKind {
-    ClipboardExternal(ExternalClipboard),
-    ClipboardSource {
-        source: WlDataSource,
+    Clipboard {
+        selection: Arc<Selection>,
         mime_types: Vec<String>,
     },
     BrowserDrag,
@@ -2810,18 +2982,15 @@ struct Compositor {
     // -- Clipboard --
     /// Active wl_data_device objects (one per seat binding).
     data_devices: Vec<WlDataDevice>,
-    /// The wl_data_source that currently owns the clipboard selection (if any).
-    /// Cleared when the source is destroyed or replaced.
-    selection_source: Option<WlDataSource>,
-    /// External clipboard data offered from the browser or CLI.
-    external_clipboard: Option<ExternalClipboard>,
+    control_devices: Vec<ExtDataControlDeviceV1>,
+    clipboard: Option<Arc<Selection>>,
     /// Changes on every clipboard authority transition. Lazy reads carry the
     /// generation they catalogued so a replacement source cannot answer an
     /// older Selection revision.
     clipboard_generation: Arc<AtomicU64>,
-    /// Bounded worker lane for Wayland source pipes. Reading an unresponsive
-    /// client must never block frame and input dispatch on this thread.
-    clipboard_read_tx: mpsc::SyncSender<ClipboardReadJob>,
+    /// Bounded worker lane for clipboard pipes. A stalled client must
+    /// never block frame and input dispatch on this thread.
+    clipboard_io_tx: mpsc::SyncSender<ClipboardJob>,
     /// Browser-initiated drag session in flight, if any.
     drag: Option<DragSessionState>,
     /// Client-initiated drag session in flight, if any.  While one is
@@ -2833,8 +3002,7 @@ struct Compositor {
 
     // -- Primary selection --
     primary_devices: Vec<ZwpPrimarySelectionDeviceV1>,
-    primary_source: Option<ZwpPrimarySelectionSourceV1>,
-    external_primary: Option<ExternalClipboard>,
+    primary: Option<Arc<Selection>>,
 
     // -- Relative pointer --
     relative_pointers: Vec<ZwpRelativePointerV1>,
@@ -6457,42 +6625,15 @@ impl Compositor {
                 let _ = self.display_handle.flush_clients();
             }
             CompositorCommand::ClipboardOffer { mime_type, data } => {
-                self.external_clipboard = Some(ExternalClipboard {
-                    items: vec![(mime_type, data)],
-                });
-                // Tell the previous selection owner it's no longer selected.
-                // Without this, apps that set their own selection keep
-                // thinking they're the owner and paste from their internal
-                // buffer on Ctrl+V instead of requesting data from the new
-                // offer we're about to advertise.
-                if let Some(src) = self.selection_source.take() {
-                    src.cancelled();
-                }
-                self.offer_clipboard_selection();
-                self.emit_clipboard_owner();
+                self.set_selection(
+                    SelectionSlot::Clipboard,
+                    Selection::external(vec![(mime_type, data)]),
+                );
             }
             CompositorCommand::ClipboardOffers { items } => {
-                self.external_clipboard =
-                    (!items.is_empty()).then_some(ExternalClipboard { items });
-                // Tell the previous selection owner it's no longer selected.
-                // Without this, apps that set their own selection keep
-                // thinking they're the owner and paste from their internal
-                // buffer on Ctrl+V instead of requesting data from the new
-                // offer we're about to advertise.
-                if let Some(src) = self.selection_source.take() {
-                    src.cancelled();
-                }
-                self.offer_clipboard_selection();
-                self.emit_clipboard_owner();
+                self.set_selection(SelectionSlot::Clipboard, Selection::external(items));
             }
-            CompositorCommand::ClipboardClear => {
-                self.external_clipboard = None;
-                if let Some(src) = self.selection_source.take() {
-                    src.cancelled();
-                }
-                self.offer_clipboard_selection();
-                self.emit_clipboard_owner();
-            }
+            CompositorCommand::ClipboardClear => self.set_selection(SelectionSlot::Clipboard, None),
             CompositorCommand::DragEnter {
                 surface_id,
                 x,
@@ -6531,31 +6672,15 @@ impl Compositor {
                 let _ = self.display_handle.flush_clients();
             }
             CompositorCommand::PrimaryOffer { mime_type, data } => {
-                self.external_primary = Some(ExternalClipboard {
-                    items: vec![(mime_type, data)],
-                });
-                // Same reasoning as ClipboardOffer: a client that still
-                // believes it owns PRIMARY answers `receive` from its own
-                // buffer, so the displaced owner has to be told.
-                if let Some(src) = self.primary_source.take() {
-                    src.cancelled();
-                }
-                self.offer_primary_selection();
+                self.set_selection(
+                    SelectionSlot::Primary,
+                    Selection::external(vec![(mime_type, data)]),
+                );
             }
             CompositorCommand::PrimaryOffers { items } => {
-                self.external_primary = (!items.is_empty()).then_some(ExternalClipboard { items });
-                if let Some(src) = self.primary_source.take() {
-                    src.cancelled();
-                }
-                self.offer_primary_selection();
+                self.set_selection(SelectionSlot::Primary, Selection::external(items));
             }
-            CompositorCommand::PrimaryClear => {
-                self.external_primary = None;
-                if let Some(src) = self.primary_source.take() {
-                    src.cancelled();
-                }
-                self.offer_primary_selection();
-            }
+            CompositorCommand::PrimaryClear => self.set_selection(SelectionSlot::Primary, None),
             CompositorCommand::Capture {
                 surface_id,
                 scale_120,
@@ -7475,27 +7600,63 @@ impl Compositor {
         }
     }
 
-    /// Collect all MIME types available on the current clipboard.
-    fn collect_clipboard_mime_types(&self) -> Vec<String> {
-        // If a Wayland app owns the selection, use its MIME types.
-        if let Some(ref src) = self.selection_source {
-            let data = src.data::<DataSourceData>().unwrap();
-            return data.mime_types.lock().unwrap().clone();
+    fn selection(&self, slot: SelectionSlot) -> Option<&Arc<Selection>> {
+        match slot {
+            SelectionSlot::Clipboard => self.clipboard.as_ref(),
+            SelectionSlot::Primary => self.primary.as_ref(),
         }
-        // Otherwise use the external (browser/CLI) clipboard.
-        if let Some(ref cb) = self.external_clipboard
-            && !cb.items.is_empty()
+    }
+
+    fn set_selection(&mut self, slot: SelectionSlot, selection: Option<Selection>) {
+        let current = match slot {
+            SelectionSlot::Clipboard => &mut self.clipboard,
+            SelectionSlot::Primary => &mut self.primary,
+        };
+        // Tell a displaced client to stop using its own internal buffer.
+        if let Some(previous) = std::mem::replace(current, selection.map(Arc::new))
+            && previous.id() != current.as_ref().and_then(|s| s.id())
         {
-            return cb.mime_types();
+            previous.cancelled();
         }
-        Vec::new()
+        for device in &self.control_devices {
+            self.offer_control_to(device, slot);
+        }
+        match slot {
+            SelectionSlot::Clipboard => {
+                for dd in &self.data_devices {
+                    self.offer_clipboard_to(dd);
+                }
+                self.emit_clipboard_owner();
+            }
+            SelectionSlot::Primary => {
+                for pd in &self.primary_devices {
+                    self.offer_primary_to(pd);
+                }
+            }
+        }
+        let _ = self.display_handle.flush_clients();
+    }
+
+    fn selection_source_destroyed(&mut self, id: ObjectId) {
+        for slot in [SelectionSlot::Clipboard, SelectionSlot::Primary] {
+            if self.selection(slot).and_then(|s| s.id()).as_ref() == Some(&id) {
+                self.set_selection(slot, None);
+            }
+        }
+    }
+
+    fn collect_clipboard_mime_types(&self) -> Vec<String> {
+        self.clipboard
+            .as_ref()
+            .map(|s| s.mime_types())
+            .unwrap_or_default()
     }
 
     /// Publish both clipboard authority and its advertised representations.
     /// The server needs the MIME list to expose a Wayland-owned selection to
     /// native clients without eagerly copying every representation.
     fn emit_clipboard_owner(&self) {
-        let wayland = self.selection_source.is_some();
+        let wayland = self.clipboard.as_ref().is_some_and(|s| s.id().is_some());
         let generation = self
             .clipboard_generation
             .fetch_add(1, Ordering::AcqRel)
@@ -7522,16 +7683,14 @@ impl Compositor {
             let _ = reply.send(None);
             return;
         }
-        if let Some(ref cb) = self.external_clipboard
-            && self.selection_source.is_none()
-        {
-            let _ = reply.send(cb.data(mime_type).map(ToOwned::to_owned));
-            return;
-        }
-        let Some(source) = self.selection_source.clone() else {
+        let Some(selection) = &self.clipboard else {
             let _ = reply.send(None);
             return;
         };
+        if let Selection::External(cb) = selection.as_ref() {
+            let _ = reply.send(cb.data(mime_type).map(ToOwned::to_owned));
+            return;
+        }
         let mut fds = [0i32; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             let _ = reply.send(None);
@@ -7539,22 +7698,24 @@ impl Compositor {
         }
         let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        source.send(mime_type.to_string(), write_fd.as_fd());
+        selection.send(mime_type.to_string(), write_fd.as_fd());
         let _ = self.display_handle.flush_clients();
         drop(write_fd); // close write end so read gets EOF
         unsafe {
             libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
         }
-        let job = ClipboardReadJob {
+        let job = ClipboardJob::Read {
             read_fd,
             generation,
             reply,
         };
-        if let Err(error) = self.clipboard_read_tx.try_send(job) {
+        if let Err(error) = self.clipboard_io_tx.try_send(job) {
             let job = match error {
                 mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => job,
             };
-            let _ = job.reply.send(None);
+            if let ClipboardJob::Read { reply, .. } = job {
+                let _ = reply.send(None);
+            }
         }
     }
 }
@@ -10404,15 +10565,7 @@ impl Dispatch<WlDataSource, DataSourceData> for Compositor {
         resource: &WlDataSource,
         _: &DataSourceData,
     ) {
-        if state
-            .selection_source
-            .as_ref()
-            .is_some_and(|s| s.id() == resource.id())
-        {
-            state.selection_source = None;
-            state.offer_clipboard_selection();
-            state.emit_clipboard_owner();
-        }
+        state.selection_source_destroyed(resource.id());
         // The drag source went away mid-drag (client destroyed it, or the
         // whole client disconnected): abort the session.  The target gets a
         // `leave`; the source itself cannot be told — it is gone.
@@ -10449,7 +10602,7 @@ impl Dispatch<WlDataDevice, ()> for Compositor {
                     // GTK 3 repeats set_selection after adding SAVE_TARGETS.
                     // The owner hasn't changed. Keep its generation and any
                     // in-flight reads, but still reject retired or drag sources.
-                    if state.selection_source.as_ref() == Some(source) {
+                    if state.clipboard.as_ref().and_then(|s| s.id()) == Some(source.id()) {
                         return;
                     }
                     let mut dnd = data.dnd.lock().unwrap();
@@ -10479,17 +10632,7 @@ impl Dispatch<WlDataDevice, ()> for Compositor {
                     }
                     dnd.used = true;
                 }
-                // Client ownership is direct: advertise this source to every
-                // data device and splice each receive fd back to it.  The
-                // browser text mirror below is only a convenience, never the
-                // transport between two Wayland clients.
-                if let Some(previous) = state.selection_source.take() {
-                    previous.cancelled();
-                }
-                state.external_clipboard = None;
-                state.selection_source = source.clone();
-                state.offer_clipboard_selection();
-                state.emit_clipboard_owner();
+                state.set_selection(SelectionSlot::Clipboard, source.map(Selection::Clipboard));
             }
             Request::StartDrag {
                 source,
@@ -10878,33 +11021,14 @@ impl Dispatch<WlDataOffer, DataOfferData> for Compositor {
                     _ => {} // Accept
                 }
             }
-            DataOfferKind::ClipboardExternal(cb) => {
-                match request {
-                    // A type we never offered gets the fd closed empty, not the
-                    // bytes we happen to be holding.
-                    Request::Receive { mime_type, fd } => {
-                        if let Some(data) = cb.data(&mime_type) {
-                            use std::io::Write;
-                            let mut f = std::fs::File::from(fd);
-                            let _ = f.write_all(data);
-                        }
-                    }
-                    Request::Destroy => {}
-                    _ => {} // Accept, Finish, SetActions — DnD
+            DataOfferKind::Clipboard {
+                selection,
+                mime_types,
+            } => {
+                if let Request::Receive { mime_type, fd } = request {
+                    selection.receive(state, mime_types, mime_type, fd);
                 }
             }
-            DataOfferKind::ClipboardSource { source, mime_types } => match request {
-                Request::Receive { mime_type, fd } => {
-                    if mime_types.contains(&mime_type) {
-                        // Keep the fd alive through the flush that hands it
-                        // to the owner, exactly like a client-drag splice.
-                        source.send(mime_type, fd.as_fd());
-                        let _ = state.display_handle.flush_clients();
-                    }
-                }
-                Request::Destroy => {}
-                _ => {} // Accept, Finish, SetActions — DnD
-            },
         }
     }
 
@@ -10946,7 +11070,7 @@ impl Dispatch<WlDataOffer, DataOfferData> for Compositor {
                     state.drag = None;
                 }
             }
-            DataOfferKind::ClipboardExternal(_) | DataOfferKind::ClipboardSource { .. } => {}
+            DataOfferKind::Clipboard { .. } => {}
         }
     }
 }
@@ -10956,39 +11080,26 @@ impl Compositor {
     /// External selections are served from pinned bytes; Wayland-client
     /// selections are fd-spliced directly back to their source.
     fn offer_clipboard_to(&self, dd: &WlDataDevice) {
-        let (mimes, kind) = if let Some(ref cb) = self.external_clipboard {
-            (
-                cb.mime_types(),
-                DataOfferKind::ClipboardExternal(cb.clone()),
-            )
-        } else if let Some(ref source) = self.selection_source {
-            let mime_types = source
-                .data::<DataSourceData>()
-                .map(|d| d.mime_types.lock().unwrap().clone())
-                .unwrap_or_default();
-            (
-                mime_types.clone(),
-                DataOfferKind::ClipboardSource {
-                    source: source.clone(),
-                    mime_types,
-                },
-            )
-        } else {
+        let Some(selection) = &self.clipboard else {
             dd.selection(None);
             return;
         };
         let Some(client) = dd.client() else {
             return;
         };
+        let mime_types = selection.mime_types();
         let Ok(offer) = client.create_resource::<WlDataOffer, DataOfferData, Compositor>(
             &self.display_handle,
             dd.version(),
-            DataOfferData::new(kind),
+            DataOfferData::new(DataOfferKind::Clipboard {
+                selection: Arc::clone(selection),
+                mime_types: mime_types.clone(),
+            }),
         ) else {
             return;
         };
         dd.data_offer(&offer);
-        for mime in mimes {
+        for mime in mime_types {
             offer.offer(mime);
         }
         dd.selection(Some(&offer));
@@ -11013,14 +11124,6 @@ impl Compositor {
                 self.offer_primary_to(pd);
             }
         }
-    }
-
-    /// Push the current clipboard selection to all connected data devices.
-    fn offer_clipboard_selection(&mut self) {
-        for dd in &self.data_devices {
-            self.offer_clipboard_to(dd);
-        }
-        let _ = self.display_handle.flush_clients();
     }
 
     // -- Browser-initiated drag and drop --
@@ -11448,55 +11551,29 @@ impl Compositor {
     }
 
     /// Hand the current primary selection to one device, or clear it there.
-    ///
-    /// PRIMARY has two possible owners. A Wayland client owns it by setting
-    /// a `zwp_primary_selection_source_v1`, and the compositor splices
-    /// `receive` straight through to it. The browser owns it by pushing
-    /// bytes ([`CompositorCommand::PrimaryOffer`]), which the compositor
-    /// then serves itself — the web platform exposes no PRIMARY to read on
-    /// demand, so the bytes have to arrive up front rather than be fetched
-    /// when a client asks.
-    ///
-    /// At most one of the two holds it at a time: taking PRIMARY on either
-    /// side clears the other, so precedence is never ambiguous.
     fn offer_primary_to(&self, pd: &ZwpPrimarySelectionDeviceV1) {
-        let (mimes, external) = if let Some(ref cb) = self.external_primary {
-            (cb.mime_types(), true)
-        } else if let Some(ref src) = self.primary_source {
-            let mimes = src
-                .data::<PrimarySourceData>()
-                .map(|d| d.mime_types.lock().unwrap().clone())
-                .unwrap_or_default();
-            (mimes, false)
-        } else {
+        let Some(selection) = &self.primary else {
             pd.selection(None);
             return;
         };
         let Some(client) = pd.client() else {
             return;
         };
+        let mime_types = selection.mime_types();
         let Ok(offer) = client
-            .create_resource::<ZwpPrimarySelectionOfferV1, PrimaryOfferData, Compositor>(
+            .create_resource::<ZwpPrimarySelectionOfferV1, LiveSelectionOffer, Compositor>(
                 &self.display_handle,
                 pd.version(),
-                PrimaryOfferData { external },
+                LiveSelectionOffer::new(SelectionSlot::Primary, selection, mime_types.clone()),
             )
         else {
             return;
         };
         pd.data_offer(&offer);
-        for mime in mimes {
+        for mime in mime_types {
             offer.offer(mime);
         }
         pd.selection(Some(&offer));
-    }
-
-    /// Push the current primary selection to every connected device.
-    fn offer_primary_selection(&mut self) {
-        for pd in &self.primary_devices {
-            self.offer_primary_to(pd);
-        }
-        let _ = self.display_handle.flush_clients();
     }
 }
 
@@ -11580,16 +11657,7 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, PrimarySourceData> for Compositor {
         resource: &ZwpPrimarySelectionSourceV1,
         _: &PrimarySourceData,
     ) {
-        if state
-            .primary_source
-            .as_ref()
-            .is_some_and(|s| s.id() == resource.id())
-        {
-            state.primary_source = None;
-            // The offers pointing at it are now unbacked; withdraw them
-            // rather than leave clients pasting from a dead source.
-            state.offer_primary_selection();
-        }
+        state.selection_source_destroyed(resource.id());
     }
 }
 
@@ -11606,20 +11674,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for Compositor {
         use zwp_primary_selection_device_v1::Request;
         match request {
             Request::SetSelection { source, serial: _ } => {
-                // The displaced owner is told it lost the selection, so it
-                // can drop whatever it was holding to serve it.
-                if let Some(prev) = state.primary_source.take()
-                    && source.as_ref().is_none_or(|s| s.id() != prev.id())
-                {
-                    prev.cancelled();
-                }
-                // A Wayland client taking PRIMARY displaces the browser's
-                // copy, keeping the two owners mutually exclusive.  Leaving
-                // it would shadow the client that just claimed it, since
-                // the external selection is served in preference.
-                state.external_primary = None;
-                state.primary_source = source;
-                state.offer_primary_selection();
+                state.set_selection(SelectionSlot::Primary, source.map(Selection::Primary));
             }
             Request::Destroy => {}
             _ => {}
@@ -11636,33 +11691,18 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for Compositor {
     }
 }
 
-impl Dispatch<ZwpPrimarySelectionOfferV1, PrimaryOfferData> for Compositor {
+impl Dispatch<ZwpPrimarySelectionOfferV1, LiveSelectionOffer> for Compositor {
     fn request(
         state: &mut Self,
         _: &Client,
         _: &ZwpPrimarySelectionOfferV1,
         request: <ZwpPrimarySelectionOfferV1 as Resource>::Request,
-        data: &PrimaryOfferData,
+        offer: &LiveSelectionOffer,
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
-        use zwp_primary_selection_offer_v1::Request;
-        match request {
-            Request::Receive { mime_type, fd } => {
-                if data.external {
-                    if let Some(ref cb) = state.external_primary
-                        && let Some(bytes) = cb.data(&mime_type)
-                    {
-                        use std::io::Write;
-                        let mut f = std::fs::File::from(fd);
-                        let _ = f.write_all(bytes);
-                    }
-                } else if let Some(ref src) = state.primary_source {
-                    src.send(mime_type, fd.as_fd());
-                }
-            }
-            Request::Destroy => {}
-            _ => {}
+        if let zwp_primary_selection_offer_v1::Request::Receive { mime_type, fd } = request {
+            offer.receive(state, mime_type, fd);
         }
     }
 }
@@ -12843,6 +12883,7 @@ fn run_compositor(
     dh.create_global::<Compositor, WpFractionalScaleManagerV1, ()>(1, ());
     dh.create_global::<Compositor, ZxdgDecorationManagerV1, ()>(1, ());
     dh.create_global::<Compositor, WlDataDeviceManager, ()>(3, ());
+    dh.create_global::<Compositor, ExtDataControlManagerV1, ()>(1, ());
     dh.create_global::<Compositor, XdgToplevelDragManagerV1, ()>(1, ());
     dh.create_global::<Compositor, ZwpPointerConstraintsV1, ()>(1, ());
     dh.create_global::<Compositor, ZwpRelativePointerManagerV1, ()>(1, ());
@@ -12873,7 +12914,7 @@ fn run_compositor(
 
     let cleanup_needed = Arc::new(AtomicBool::new(false));
     let clipboard_generation = Arc::new(AtomicU64::new(0));
-    let clipboard_read_tx = spawn_clipboard_reader(Arc::clone(&clipboard_generation));
+    let clipboard_io_tx = spawn_clipboard_workers(Arc::clone(&clipboard_generation));
     let mut compositor = Compositor {
         display_handle: dh,
         cleanup_needed: Arc::clone(&cleanup_needed),
@@ -12946,16 +12987,15 @@ fn run_compositor(
         positioners: FxHashMap::default(),
         fractional_scales: Vec::new(),
         data_devices: Vec::new(),
-        selection_source: None,
-        external_clipboard: None,
+        control_devices: Vec::new(),
+        clipboard: None,
         clipboard_generation,
-        clipboard_read_tx,
+        clipboard_io_tx,
         drag: None,
         client_drag: None,
         toplevel_drags: Vec::new(),
         primary_devices: Vec::new(),
-        primary_source: None,
-        external_primary: None,
+        primary: None,
         relative_pointers: Vec::new(),
         axis_scale: HashMap::new(),
         text_inputs: Vec::new(),

@@ -247,11 +247,21 @@ post a notification](shell-integration.md#terminal-indicators-and-notifications)
 
 Browser layout metadata supplies alternate identities when available; missing
 metadata is omitted. Browser and OS shortcuts can intercept keys before YAS
-receives them. Ctrl+Shift+V remains paste; Ctrl+V preserves image clipboard
-forwarding and emits the negotiated key sequence after the clipboard is ready.
-Paste remains text, with bracketed paste when enabled. IME and soft-keyboard
-commits use associated text in all-key mode when requested; otherwise YAS
-encodes the committed characters. Mobile modifier buttons use the same encoder.
+receives them. Ctrl+Shift+V pastes from the active clipboard. Text uses
+bracketed paste when enabled. IME and soft-keyboard commits use associated
+text in all-key mode when requested. Otherwise YAS encodes the committed
+characters. Mobile modifier buttons use the same encoder.
+
+Terminal Ctrl+V forwards a device image to the server clipboard so a TUI
+can read it. YAS prefers the native paste event. On Apple platforms, Ctrl+V
+usually produces no such event, so YAS starts a structured clipboard read
+during keydown. Elsewhere it requests a read only when the event is missing
+or empty. An image takes priority over accompanying text. YAS prefers
+PNG and converts JPEG and WebP to PNG for clients that request only that
+format. It waits for the Selection write to commit before sending the
+negotiated Ctrl+V sequence. An unreadable or oversized image or a failed
+transfer suppresses the key to avoid pasting the old image. With no image,
+Ctrl+V retains its normal terminal meaning, including quoted insert.
 
 When a Wayland app owns the clipboard, Cmd+V and Ctrl+Shift+V in a terminal pane
 on the same connection read that selection directly, including a pending copy.
@@ -399,9 +409,11 @@ terminal output is untrusted and cannot asynchronously replace the user's host
 or Wayland clipboard.
 
 The Selection watch also catches app menu actions. A new Wayland CLIPBOARD
-revision in the focused app can export text during a user gesture or while
-clipboard sync is enabled. Initial snapshots, PRIMARY, browser-owned revisions
-and copies already reserved by a shortcut never initiate this export. The
+revision in the focused app can export text and images during a user gesture
+or while clipboard sync is enabled. **Copy Image** requests PNG when offered
+and converts JPEG or WebP to PNG otherwise. A mixed offer puts text and PNG
+on one browser clipboard item. Initial snapshots, PRIMARY, browser-owned
+revisions and text already reserved by a shortcut skip this export. The
 compositor accepts GTK 3 reasserting its current source after adding
 `SAVE_TARGETS` without cancelling it or issuing a second clipboard generation.
 
@@ -409,9 +421,10 @@ Host clipboard authority is page-global. One shared observer tracks
 `navigator.clipboard`'s `clipboardchange` events, DOM copy/cut and successful
 programmatic copies. A change advances an epoch, superseding older Wayland
 owners on every connection. A completed mirror attributes the new epoch to
-its source connection and suppresses one immediate text-only echo, preserving
-its richer MIME offer for direct local pastes. Browsers without native change
-notifications or activation conservatively advance the epoch on window blur.
+its source connection and suppresses one immediate echo of the written
+formats. This preserves the richer MIME offer for direct local pastes.
+Browsers without native change notifications or activation conservatively
+advance the epoch on window blur.
 
 ### Automatic clipboard sync
 
@@ -426,7 +439,9 @@ browser can request access early. It listens for device clipboard changes
 and rechecks on window focus and right-click, including on browsers that
 advertise change events but miss a copy made in another application. It
 compares fingerprints to avoid replacing a rich Wayland selection with its
-own mirrored text. There is no polling.
+own mirrored text or image. PNG fingerprints use dimensions and decoded
+pixels where available because browsers may re-encode clipboard images.
+There is no polling.
 
 The server receives plain text or an image when no text is available,
 subject to the 8 MiB paste limit. This can happen before a paste gesture.
@@ -457,7 +472,7 @@ path is reliable alone. `navigator.clipboard.readText()` may be denied without
 permission in Chromium and Brave, while browsers may not fire `paste` at a
 focused non-editable canvas (hence the focus shuffle through the hidden
 textarea).
-`clipboardImage()` takes the best `image/*` item on the event and forwards its
+`pickClipboardFile()` takes the best `image/*` item on the event and forwards its
 bytes under their own MIME type, preferring PNG. On a Ctrl chord that does not
 produce a paste event (notably Ctrl+V on macOS), `navigator.clipboard.read()` is
 also started synchronously in the keydown handler so it retains the event's
@@ -487,14 +502,12 @@ document-level capture listener that catches what the canvas misses) runs the
 same handler, so the first to see an event marks it; without that a screenshot
 would go out once per listener.
 
-Terminal paste observes the same clipboard authority. While a Wayland client
-owns the selection, `YasTerminalSurface` takes text from the connection's
-Selection catalogue instead of `navigator.clipboard`, then uses Selection `GET`
-to fetch it lazily from the compositor. This keeps surface-to-terminal copy
-working when the browser rejects the host-clipboard write. A live Wayland
-selection with no supported UTF-8 text representation does not fall through to
-stale host clipboard text. Image paste waits for its Selection SET result before
-sending the terminal's paste-trigger byte.
+Terminal text paste observes the same clipboard authority. While a Wayland
+client owns the selection, `YasTerminalSurface` finds a supported text type
+in the Selection catalogue, then fetches it lazily with Selection `GET`.
+This keeps surface-to-terminal copy working when the browser rejects the
+host-clipboard write. If the selection has no supported UTF-8 text,
+YAS skips the paste to avoid inserting stale device text.
 
 ### Hyperlinks
 

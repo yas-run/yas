@@ -432,14 +432,20 @@ X11 applications run through `xwayland-satellite`, which yas starts once per ses
 
 YAS syncs the clipboard with the focused Wayland app by default. Allow
 clipboard access when your browser prompts you on first use. Right-click
-**Copy** in the app to copy text to your device. Copy on your device, then
-right-click **Paste** in the app to use the newer contents.
+in the app and choose **Copy** or **Copy Image** to copy to your device.
+Copy on your device, then right-click **Paste** in the app to use the newer
+contents.
 
-This shares device text or image-only copies with the app's server before
-you paste. Under **Media → App windows → Sync clipboard with**, choose
-**Off** to stop automatic reads on this device. Choose a connection to
-restrict sharing to it for this session. A connection-specific choice resets
-to **Off** on disconnect or reload.
+To attach a local image in a YAS terminal running Claude Code or Codex,
+press **Ctrl+V**, including on macOS. YAS transfers the image to the server
+clipboard before the TUI receives the shortcut. The paste limit is 8 MiB.
+
+Automatic sync shares device text or image-only copies with the app's server
+before you paste. Other processes running as the same user on that YAS
+display can read the clipboard without a window. Under **Media → App windows
+→ Sync clipboard with**, choose **Off** to stop automatic reads on this
+device. Choose a connection to restrict sharing to it for this session.
+A connection-specific choice resets to **Off** on disconnect or reload.
 
 ### Disable Ctrl+W tab close (Chrome / Brave / Edge)
 

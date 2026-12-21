@@ -344,6 +344,14 @@ export interface YasSelectionSnapshot {
   drags: readonly YasSelectionDragRecord[];
 }
 
+/** SET counts both length prefixes and the UTF-8 MIME against the inline cap. */
+export function selectionInlineItemBytes(
+  mime: string,
+  data: Uint8Array,
+): number {
+  return 2 + utf8Length(mime) + 4 + data.length;
+}
+
 export function encodeSelectionSet(
   slot: number,
   operationId: Uint8Array,
@@ -365,8 +373,7 @@ export function encodeSelectionSet(
     false,
   );
   for (const item of items) {
-    const mimeLength = utf8Length(item.mime);
-    encodedBytes += 2 + mimeLength + 4 + item.data.length;
+    encodedBytes += selectionInlineItemBytes(item.mime, item.data);
     if (encodedBytes > YAS_SELECTION_MAX_INLINE_BYTES)
       throw new YasProtocolError("Selection inline items exceed their limit");
     writer.utf8U16(item.mime).bytesU32(item.data);

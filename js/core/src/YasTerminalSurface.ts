@@ -8,6 +8,12 @@ import {
   DEFAULT_TEXT_GAMMA,
 } from "./types.js";
 import { cancelFrame, scheduleFrame } from "./frameScheduler.js";
+import { imageToPng } from "./browserImage.js";
+import {
+  MAX_CLIPBOARD_BYTES,
+  pickClipboardFile,
+  pickClipboardImage,
+} from "./clipboardAuthority.js";
 import { measureCell, cssFontFamily, type CellMetrics } from "./measure.js";
 import type { GlRenderer } from "./gl-renderer.js";
 import {
@@ -60,10 +66,15 @@ export interface LinkHover {
   text: string;
 }
 
-/** Screenshots land far below this; anything above it is not something a
- *  paste should risk the session on. */
-const MAX_CLIPBOARD_BYTES = 8 * 1024 * 1024;
-const CLIPBOARD_IMAGE_TYPES = ["image/png", "image/webp", "image/jpeg"];
+/** Clipboard permission can be denied or the API unavailable. In either
+ * case Ctrl+V still needs to work as a terminal control character. */
+async function readClipboardItems(): Promise<ClipboardItem[]> {
+  try {
+    return (await navigator.clipboard?.read?.()) ?? [];
+  } catch {
+    return [];
+  }
+}
 
 interface ClipboardTextReservation {
   finish(text: string): Promise<void>;
@@ -578,15 +589,12 @@ export class YasTerminalSurface {
   private boundPaste: ((e: ClipboardEvent) => void) | null = null;
   private boundScrollListener: (() => void) | null = null;
 
-  // --- Ctrl+V image-paste deferral ---
-  // Ctrl+V is the paste shortcut TUIs like Claude Code read an image from the
-  // clipboard on.  A textarea can't hold an image, so we grab it from the
-  // browser `paste` event and offer it to the server clipboard *before*
-  // letting the app process ^V.  These fields coordinate the keydown (which
-  // arms the deferral) with the paste handler / fallback timer (which sends
-  // the ^V byte once the clipboard has been forwarded).
-  private _ctrlVPastePending = false;
-  private _ctrlVFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  /** While armed, a native paste can supply the image before we fall back
+   * to the async clipboard API. */
+  private _ctrlVPaste: {
+    timeout: ReturnType<typeof setTimeout>;
+    imageOffered: boolean;
+  } | null = null;
   /** Late browser/Selection promises from an older gesture must not act after
    * a newer terminal clipboard operation. */
   private _clipboardOperation = 0;
@@ -820,7 +828,7 @@ export class YasTerminalSurface {
     const se = this.selEnd;
     const t = this.terminal;
     if (!ss || !se || !t) return null;
-    const clipboardOperation = ++this._clipboardOperation;
+    const clipboardOperation = this.nextClipboardOperation();
     let reservation: ClipboardTextReservation | null = null;
     let start = ss;
     let end = se;
@@ -903,7 +911,7 @@ export class YasTerminalSurface {
   ): Promise<string | null> {
     if (this._readOnly) return null;
     if (this._sessionId === null || this.status !== "connected") return null;
-    const clipboardOperation = ++this._clipboardOperation;
+    const clipboardOperation = this.nextClipboardOperation();
     const sid = this._sessionId;
     const conn = this._yasConn;
     if (options.source !== "browser" && conn?.usesWaylandClipboard?.()) {
@@ -925,26 +933,18 @@ export class YasTerminalSurface {
       if (conn.usesWaylandClipboard()) return null;
     }
     let text = "";
-    let items: ClipboardItem[] = [];
+    let image: ReturnType<typeof pickClipboardImage>;
     if (typeof navigator.clipboard?.read === "function") {
       // One read, started in the Paste tap's user activation. Reading text
       // first and awaiting it before read() loses iOS clipboard authorization
       // for screenshots (and can ask the user to authorize the same paste twice).
-      try {
-        items = await navigator.clipboard.read();
-      } catch {
-        return null;
-      }
+      const items = await readClipboardItems();
       if (this._clipboardOperation !== clipboardOperation) return null;
-      if (
-        options.preferImage &&
-        items.some((item) =>
-          CLIPBOARD_IMAGE_TYPES.some((mime) => item.types.includes(mime)),
-        )
-      ) {
+      image = pickClipboardImage(items);
+      if (options.preferImage && image) {
         // Once an image is selected, a failed transfer must not silently paste
         // a different text representation (or stale remote text) instead.
-        await this.pasteClipboardImage(items, clipboardOperation);
+        await this.pasteClipboardImage(image, clipboardOperation);
         return null;
       }
       const item = items.find((item) => item.types.includes("text/plain"));
@@ -973,55 +973,51 @@ export class YasTerminalSurface {
       this.pasteText(text);
       return text;
     }
-    await this.pasteClipboardImage(items, clipboardOperation);
+    if (image) await this.pasteClipboardImage(image, clipboardOperation);
     return null;
   }
 
-  /** Paste an image-only clipboard (e.g. a fresh phone screenshot) by
-   *  pushing it to the server clipboard and triggering the app's read with
-   *  ^V — the same convention as the Ctrl+V paste-event path.  Returns true
-   *  when an image was forwarded. */
+  /** A known image must be committed before the TUI receives Ctrl+V. On
+   * failure, sending the key would paste the previous server selection. */
   private async pasteClipboardImage(
-    items: ClipboardItem[],
+    image: File | { item: ClipboardItem; mime: string },
     clipboardOperation: number,
-  ): Promise<boolean> {
+  ): Promise<void> {
     const conn = this._yasConn;
     const sid = this._sessionId;
-    if (!conn || sid === null) return false;
-    if (this._clipboardOperation !== clipboardOperation) return false;
-    // Same preference order as YasSurfaceCanvas: PNG is what every toolkit
-    // asks for.
-    for (const mime of CLIPBOARD_IMAGE_TYPES) {
-      const item = items.find((i) => i.types.includes(mime));
-      if (!item) continue;
-      try {
-        const buf = await (await item.getType(mime)).arrayBuffer();
-        if (this._clipboardOperation !== clipboardOperation) return false;
-        if (buf.byteLength > MAX_CLIPBOARD_BYTES) {
-          console.warn(
-            `yas: clipboard image is ${buf.byteLength} bytes, over the ` +
-              `${MAX_CLIPBOARD_BYTES}-byte paste limit — not pasted`,
-          );
-          return false;
-        }
-        if (this._sessionId !== sid || this.status !== "connected")
-          return false;
-        // Wait for the Selection SET result. Large images use a staged
-        // Transfer and are not ordered ahead of terminal input until commit.
-        await conn.sendClipboard(mime, new Uint8Array(buf));
-        if (
-          this._clipboardOperation !== clipboardOperation ||
-          this._sessionId !== sid ||
-          this.status !== "connected"
-        )
-          return false;
-        this.sendCtrlV();
-        return true;
-      } catch {
-        return false;
+    const current = () =>
+      this._clipboardOperation === clipboardOperation &&
+      this._sessionId === sid &&
+      this.status === "connected";
+    if (!conn || sid === null || !current()) return;
+    try {
+      let mime = "item" in image ? image.mime : image.type || "image/png";
+      let blob = "item" in image ? await image.item.getType(mime) : image;
+      if (!current()) return;
+      if (blob.size > MAX_CLIPBOARD_BYTES) {
+        console.warn(
+          `YAS: clipboard image is ${blob.size} bytes, over the ${MAX_CLIPBOARD_BYTES}-byte paste limit`,
+        );
+        return;
       }
+      // Codex's Wayland clipboard reader only requests image/png. A small
+      // compressed photo can exceed the paste limit when encoded as PNG.
+      if (mime === "image/jpeg" || mime === "image/webp") {
+        blob = await imageToPng(blob);
+        mime = "image/png";
+        if (!current()) return;
+        if (blob.size > MAX_CLIPBOARD_BYTES)
+          throw new Error("converted PNG exceeds the clipboard paste limit");
+      }
+      const buf = await blob.arrayBuffer();
+      if (!current() || !buf.byteLength || buf.byteLength > MAX_CLIPBOARD_BYTES)
+        return;
+      // Large images use a staged Transfer. Wait for the Selection SET result.
+      await conn.sendClipboard(mime, new Uint8Array(buf));
+      if (current()) this.sendCtrlV();
+    } catch (error) {
+      console.warn("YAS: failed to publish clipboard image", error);
     }
-    return false;
   }
 
   /**
@@ -1271,7 +1267,6 @@ export class YasTerminalSurface {
 
   /** Detach from the current container. Removes all DOM elements and listeners. */
   detach(): void {
-    this._clipboardOperation += 1;
     this.teardownMouse();
     this.teardownScrollSurface();
     this.teardownKeyboard();
@@ -1326,7 +1321,7 @@ export class YasTerminalSurface {
 
   setConnection(conn: YasTerminalConnection | null): void {
     if (this._yasConn === conn) return;
-    this._clipboardOperation += 1;
+    this.nextClipboardOperation();
     this.teardownDirtyListener();
     this.teardownTerminal();
     this.teardownResizeObserver();
@@ -1344,7 +1339,7 @@ export class YasTerminalSurface {
 
   setSessionId(id: SessionId | null): void {
     if (this._sessionId === id) return;
-    this._clipboardOperation += 1;
+    this.nextClipboardOperation();
     // Whatever the field was mirroring belonged to the session being left.
     this.resetPrediction();
     this.teardownDirtyListener();
@@ -1385,6 +1380,7 @@ export class YasTerminalSurface {
    * input textarea or toggle keyboard/mouse listeners.
    */
   setReadOnly(readOnly: boolean | undefined): void {
+    if (readOnly && !this._readOnly) this.nextClipboardOperation();
     this._readOnly = readOnly ?? false;
   }
 
@@ -2856,6 +2852,9 @@ export class YasTerminalSurface {
         if (this._yasConn?.usesWaylandClipboard?.()) {
           e.preventDefault();
           if (!e.repeat) void this.pasteFromClipboard();
+        } else if (this._ctrlVPaste) {
+          // The next native paste now belongs to Cmd+V.
+          this.nextClipboardOperation();
         }
         return;
       }
@@ -2875,21 +2874,18 @@ export class YasTerminalSurface {
         return;
       }
 
-      // Ctrl+V (no Shift): TUIs like Claude Code read an image from the
-      // clipboard when they receive ^V.  A textarea can't surface a pasted
-      // image via the `input` event, so we must let the browser fire a
-      // `paste` event (do NOT preventDefault here), grab any image there, and
-      // offer it to the server clipboard before ^V reaches the app.  The
-      // paste handler / fallback timer sends the ^V byte itself.
+      // TUIs read an image from the server clipboard on Ctrl+V. Allow the
+      // native paste event to supply it without a permission prompt.
       if (
         e.ctrlKey &&
         !e.shiftKey &&
         !e.altKey &&
         !e.metaKey &&
-        (e.key === "v" || e.key === "V") &&
-        !e.repeat
+        (e.key === "v" || e.key === "V")
       ) {
-        this.beginCtrlVPaste();
+        // Auto-repeat must not send a raw key ahead of the pending image.
+        if (e.repeat) e.preventDefault();
+        else this.beginCtrlVPaste();
         return;
       }
 
@@ -3122,6 +3118,7 @@ export class YasTerminalSurface {
   }
 
   private teardownKeyboard(): void {
+    this.nextClipboardOperation();
     const input = this.inputEl;
     if (!input) return;
     this.boundKeyboardBlur?.();
@@ -3148,11 +3145,6 @@ export class YasTerminalSurface {
       input.removeEventListener("compositionend", this.boundCompositionEnd);
     if (this.boundInput) input.removeEventListener("input", this.boundInput);
     if (this.boundPaste) input.removeEventListener("paste", this.boundPaste);
-    if (this._ctrlVFallbackTimer !== null) {
-      clearTimeout(this._ctrlVFallbackTimer);
-      this._ctrlVFallbackTimer = null;
-    }
-    this._ctrlVPastePending = false;
     this._compositionActive = false;
     if (this._iosRepadTimer !== null) {
       clearTimeout(this._iosRepadTimer);
@@ -3167,32 +3159,43 @@ export class YasTerminalSurface {
 
   // --- Ctrl+V image paste ---------------------------------------------------
 
-  /** Arm the Ctrl+V deferral: don't send ^V yet, wait for the `paste` event
-   *  to forward any clipboard image first. A fallback timer sends Ctrl+V
-   *  using the negotiated keyboard mode if no paste event materialises (empty clipboard, denied permission,
-   *  or a browser that won't fire paste without content) so quoted-insert and
-   *  app paste-triggers still work. */
+  private nextClipboardOperation(): number {
+    if (this._ctrlVPaste) {
+      clearTimeout(this._ctrlVPaste.timeout);
+      this._ctrlVPaste = null;
+    }
+    return ++this._clipboardOperation;
+  }
+
   private beginCtrlVPaste(): void {
     if (this._sessionId === null || this.status !== "connected") return;
-    // A pending press being replaced (autorepeat is filtered by !e.repeat, but
-    // guard anyway): flush the old one as a plain ^V before re-arming.
-    if (this._ctrlVFallbackTimer !== null) {
-      clearTimeout(this._ctrlVFallbackTimer);
-      this._ctrlVFallbackTimer = null;
-    }
-    // Scrolling back and pasting should jump to the live prompt, matching the
-    // keyToBytes input path.
     if (this.scrollOffset > 0) {
       this.scrollOffset = 0;
       this.sendScroll(this._sessionId, 0);
     }
-    this._ctrlVPastePending = true;
-    this._ctrlVFallbackTimer = setTimeout(() => {
-      this._ctrlVFallbackTimer = null;
-      if (this._ctrlVPastePending) {
-        this._ctrlVPastePending = false;
-        this.sendCtrlV();
-      }
+    const operation = this.nextClipboardOperation();
+    // A stalled permission prompt must not claim unrelated future paste events.
+    const pending = {
+      imageOffered: false,
+      timeout: setTimeout(() => {
+        this._ctrlVPaste = null;
+      }, 10_000),
+    };
+    this._ctrlVPaste = pending;
+    // Apple platforms reserve native paste for Cmd+V. Start the structured
+    // read during keydown while it still has transient user activation.
+    // Elsewhere, request access only if the paste event supplies nothing.
+    const read = isMacDesktop() || isIOS() ? readClipboardItems() : null;
+    setTimeout(async () => {
+      if (this._ctrlVPaste !== pending) return;
+      const items = await (read ?? readClipboardItems());
+      // A late native paste can still supply an image while read() is pending.
+      if (this._ctrlVPaste !== pending) return;
+      clearTimeout(pending.timeout);
+      this._ctrlVPaste = null;
+      const image = pickClipboardImage(items);
+      if (image) await this.pasteClipboardImage(image, operation);
+      else if (!pending.imageOffered) this.sendCtrlV();
     }, 0);
   }
 
@@ -3202,33 +3205,31 @@ export class YasTerminalSurface {
     this.sendSyntheticKey("v", "KeyV", false, true);
   }
 
-  /** Find the first image entry on a clipboard payload, if any. */
-  private findClipboardImage(dt: DataTransfer | null): DataTransferItem | null {
-    const items = dt?.items;
-    if (!items) return null;
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      if (it.kind === "file" && it.type.startsWith("image/")) return it;
-    }
-    return null;
-  }
-
   private handlePaste(e: ClipboardEvent): void {
     if (this._readOnly) return;
     if (this._sessionId === null || this.status !== "connected") return;
-    const clipboardOperation = ++this._clipboardOperation;
-
-    // Consume the pending Ctrl+V arm (if this paste came from Ctrl+V) so the
-    // fallback timer doesn't also fire a ^V.
-    const wasCtrlV = this._ctrlVPastePending;
-    this._ctrlVPastePending = false;
-    if (this._ctrlVFallbackTimer !== null) {
-      clearTimeout(this._ctrlVFallbackTimer);
-      this._ctrlVFallbackTimer = null;
+    if (this._ctrlVPaste) {
+      // Ctrl+V never inserts clipboard text. If the event is redacted, let
+      // the fallback read look for an image before sending the key.
+      e.preventDefault();
+      const file = pickClipboardFile(e.clipboardData);
+      if (file === null) {
+        this._ctrlVPaste.imageOffered = true;
+        return;
+      }
+      if (
+        !file &&
+        !e.clipboardData?.getData("text/plain") &&
+        typeof navigator.clipboard?.read === "function"
+      )
+        return;
+      const operation = this.nextClipboardOperation();
+      if (file) void this.pasteClipboardImage(file, operation);
+      else this.sendCtrlV();
+      return;
     }
 
-    const conn = this._yasConn;
-    if (!wasCtrlV && conn?.usesWaylandClipboard?.()) {
+    if (this._yasConn?.usesWaylandClipboard?.()) {
       // Cmd+V/context-menu paste normally supplies the host clipboard on this
       // event.  While a Wayland client owns the selection that value can be
       // stale (and the background host mirror may have been permission
@@ -3239,55 +3240,7 @@ export class YasTerminalSurface {
       return;
     }
 
-    const imageItem = wasCtrlV
-      ? this.findClipboardImage(e.clipboardData)
-      : null;
-
-    if (imageItem) {
-      // We own this paste: stop the textarea from doing anything with it (it
-      // can't hold an image anyway) and forward the bytes to the server
-      // clipboard, then trigger the app's read with ^V.
-      e.preventDefault();
-      const file = imageItem.getAsFile();
-      const conn = this._yasConn;
-      const sid = this._sessionId;
-      if (!file || !conn) {
-        this.sendCtrlV();
-        return;
-      }
-      const mime = file.type || "image/png";
-      void file
-        .arrayBuffer()
-        .then(async (buf) => {
-          if (
-            this._clipboardOperation !== clipboardOperation ||
-            this._sessionId !== sid ||
-            this.status !== "connected"
-          )
-            return;
-          await conn.sendClipboard(mime, new Uint8Array(buf));
-          if (
-            this._clipboardOperation !== clipboardOperation ||
-            this._sessionId !== sid ||
-            this.status !== "connected"
-          )
-            return;
-          this.sendCtrlV();
-        })
-        .catch((error) =>
-          console.warn("YAS: failed to publish clipboard image", error),
-        );
-      return;
-    }
-
-    if (wasCtrlV) {
-      // Plain Ctrl+V with no image: preserve ^V (quoted-insert / paste-trigger)
-      // and suppress the textarea's own text paste so we don't double-send.
-      e.preventDefault();
-      this.sendCtrlV();
-      return;
-    }
-
+    this.nextClipboardOperation();
     // Cmd+V / context-menu text paste: clipboardData is available
     // synchronously on the paste event, so send it now instead of waiting for
     // the hidden textarea's later input(insertFromPaste) event.  WebKit can

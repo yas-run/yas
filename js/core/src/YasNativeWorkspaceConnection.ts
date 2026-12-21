@@ -4,6 +4,7 @@ import {
   onSurfaceColorChange,
 } from "./surfaceColor.js";
 import { plannedDropExtension, plannedDropName } from "./surfaceDrop.js";
+import { imageToPng } from "./browserImage.js";
 import { AudioPlayer } from "./AudioPlayer.js";
 import { serverPlatform, type YasPlatform } from "./yas/core.js";
 import { DesktopStore } from "./desktopModel.js";
@@ -14,6 +15,7 @@ import { TerminalStore, type YasWasmModule } from "./TerminalStore.js";
 import {
   clipboardFingerprint,
   currentBrowserClipboardEpoch,
+  IMAGE_MIME_PREFERENCE,
   MAX_CLIPBOARD_BYTES,
   textPayload,
   noteWaylandClipboardExport,
@@ -210,6 +212,7 @@ import type {
 import {
   YasSelectionClient,
   selectionDragDropItemsExtension,
+  selectionInlineItemBytes,
   type YasSelectionGet,
   type YasSelectionSlotRecord,
 } from "./yas/selection.js";
@@ -263,6 +266,13 @@ const textDecoder = new TextDecoder();
 const clipboardTextDecoder = new TextDecoder("utf-8", { fatal: true });
 const MAX_QUERY_BYTES = 8 * 1024 * 1024;
 const WAYLAND_CLIPBOARD_EXPECTATION_TIMEOUT_MS = 10_000;
+
+function canWriteClipboardItems(): boolean {
+  return (
+    typeof ClipboardItem !== "undefined" &&
+    typeof navigator.clipboard?.write === "function"
+  );
+}
 
 function selectionTextMime(mimeTypes: readonly string[]): string | undefined {
   for (const mime of mimeTypes) {
@@ -2136,7 +2146,7 @@ export class YasNativeWorkspaceConnection {
             return;
           const fingerprint = clipboardFingerprint(payload);
           if (seen === epoch || this.usesWaylandClipboard()) {
-            // Re-reading the text we exported must not replace the original
+            // Re-reading a copy we exported must not replace the original
             // Wayland source, which can still serve HTML and other MIME types.
             if (
               this.lastClipboardFingerprint &&
@@ -2209,6 +2219,25 @@ export class YasNativeWorkspaceConnection {
   private async selectionText(slot: YasSelectionSlotRecord): Promise<string> {
     const mime = selectionTextMime(slot.mimeTypes);
     if (!mime) throw new Error("Wayland clipboard has no text representation");
+    return clipboardTextDecoder.decode(await this.selectionBytes(slot, mime));
+  }
+
+  private async selectionPng(
+    slot: YasSelectionSlotRecord,
+    mime: string,
+  ): Promise<Blob> {
+    const bytes = await this.selectionBytes(slot, mime);
+    if (!bytes.length || bytes.length > MAX_CLIPBOARD_BYTES)
+      throw new Error("invalid Wayland clipboard image size");
+    const image = new Blob([bytes.slice()], { type: mime });
+    // Browser clipboard writes accept PNG even when the app only offers JPEG or WebP.
+    return mime === "image/png" ? image : imageToPng(image);
+  }
+
+  private async selectionBytes(
+    slot: YasSelectionSlotRecord,
+    mime: string,
+  ): Promise<Uint8Array> {
     const result = await this.selection.get({
       target: { kind: "slot", slot: slot.slot, revision: slot.revision },
       mime,
@@ -2217,7 +2246,7 @@ export class YasNativeWorkspaceConnection {
     if (this.disposed || this.clipboardSlot !== slot) {
       throw new Error("Wayland clipboard changed during read");
     }
-    return clipboardTextDecoder.decode(bytes);
+    return bytes;
   }
 
   private applySelectionSlots(slots: readonly YasSelectionSlotRecord[]): void {
@@ -2236,28 +2265,43 @@ export class YasNativeWorkspaceConnection {
         ? this.waylandClipboardExpectedAtBrowserEpoch
         : currentBrowserClipboardEpoch();
       if (reserved) this.clearWaylandClipboardExpectation();
-      else if (
+      if (
         previous &&
         slot.revision > previous.revision &&
         this.usesWaylandClipboard() &&
-        selectionTextMime(slot.mimeTypes) &&
         YasSurfaceCanvas.focusedConnection() === this &&
-        (this.stopClipboardSync || navigator.userActivation?.isActive) &&
-        typeof navigator.clipboard?.writeText === "function"
+        (this.stopClipboardSync || navigator.userActivation?.isActive)
       ) {
-        // A live app copy, e.g. Edit → Copy. Never export the initial
-        // catalogue, a browser SET, or changes from a background connection.
-        const sync = this.stopClipboardSync;
-        this.exportClipboardText(
-          this.selectionText(slot),
-          () =>
-            this.clipboardSlot === slot &&
-            (!sync || this.stopClipboardSync === sync) &&
-            YasSurfaceCanvas.focusedConnection() === this,
-        );
+        this.exportLiveClipboard(slot, reserved);
       }
     }
     this.emit();
+  }
+
+  /** Export a live app copy, e.g. Edit → Copy or Copy Image. A shortcut
+   * already reserved text, but cannot predict an image-only offer. */
+  private exportLiveClipboard(
+    slot: YasSelectionSlotRecord,
+    reserved: boolean,
+  ): void {
+    const text = selectionTextMime(slot.mimeTypes);
+    if (reserved && text) return;
+    const structured = canWriteClipboardItems();
+    const image =
+      structured &&
+      IMAGE_MIME_PREFERENCE.find((mime) => slot.mimeTypes.includes(mime));
+    if (!text && !image) return;
+    if (!structured && typeof navigator.clipboard?.writeText !== "function")
+      return;
+    const sync = this.stopClipboardSync;
+    this.exportClipboard(
+      text ? this.selectionText(slot) : undefined,
+      image ? this.selectionPng(slot, image) : undefined,
+      () =>
+        this.clipboardSlot === slot &&
+        (!sync || this.stopClipboardSync === sync) &&
+        YasSurfaceCanvas.focusedConnection() === this,
+    );
   }
 
   /**
@@ -2271,18 +2315,19 @@ export class YasNativeWorkspaceConnection {
   copyWaylandClipboardToHost(): void {
     if (
       typeof navigator === "undefined" ||
-      !navigator.clipboard ||
-      typeof navigator.clipboard.writeText !== "function"
+      (!canWriteClipboardItems() &&
+        typeof navigator.clipboard?.writeText !== "function")
     )
       return;
 
-    this.exportClipboardText(
+    this.exportClipboard(
       this.nextWaylandClipboardText(this.clipboardSlot?.revision ?? 0n),
     );
   }
 
-  private exportClipboardText(
-    source: Promise<string>,
+  private exportClipboard(
+    source: Promise<string> | undefined,
+    png?: Promise<Blob>,
     stillCurrent: () => boolean = () => true,
   ): void {
     const browserEpoch = currentBrowserClipboardEpoch();
@@ -2295,46 +2340,50 @@ export class YasNativeWorkspaceConnection {
         throw new Error("browser clipboard changed during Wayland export");
       }
     };
-    const text = source.then((value) => {
+    const exported = (types: string[]) => {
       requireCurrentBrowserEpoch();
-      return value;
-    });
-    const exported = () => {
-      requireCurrentBrowserEpoch();
-      // The host now carries this connection's current Wayland selection.
-      // Invalidate stale Wayland owners on peers, but keep this connection's
-      // richer multi-MIME source authoritative for direct local pastes.
-      this.clipboardBrowserEpoch = noteWaylandClipboardExport();
+      // Keep this connection's richer Wayland source authoritative, but
+      // invalidate stale owners on peers. Match readBrowserClipboard's text
+      // preference when the same item includes both representations.
+      this.clipboardBrowserEpoch = noteWaylandClipboardExport(types);
       if (this.refreshClipboard) {
-        this.lastClipboardFingerprint = text.then((value) =>
-          clipboardFingerprint(textPayload(value)),
-        );
+        this.lastClipboardFingerprint = source
+          ? source.then((value) => clipboardFingerprint(textPayload(value)))
+          : (png?.then(clipboardFingerprint) ?? null);
       }
     };
     const fallback = () =>
-      text
-        .then((value) => {
+      source
+        ?.then((value) => {
           requireCurrentBrowserEpoch();
           return navigator.clipboard.writeText(value);
         })
-        .then(exported)
+        .then(() => exported(["text/plain"]))
         .catch(() => undefined);
 
-    if (
-      typeof ClipboardItem === "undefined" ||
-      typeof navigator.clipboard.write !== "function"
-    ) {
+    if (!canWriteClipboardItems()) {
       void fallback();
       return;
     }
+    const blobs: Record<string, Promise<Blob>> = {};
+    if (source)
+      blobs["text/plain"] = source.then((value) => {
+        requireCurrentBrowserEpoch();
+        return new Blob([value], { type: "text/plain" });
+      });
+    if (png)
+      blobs["image/png"] = png.then((value) => {
+        requireCurrentBrowserEpoch();
+        return value;
+      });
+    // A denied write can reject before the browser consumes its Blobs.
+    for (const blob of Object.values(blobs)) void blob.catch(() => undefined);
     try {
-      const blob = text.then(
-        (value) => new Blob([value], { type: "text/plain" }),
-      );
-      // A denied write can reject before the browser consumes its Blob.
-      void blob.catch(() => undefined);
-      const item = new ClipboardItem({ "text/plain": blob });
-      void navigator.clipboard.write([item]).then(exported).catch(fallback);
+      const item = new ClipboardItem(blobs);
+      void navigator.clipboard
+        .write([item])
+        .then(() => exported(Object.keys(blobs)))
+        .catch(fallback);
     } catch {
       void fallback();
     }
@@ -4288,7 +4337,9 @@ export class YasNativeWorkspaceConnection {
     data: Uint8Array,
     current: () => boolean = () => true,
   ): Promise<void> {
-    if (data.length <= YAS_SELECTION_MAX_INLINE_BYTES) {
+    if (
+      selectionInlineItemBytes(mime, data) <= YAS_SELECTION_MAX_INLINE_BYTES
+    ) {
       await this.selection.set(slot, operationId(), [{ mime, data }]);
       return;
     }

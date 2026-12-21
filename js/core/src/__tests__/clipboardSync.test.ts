@@ -87,6 +87,27 @@ function fixture() {
   };
 }
 
+function enableClipboardItems(clipboard: EventTarget) {
+  class Item {
+    readonly types: string[];
+    constructor(readonly blobs: Record<string, Promise<Blob>>) {
+      this.types = Object.keys(blobs);
+    }
+    getType(mime: string) {
+      return this.blobs[mime];
+    }
+  }
+  vi.stubGlobal("ClipboardItem", Item);
+  let contents: Pick<Item, "types" | "getType">[] = [];
+  const read = vi.fn(async () => contents);
+  const write = vi.fn(async (items: Item[]) => {
+    await Promise.all(Object.values(items[0].blobs));
+    contents = items;
+  });
+  Object.assign(clipboard, { write, read });
+  return { write, read };
+}
+
 it("observes native changes once per page without reading until opted in", () => {
   const { connection, clipboard, offer, change } = fixture();
   const release = retainBrowserClipboardObserver();
@@ -142,6 +163,137 @@ it("exports a menu copy once, preserves the rich owner on echo, then imports the
   );
   offer(3n, YAS_SELECTION_OWNER_SESSION);
   expect(clipboard.writeText).toHaveBeenCalledOnce();
+});
+
+it("exports Copy Image as a promised PNG and keeps the Wayland source on echo and recheck", async () => {
+  const { connection, get, set, clipboard, activation, offer, change, enable } =
+    fixture();
+  const { write, read } = enableClipboardItems(clipboard);
+  const images = ["image/jpeg", "image/png", "image/webp", "text/html"];
+  activation.isActive = false;
+  enable();
+  offer(1n, YAS_SELECTION_OWNER_EXTERNAL, images);
+  offer(2n, YAS_SELECTION_OWNER_SESSION, images);
+  expect(get).not.toHaveBeenCalled();
+  const bytes = new Uint8Array(100_000).fill(0xff);
+  get.mockResolvedValueOnce({ bytes: async () => bytes });
+  offer(3n, YAS_SELECTION_OWNER_EXTERNAL, images);
+  expect(write).toHaveBeenCalledOnce();
+  expect(get).toHaveBeenCalledExactlyOnceWith({
+    target: { kind: "slot", slot: YAS_SELECTION_SLOT_CLIPBOARD, revision: 3n },
+    mime: "image/png",
+  });
+  await flush();
+  const item = write.mock.calls[0][0][0];
+  expect(item.types).toEqual(["image/png"]);
+  const png = await item.getType("image/png");
+  expect(png.type).toBe("image/png");
+  expect(new Uint8Array(await png.arrayBuffer())).toEqual(bytes);
+  expect(clipboard.writeText).not.toHaveBeenCalled();
+  change(10n, ["image/png"]);
+  expect(read).not.toHaveBeenCalled();
+  await connection.syncClipboardForInput(true);
+  expect(read).toHaveBeenCalledOnce();
+  expect(set).not.toHaveBeenCalled();
+  expect(connection.usesWaylandClipboard()).toBe(true);
+  read.mockResolvedValueOnce([
+    {
+      types: ["image/png"],
+      getType: async () => new Blob(["new image"], { type: "image/png" }),
+    },
+  ]);
+  change(11n, ["image/png"]);
+  await flush();
+  expect(set).toHaveBeenCalledOnce();
+});
+
+it("compares PNG pixels on recheck even when the browser re-encodes the image", async () => {
+  const { connection, get, set, clipboard, offer, enable } = fixture();
+  const { read } = enableClipboardItems(clipboard);
+  const bitmap = { width: 1, height: 1, close: vi.fn() };
+  vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue(bitmap));
+  let red = 128;
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+    drawImage: vi.fn(),
+    getImageData: () => ({ data: new Uint8ClampedArray([red, 0, 0, 255]) }),
+  } as unknown as CanvasRenderingContext2D);
+  enable();
+  offer(1n);
+  get.mockResolvedValueOnce({ bytes: async () => new Uint8Array([1]) });
+  offer(2n, YAS_SELECTION_OWNER_EXTERNAL, ["image/png"]);
+  await flush();
+  read.mockResolvedValue([
+    {
+      types: ["image/png"],
+      getType: async () => new Blob(["re-encoded"], { type: "image/png" }),
+    },
+  ]);
+  await connection.syncClipboardForInput(true);
+  expect(set).not.toHaveBeenCalled();
+  expect(connection.usesWaylandClipboard()).toBe(true);
+  red++;
+  await connection.syncClipboardForInput(true);
+  expect(set).toHaveBeenCalledOnce();
+});
+
+it("preserves both image and text on the same host item", async () => {
+  const { connection, get, clipboard, offer, change } = fixture();
+  const { write } = enableClipboardItems(clipboard);
+  offer(1n);
+  get.mockImplementation(async ({ mime }) => ({
+    bytes: async () => new TextEncoder().encode(mime),
+  }));
+  offer(2n, YAS_SELECTION_OWNER_EXTERNAL, [
+    "image/png",
+    "text/plain;charset=utf-8",
+  ]);
+  await flush();
+  expect(write).toHaveBeenCalledOnce();
+  const item = write.mock.calls[0][0][0];
+  expect(await (await item.getType("text/plain")).text()).toBe(
+    "text/plain;charset=utf-8",
+  );
+  expect((await item.getType("image/png")).type).toBe("image/png");
+  change(1n, ["image/png", "text/plain"]);
+  expect(connection.usesWaylandClipboard()).toBe(true);
+  change(2n, ["text/plain"]);
+  expect(connection.usesWaylandClipboard()).toBe(false);
+});
+
+it("converts a JPEG-only offer to PNG for the browser clipboard", async () => {
+  const { clipboard, get, offer } = fixture();
+  const { write } = enableClipboardItems(clipboard);
+  const bitmap = { width: 10, height: 20, close: vi.fn() };
+  const decode = vi.fn().mockResolvedValue(bitmap);
+  vi.stubGlobal("createImageBitmap", decode);
+  const png = new Blob(["png"], { type: "image/png" });
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+    drawImage: vi.fn(),
+  } as unknown as CanvasRenderingContext2D);
+  vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(
+    (callback) => callback(png),
+  );
+  offer(1n);
+  offer(2n, YAS_SELECTION_OWNER_EXTERNAL, ["image/jpeg"]);
+  await flush();
+  expect(get.mock.calls[0][0].mime).toBe("image/jpeg");
+  expect(decode.mock.calls[0][0].type).toBe("image/jpeg");
+  expect(bitmap.close).toHaveBeenCalledOnce();
+  expect(await write.mock.calls[0][0][0].getType("image/png")).toBe(png);
+});
+
+it("drops a pending image export after a newer device copy", async () => {
+  const { connection, clipboard, offer, change } = fixture();
+  const { write, read } = enableClipboardItems(clipboard);
+  offer(1n);
+  offer(2n, YAS_SELECTION_OWNER_EXTERNAL, ["image/png"]);
+  change(1n, ["text/plain"]);
+  await expect(write.mock.results[0].value).rejects.toThrow(
+    "clipboard changed",
+  );
+  expect(await read()).toEqual([]);
+  expect(clipboard.writeText).not.toHaveBeenCalled();
+  expect(connection.usesWaylandClipboard()).toBe(false);
 });
 
 it("only exports live app text in an active view and never duplicates shortcut writes", async () => {

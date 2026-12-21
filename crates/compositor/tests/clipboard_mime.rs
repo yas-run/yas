@@ -22,6 +22,10 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
 
+use wayland_protocols::ext::data_control::v1::client::{
+    ext_data_control_device_v1 as control_device, ext_data_control_manager_v1 as control_manager,
+    ext_data_control_offer_v1 as control_offer, ext_data_control_source_v1 as control_source,
+};
 use yas_compositor::{
     CompositorCommand, CompositorEvent, CompositorHandle, spawn_compositor_without_renderer,
 };
@@ -30,6 +34,11 @@ use yas_compositor::{
 struct App {
     ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
     seat: Option<wl_seat::WlSeat>,
+    control_manager: Option<control_manager::ExtDataControlManagerV1>,
+    control_clipboard: Option<control_offer::ExtDataControlOfferV1>,
+    control_primary: Option<control_offer::ExtDataControlOfferV1>,
+    control_types: Vec<String>,
+    control_cancelled: bool,
     /// MIME types advertised on the most recent offer, in arrival order.
     offered: Vec<String>,
     /// The offer the compositor last named as the selection.
@@ -63,6 +72,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                         (),
                     ),
                 );
+            }
+            "ext_data_control_manager_v1" => {
+                state.control_manager = Some(registry.bind(name, 1, qh, ()));
             }
             "wl_seat" => {
                 state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(name, 7, qh, ()));
@@ -127,6 +139,65 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
     }
 }
 
+delegate_noop!(App: ignore control_manager::ExtDataControlManagerV1);
+
+impl Dispatch<control_device::ExtDataControlDeviceV1, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &control_device::ExtDataControlDeviceV1,
+        event: control_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            control_device::Event::DataOffer { .. } => state.control_types.clear(),
+            control_device::Event::Selection { id } => state.control_clipboard = id,
+            control_device::Event::PrimarySelection { id } => state.control_primary = id,
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(App, control_device::ExtDataControlDeviceV1, [
+        control_device::EVT_DATA_OFFER_OPCODE => (control_offer::ExtDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<control_offer::ExtDataControlOfferV1, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &control_offer::ExtDataControlOfferV1,
+        event: control_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let control_offer::Event::Offer { mime_type } = event {
+            state.control_types.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<control_source::ExtDataControlSourceV1, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &control_source::ExtDataControlSourceV1,
+        event: control_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            control_source::Event::Send { mime_type, fd } => {
+                std::fs::File::from(fd).write_all(PNG).unwrap();
+                state.source_sends.push(mime_type);
+            }
+            control_source::Event::Cancelled => state.control_cancelled = true,
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(App: ignore wl_seat::WlSeat);
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 
@@ -185,6 +256,18 @@ impl Fixture {
         }
     }
 
+    /// Bind without ever creating a surface, as a TUI does on Ctrl+V.
+    fn bind_control(&mut self) -> control_device::ExtDataControlDeviceV1 {
+        let device = self
+            .app
+            .control_manager
+            .as_ref()
+            .expect("data control manager")
+            .get_data_device(self.app.seat.as_ref().unwrap(), &self.queue.handle(), ());
+        self.queue.roundtrip(&mut self.app).unwrap();
+        device
+    }
+
     /// Put an external (browser/CLI) selection on the clipboard and settle.
     fn offer(&mut self, mime_type: &str, data: &[u8]) {
         let handle = self.handle.as_ref().expect("compositor running");
@@ -238,6 +321,136 @@ impl Fixture {
 }
 
 const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad];
+
+#[test]
+fn headless_reader_receives_a_preexisting_large_image_before_draining_the_pipe() {
+    let mut fx = Fixture::new();
+    let mut image = PNG.to_vec();
+    image.resize(2 * 1024 * 1024, 0x85);
+    fx.offer("image/png", &image);
+    let _device = fx.bind_control();
+    assert_eq!(fx.app.control_types, ["image/png"]);
+    let offer = fx.app.control_clipboard.clone().unwrap();
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    offer.receive("image/png".into(), writer.as_fd());
+    drop(writer);
+
+    // A client may roundtrip before reading a single byte. Let the reader
+    // drain after a timeout as well so a regression fails instead of hanging.
+    let (ready, wait) = std::sync::mpsc::channel();
+    let drain = std::thread::spawn(move || {
+        let completed = wait.recv_timeout(Duration::from_secs(2)).is_ok();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        (completed, bytes)
+    });
+    fx.queue.roundtrip(&mut fx.app).unwrap();
+    let _ = ready.send(());
+    let (completed, bytes) = drain.join().unwrap();
+    assert!(completed, "clipboard transfer blocked Wayland dispatch");
+    assert!(
+        bytes == image,
+        "truncated clipboard image: {} bytes",
+        bytes.len()
+    );
+
+    // A stale offer must not read either the old or the replacement image.
+    fx.offer("image/png", PNG);
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    offer.receive("image/png".into(), writer.as_fd());
+    drop(writer);
+    fx.queue.roundtrip(&mut fx.app).unwrap();
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn headless_reader_can_request_a_wayland_owners_image() {
+    let mut fx = Fixture::new();
+    let qh = fx.queue.handle();
+    let manager = fx.app.ddm.as_ref().unwrap();
+    let device = manager.get_data_device(fx.app.seat.as_ref().unwrap(), &qh, ());
+    let source = manager.create_data_source(&qh, ());
+    source.offer("image/png".into());
+    device.set_selection(Some(&source), 1);
+    let _control = fx.bind_control();
+    let offer = fx.app.control_clipboard.as_ref().unwrap();
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    offer.receive("image/png".into(), writer.as_fd());
+    drop(writer);
+    answer_source_send(&mut fx.queue, &mut fx.app);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, PNG);
+    assert_eq!(fx.app.source_sends, ["image/png"]);
+    source.destroy();
+    fx.queue.roundtrip(&mut fx.app).unwrap();
+    assert!(fx.app.control_clipboard.is_none());
+}
+
+#[test]
+fn data_control_publishes_to_wayland_and_selection_without_conflating_primary() {
+    let mut fx = Fixture::new();
+    let device = fx.bind_control();
+    let manager = fx.app.control_manager.as_ref().unwrap();
+    let primary = manager.create_data_source(&fx.queue.handle(), ());
+    primary.offer("text/plain".into());
+    device.set_primary_selection(Some(&primary));
+    let source = manager.create_data_source(&fx.queue.handle(), ());
+    source.offer("image/png".into());
+    device.set_selection(Some(&source));
+    // The source is independent of the publishing device. A replacement
+    // device must still see both selections after the first is destroyed.
+    device.destroy();
+    fx.queue.roundtrip(&mut fx.app).unwrap();
+    fx.app.control_clipboard = None;
+    fx.app.control_primary = None;
+    let _reader = fx.bind_control();
+    assert_eq!(fx.app.offered, ["image/png"]);
+    assert!(fx.app.control_primary.is_some());
+    assert!(fx.app.control_clipboard.is_some());
+    let generation = fx
+        .drain_events()
+        .into_iter()
+        .find_map(|event| match event {
+            CompositorEvent::ClipboardOwner {
+                wayland: true,
+                mime_types,
+                generation,
+            } if mime_types == ["image/png"] => Some(generation),
+            _ => None,
+        })
+        .expect("data control owner was not published");
+
+    let handle = fx.handle.as_ref().unwrap();
+    let (reply, response) = std::sync::mpsc::sync_channel(1);
+    handle
+        .command_tx
+        .send(CompositorCommand::ClipboardGet {
+            generation,
+            mime_type: "image/png".into(),
+            reply,
+        })
+        .unwrap();
+    handle.wake();
+    answer_source_send(&mut fx.queue, &mut fx.app);
+    assert_eq!(
+        response
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap(),
+        PNG
+    );
+
+    fx.offer("text/plain", b"new selection");
+    assert!(fx.app.control_cancelled);
+    assert!(fx.app.control_primary.is_some());
+    source.destroy();
+    primary.destroy();
+    fx.queue.roundtrip(&mut fx.app).unwrap();
+    assert!(fx.app.control_primary.is_none());
+    assert!(fx.app.control_clipboard.is_some());
+    assert_eq!(fx.receive("text/plain"), b"new selection");
+}
 
 #[test]
 fn an_image_selection_is_advertised_as_the_image_type_alone() {
@@ -308,6 +521,8 @@ fn gtk_reasserting_the_current_source_keeps_one_clipboard_generation() {
     device.set_selection(Some(&source), 34);
     fx.queue.roundtrip(&mut fx.app).expect("GTK copy");
     assert!(fx.app.selection.is_some());
+    let _reader = fx.bind_control();
+    assert_eq!(fx.app.control_types, ["text/plain", "SAVE_TARGETS"]);
     assert_eq!(
         fx.drain_events()
             .iter()
