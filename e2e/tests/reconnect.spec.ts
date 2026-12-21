@@ -2,8 +2,12 @@ import { readFile } from "node:fs/promises";
 import { test, expect } from "@playwright/test";
 import { createTerminal, openReturningWorkspace } from "./workspace-auth";
 
-for (const connection of ["local", "test"])
-  test(`keeps the terminal canvas mounted through reconnect with ${connection} attached`, async ({
+for (const [connection, loss] of [
+  ["local", "close"],
+  ["test", "close"],
+  ["local", "silent socket on wake"],
+] as const)
+  test(`keeps the terminal canvas mounted through reconnect with ${connection} attached (${loss})`, async ({
     page,
   }, testInfo) => {
     const errors: string[] = [];
@@ -29,10 +33,16 @@ for (const connection of ["local", "test"])
       });
     });
     let holdReplies = false;
+    let silenceCurrentSocket: () => void;
     const replies: Array<() => void> = [];
     await page.routeWebSocket("**/edge", (socket) => {
       const server = socket.connectToServer();
+      let silent = false;
+      silenceCurrentSocket = () => {
+        silent = true;
+      };
       server.onMessage((message) => {
+        if (silent) return;
         if (holdReplies && message === "ok")
           replies.push(() => socket.send(message));
         else socket.send(message);
@@ -64,12 +74,22 @@ for (const connection of ["local", "test"])
     const originalInput = await input.elementHandle();
 
     holdReplies = true;
-    const disconnected = await page.evaluate(() => {
-      return (
-        window as unknown as { disconnectYasForTest(): number }
-      ).disconnectYasForTest();
-    });
-    expect(disconnected).toBeGreaterThan(0);
+    if (loss === "close") {
+      const disconnected = await page.evaluate(() => {
+        return (
+          window as unknown as { disconnectYasForTest(): number }
+        ).disconnectYasForTest();
+      });
+      expect(disconnected).toBeGreaterThan(0);
+    } else {
+      // Sleep can lose the network path without a close or error event.
+      // The old socket stays OPEN and only a new one will receive replies.
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Page.setWebLifecycleState", { state: "frozen" });
+      silenceCurrentSocket!();
+      await cdp.send("Page.setWebLifecycleState", { state: "active" });
+      await page.bringToFront();
+    }
     // Hold the next authentication reply so the disconnected presentation can
     // be checked deterministically, regardless of the machine's retry speed.
     await expect.poll(() => replies.length).toBeGreaterThan(0);

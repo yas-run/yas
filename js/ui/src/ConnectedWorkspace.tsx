@@ -27,6 +27,7 @@ import {
 } from "./relayTransportCache";
 import { installPreviewNetBroker } from "./previewNetProtocol";
 import { shellCapabilities } from "./shellCapabilities";
+import { watchWorkspaceConnection } from "./workspaceConnectionWake";
 import { createWorkspaceSessionController } from "./workspaceSession";
 import { reconcileWorkspaceSessionRelayConnections } from "./workspaceSessionRemotes";
 
@@ -162,22 +163,7 @@ export function ConnectedWorkspace(props: {
     void sessionController.start();
   });
 
-  // Only wake a dropped transport: reconnecting a live session interrupts
-  // background audio and every nested Relay session.
-  onSettled(() => {
-    const wake = () => {
-      if (document.visibilityState === "hidden") return;
-      if (transport.status === "disconnected" || transport.status === "error") {
-        homeConnection.reconnect();
-      }
-    };
-    window.addEventListener("online", wake);
-    document.addEventListener("visibilitychange", wake);
-    return () => {
-      window.removeEventListener("online", wake);
-      document.removeEventListener("visibilitychange", wake);
-    };
-  });
+  onSettled(() => watchWorkspaceConnection(homeConnection));
 
   const connections = createMemo<ConnectionSpec[]>(() => {
     relayCacheRevision();

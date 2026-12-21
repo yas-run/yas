@@ -43,6 +43,12 @@ are not empty server snapshots. Relay routes and product connections also stay
 in place during retries, so a home-link interruption does not rebuild every
 remote workspace.
 
+After sleep, a browser can still report a connected socket even when replies
+no longer arrive. The home connection already sends a Core PING every second.
+The visible workspace reconnects after five full seconds without a reliable
+frame. It counts foreground timer ticks so time asleep or in a hidden tab
+doesn't force a healthy session to reconnect.
+
 Workspace persistence starts from the restored server document, including when
 pane restoration completes synchronously. This keeps the first layout edit
 (such as tiling Manage) from being mistaken for an already-saved baseline.
