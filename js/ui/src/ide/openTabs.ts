@@ -24,6 +24,7 @@ import { createMemo, createSignal, onCleanup, createEffect } from "solid-js";
 import type {
   YasWorkspace,
   ConnectionId,
+  WorkspaceSessionKvEntry,
   WorkspaceSessionKvMirror,
   WorkspaceSessionKvWatch,
 } from "@yas-run/core";
@@ -57,15 +58,19 @@ function readTabs(
 ) {
   const tabs: OpenTab[] = [];
   const keys = new Set<string>();
+  const metadata = new Map<string, WorkspaceSessionKvEntry>();
   for (const [key, entry] of mirror.live) {
     if (!key.startsWith(TAB_PREFIX)) continue;
     // A metadata-only entry still confirms the tab is registered.
     keys.add(key);
-    if (!entry.value) continue;
+    if (!entry.value) {
+      metadata.set(key, entry);
+      continue;
+    }
     const assignment = withConn(textDecoder.decode(entry.value), connectionId);
     if (assignment) tabs.push({ assignment, mtimeNs: entry.mtimeNs });
   }
-  return { tabs, keys };
+  return { tabs, keys, metadata };
 }
 
 interface Watch {
@@ -200,6 +205,13 @@ export function createOpenTabs(
   });
 
   return Object.assign(tabs, {
+    // Only fetch large values for reserved panes. An unchanged native entry
+    // keeps its identity across unrelated watch deltas.
+    tabMetadata(connectionId: string, id: string) {
+      version();
+      if (!watches.get(connectionId)?.current) return;
+      return snapshots.get(connectionId)?.metadata.get(TAB_PREFIX + id);
+    },
     // Peer-only previews have no local fallback. Keep their place in the
     // dock while a watch recovers, without resolving panes from stale tabs.
     forDock: createMemo(() => {

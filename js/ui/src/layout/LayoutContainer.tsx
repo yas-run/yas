@@ -31,6 +31,7 @@ import type {
   SessionId,
   SurfaceId,
   TerminalPalette,
+  WorkspaceSessionKvEntry,
   YasSurface,
 } from "@yas-run/core";
 import { measureCell } from "@yas-run/core";
@@ -234,6 +235,10 @@ export function LayoutContainer(props: {
   openTabs?: readonly OpenTab[];
   /** Locally closed tabs awaiting confirmation from the registry watch. */
   closingTabRefs?: ReadonlySet<string>;
+  tabMetadata?: (
+    connectionId: string,
+    id: string,
+  ) => WorkspaceSessionKvEntry | undefined;
   /** Additional session IDs to keep visible (e.g. side panel thumbnails). */
   extraVisibleSessions?: readonly SessionId[];
   manageVisibility?: boolean;
@@ -560,11 +565,13 @@ export function LayoutContainer(props: {
         ]),
       ),
   );
-  // One point read per unresolved tab and connection generation. A pane
-  // move keeps the read, while a watch hit or a close retires it immediately.
+  // A pane move keeps the read, while a watch hit or a close retires it.
+  // If a remote PUT trailed a missed read and exceeded the inline limit,
+  // its metadata tells us to retry once for that registration.
   interface TabLookup {
     connection: ReturnType<typeof workspace.getConnection>;
     generation: number;
+    metadata?: WorkspaceSessionKvEntry;
     assignment?: string | null;
   }
   let tabLookups = new Map<string, TabLookup>();
@@ -637,12 +644,18 @@ export function LayoutContainer(props: {
       // A replacement connection can start at the same generation as its
       // predecessor. Never reuse that host's pending read or cached miss.
       const connection = workspace.getConnection(parsed.connectionId);
+      const metadata = props.tabMetadata?.(parsed.connectionId, parsed.tabId);
       if (
         !lookup ||
         lookup.connection !== connection ||
-        lookup.generation !== conn.generation
+        lookup.generation !== conn.generation ||
+        (lookup.assignment === null && metadata && metadata !== lookup.metadata)
       ) {
-        const request: TabLookup = { connection, generation: conn.generation };
+        const request: TabLookup = {
+          connection,
+          generation: conn.generation,
+          metadata,
+        };
         lookup = request;
         const settle = (assignment: string | null) => {
           if (tabLookups.get(ref) !== request) return;

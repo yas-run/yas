@@ -233,12 +233,14 @@ move focus out of a reserved pane and skip other unresolved panes.
 A center drop on a reserved pane groups the new view with the pending one.
 A missing tab keeps its pane until the registry entry arrives or the pane is
 reassigned or removed. A pending lookup follows the tab as it moves.
-Replacing a connection starts a fresh
-lookup even if the remote name and generation match. If the registry watch
-fails to open or closes, the browser retries up to five times. A complete
-snapshot or a new connection resets the retry count. Once the watch supplies
-the tab, the browser can save edits without waiting for the lookup. Resolving
-a tab from the registry leaves its recency and other open views unchanged.
+If the lookup misses a large web tab,
+the browser reads it again when the registry reports its metadata. Replacing
+a connection starts a fresh lookup even if the remote name and generation
+match. If the registry watch fails to open or closes, the browser retries
+up to five times. A complete snapshot or a new connection resets the retry
+count. Once the watch supplies the tab, the browser can save edits without
+waiting for the lookup. Resolving a tab from the registry leaves its recency
+and other open views unchanged.
 Parked previews stay mounted during peer resizes, pane moves and local
 terminal launches. A parked web page keeps its iframe while a restore
 waits for the tab registry or the registry watch recovers. Only live
@@ -246,7 +248,9 @@ registry entries can resolve new panes. Each host keeps its last complete
 tab list across reconnects, including deletions received before a reset.
 Exhausting watch retries leaves existing dock previews mounted.
 Closing a preview while its pane awaits a lookup releases that pane.
-A late lookup result cannot reopen the closed view.
+A late lookup result cannot reopen the closed view. The browser sends opens
+and closes for each tab in order, so closing a tab during an upload still
+removes its registration. Other tabs can update independently.
 Cycling skips tabs that are waiting for confirmation of a local close.
 Opening a reserved tab locally fills its existing pane. A peer closing the
 tab removes its fallback dock entry once a complete registry snapshot shows

@@ -1,6 +1,7 @@
 import {
   createDefaultStoredWorkspaceSession,
   PALETTES,
+  YAS_KV_MAX_INLINE_BYTES,
   type WorkspaceSessionPatch,
   type WorkspaceSessionWorkspace,
   type YasSession,
@@ -490,6 +491,51 @@ it.each(["miss", "delay", "retry"])("restores a split on %s", async (read) => {
   expect(patch.mock.calls.map(([edit]) => edit)).toEqual([
     { workspace: { soloedPaneId: "0" } },
   ]);
+});
+
+it("retries a missed web tab lookup when its metadata arrives without inline content", async () => {
+  const watch = vi.spyOn(state.workspace, "watchKv");
+  const bare = "web:localhost:8080/#" + "a".repeat(YAS_KV_MAX_INLINE_BYTES);
+  const value = new TextEncoder().encode(bare);
+  const id = tabId(bare);
+  const key = `tabs/${id}`;
+  let registered = false;
+  const fetchTab = vi.fn(async () => (registered ? { value } : null));
+  vi.spyOn(state.workspace, "kvFetch").mockImplementation(async (_, k) =>
+    k === key ? fetchTab() : null,
+  );
+  const { current, publish, patch } = await mountWatchedPane(
+    terminalWorkspaceRef("dev", 1n),
+  );
+  const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      ...editorSplit(tabWorkspaceRef("dev", id)),
+    },
+  });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(fetchTab).toHaveBeenCalledOnce();
+  const host = () =>
+    document.querySelector('[data-yas-web-pane-host="pane:1"]');
+  expect(host()).toBeNull();
+  tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot("editor:/other") });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(fetchTab).toHaveBeenCalledOnce();
+
+  registered = true;
+  const entry = {
+    value: null,
+    size: value.length,
+    hash: new Uint8Array(32),
+    mtimeNs: 2n,
+  };
+  tabs.onUpdate!({ snapshotDone: true, live: new Map([[key, entry]]) });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(fetchTab).toHaveBeenCalledTimes(2);
+  expect(host()).toBeTruthy();
+  expect(patch).not.toHaveBeenCalled();
 });
 
 it("bounds tab watch retries across connection updates and cancels them on detach", async () => {

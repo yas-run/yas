@@ -6121,6 +6121,7 @@ function WorkspaceScreen(props: {
                     storedAssignments={storedPaneAssignments()}
                     openTabs={openTabs()}
                     closingTabRefs={closingTabRefs()}
+                    tabMetadata={openTabs.tabMetadata}
                     storedFocusedPaneId={
                       clientFocusedPaneKey
                         ? readStorage(clientFocusedPaneKey)
