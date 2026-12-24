@@ -189,7 +189,6 @@ import {
   stripConn,
   registerTab,
   unregisterTab,
-  resolveTab,
 } from "./ide/tabRegistry";
 import { createOpenTabs } from "./ide/openTabs";
 import { createTabCloseTracker } from "./ide/tabCloseTracker";
@@ -238,6 +237,7 @@ import type {
   ReserveTerminalPane,
   TerminalPaneReservation,
 } from "./layout/LayoutContainer";
+import { pruneUnassignedPanes } from "./layout/paneRemoval";
 import { newlyLaunchedSurface } from "./layout/floatingWindow";
 import {
   autoFocusPaneTarget,
@@ -291,6 +291,7 @@ import {
   editorAssignment,
   manageAssignment,
   type LayoutNode,
+  enumeratePanes,
   leafCount,
 } from "./layout/store";
 import { setReveal } from "./ide/reveal";
@@ -2075,15 +2076,15 @@ function WorkspaceScreen(props: {
   // the terminal when the user isn't in a multi-pane layout. Opening a tile
   // must NOT swap the user into a layout — it just replaces the main view, and the
   // terminal returns when the tile is dismissed.
-  // A workspace's main tab reference resolves asynchronously against
-  // the server's tabs registry once the connection reports KV capability.
+  // A legacy main tab is imported into pane 0 above. Only LayoutContainer
+  // resolves it. Also setting activeTile would hide the tab from the dock
+  // even after another client parks it.
   const [activeTile, setActiveTileSignal] = createSignal<string | null>(null);
   const [pendingMainRef, setPendingMainRef] = createSignal<string | null>(
     initialSessionWorkspace?.main ?? null,
   );
   const [mainRestoreResolved, setMainRestoreResolved] = createSignal(
-    initialSessionWorkspace?.main == null ||
-      parseWorkspaceRef(initialSessionWorkspace.main) == null,
+    storedMainRef == null || storedMainRef.kind === "tab",
   );
   function setActiveTile(assignment: string | null): void {
     if (assignment) setPendingMainRef(null);
@@ -2133,78 +2134,6 @@ function WorkspaceScreen(props: {
     }
   });
 
-  const [pendingActiveTileRef, setPendingActiveTileRef] = createSignal<{
-    connectionId: ConnectionId;
-    id: string;
-  } | null>(
-    (() => {
-      const stored = initialSessionWorkspace?.main;
-      if (!stored) return null;
-      const parsed = parseWorkspaceRef(stored);
-      return parsed?.kind === "tab"
-        ? {
-            connectionId: parsed.connectionId as ConnectionId,
-            id: parsed.tabId,
-          }
-        : null;
-    })(),
-  );
-  let activeTileFetchInFlight = false;
-  let activeTileFetchRetries = 0;
-  // Retry rides a signal: the in-flight early-return narrows this effect's
-  // dependencies to the ref alone, so a plain-variable reset in the catch
-  // would never re-trigger it (Solid re-tracks per run).
-  const [activeTileRetry, setActiveTileRetry] = createSignal(0);
-  createTrackedEffect(() => {
-    activeTileRetry();
-    const ref = pendingActiveTileRef();
-    if (!ref || activeTileFetchInFlight) return;
-    const conn = wsState().connections.find((c) => c.id === ref.connectionId);
-    if (!conn) {
-      // A detached remote is a settled unresolved ref, not a reason to block
-      // unrelated workspace changes or erase the stored main value.
-      setMainRestoreResolved(true);
-      return;
-    }
-    if (
-      conn.status === "disconnected" ||
-      conn.status === "closed" ||
-      conn.status === "error"
-    ) {
-      setMainRestoreResolved(true);
-      return;
-    }
-    if (!conn.supportsKv) {
-      if (conn.ready) {
-        setPendingActiveTileRef(null); // ready and no kv: leave ref unresolved
-        setMainRestoreResolved(true);
-      }
-      return;
-    }
-    // The ref stays set until the fetch settles definitively, so session
-    // persistence keeps the main reference alive for the whole flight. Transient
-    // failures (a boot-time re-establish rejects in-flight requests) re-arm
-    // and retry on the next snapshot change, bounded like every other
-    // re-establish retry in the tree.
-    activeTileFetchInFlight = true;
-    resolveTab(workspace, ref.connectionId, ref.id)
-      .then((assignment) => {
-        // Apply only if the user hasn't opened anything meanwhile.
-        if (assignment && !activeTile()) {
-          setActiveTile(assignment);
-          setPendingMainRef(null);
-        }
-        setPendingActiveTileRef(null);
-        setMainRestoreResolved(true);
-      })
-      .catch(() => {
-        activeTileFetchInFlight = false;
-        if (++activeTileFetchRetries > 20) {
-          setPendingActiveTileRef(null);
-          setMainRestoreResolved(true);
-        } else setActiveTileRetry((n) => n + 1);
-      });
-  });
   // Every tile this client has displayed, most-recent first. This is the
   // FALLBACK ordering/source for the dock: the server registry below is the
   // real one, but a host without the native KV family contributes nothing, and
@@ -2359,7 +2288,7 @@ function WorkspaceScreen(props: {
   let prevOpenTiles = new Set<string>();
   createTrackedEffect(() => {
     const la = layoutAssignments();
-    const resolved = assignmentsResolved() && !pendingActiveTileRef();
+    const resolved = assignmentsResolved();
     const next: Record<string, string | null | undefined> =
       la?.assignments ?? {};
     // A watched tree temporarily clears live aliases until LayoutContainer
@@ -4224,7 +4153,72 @@ function WorkspaceScreen(props: {
   const initialSurfaceCataloguesComplete = new Set<string>();
   const knownTopLevelSurfacePlacementKeys = new Set<string>();
   const deferredRestoredSurfacePlacements = new Set<string>();
-  const unpublishedSurfaceArrivals = new Set<string>();
+  const unpublishedSurfaceArrivals = new Map<
+    string,
+    { focus: string | null; soloedPaneId: string | null }
+  >();
+
+  // A local automatic split can precede the peer's explicit placement by one
+  // turn. Remove just that insertion before merging, otherwise a speculative
+  // tree change takes precedence over the peer's entire layout.
+  function beforeSurfacePlacements(
+    current: WorkspaceSessionWorkspace,
+    stored: WorkspaceSessionWorkspace,
+    previous?: WorkspaceSessionWorkspace,
+  ): WorkspaceSessionWorkspace {
+    if (!unpublishedSurfaceArrivals.size || !current.layout) return current;
+    // Ignore unchanged handles. An earlier boot may have used the same id.
+    const placed = new Set([
+      ...Object.values(stored.assignments),
+      ...Object.keys(stored.parkedPlacements ?? {}),
+    ]);
+    for (const ref of Object.values(previous?.assignments ?? {}))
+      placed.delete(ref);
+    for (const ref of Object.keys(previous?.parkedPlacements ?? {}))
+      placed.delete(ref);
+    const assignments = { ...current.assignments };
+    let changed = false;
+    let previousSolo: string | null = null;
+    for (const [pane, ref] of Object.entries(assignments)) {
+      const prior = unpublishedSurfaceArrivals.get(ref);
+      if (!prior || !placed.has(ref)) continue;
+      previousSolo ??= prior.soloedPaneId;
+      if (prior.focus && current.focusedPaneId === pane) {
+        const previousPane = Object.entries(
+          layoutAssignments()?.assignments ?? {},
+        ).find(([, occupant]) => occupant === prior.focus)?.[0];
+        if (previousPane) focusPaneFn?.(previousPane);
+      }
+      unpublishedSurfaceArrivals.delete(ref);
+      delete assignments[pane];
+      changed = true;
+    }
+    if (!changed) return current;
+    // A terminal CREATE may already own another empty leaf.
+    const retained = new Set(
+      enumeratePanes(current.layout.root)
+        .filter(({ id }) => !current.assignments[id])
+        .map(({ leaf }) => leaf),
+    );
+    const pruned = pruneUnassignedPanes(
+      current.layout.root,
+      assignments,
+      retained,
+    );
+    if (!pruned) return { ...current, assignments };
+    const remaining: Record<string, string> = {};
+    for (const [from, to] of pruned.paneIdMap) {
+      if (assignments[from]) remaining[to] = assignments[from];
+    }
+    return {
+      ...current,
+      layout: { ...current.layout, root: pruned.root },
+      assignments: remaining,
+      soloedPaneId: current.soloedPaneId
+        ? (pruned.paneIdMap.get(current.soloedPaneId) ?? null)
+        : previousSolo,
+    };
+  }
 
   // The workspace watch can beat the surface catalogue. The peer already
   // chose a pane or parked the window, so its eventual arrival must not
@@ -4233,36 +4227,29 @@ function WorkspaceScreen(props: {
     string,
     Pick<YasSurface, "connectionId" | "surfaceId">
   >();
+  function rememberSurfacePlacement(value: string) {
+    const ref = parseWorkspaceRef(value);
+    if (ref?.kind !== "surface" || ref.surfaceHandle === 0n) return;
+    const { connectionId } = ref;
+    const surfaceId = surfaceIdForWorkspaceRef(ref);
+    const assignment = surfaceAssignment(connectionId, surfaceId);
+    pendingManagedWindowPlacements.delete(assignment);
+    deferredRestoredSurfacePlacements.delete(assignment);
+    watchedSurfacePlacements.set(assignment, { connectionId, surfaceId });
+  }
+  for (const ref of Object.keys(
+    initialSessionWorkspace?.parkedPlacements ?? {},
+  ))
+    rememberSurfacePlacement(ref);
   function reconcileWatchedSurfacePlacements(next: WorkspaceSessionWorkspace) {
     const previous = untrack(unresolvedLayoutAssignments);
     const parked = untrack(parkedPlacements);
-    function remember(value: string) {
-      const ref = parseWorkspaceRef(value);
-      if (ref?.kind !== "surface" || ref.surfaceHandle === 0n) return;
-      const { connectionId } = ref;
-      const surfaceId = surfaceIdForWorkspaceRef(ref);
-      const assignment = surfaceAssignment(connectionId, surfaceId);
-      pendingManagedWindowPlacements.delete(assignment);
-      deferredRestoredSurfacePlacements.delete(assignment);
-      watchedSurfacePlacements.set(assignment, { connectionId, surfaceId });
-    }
-    const assignments = { ...next.assignments };
-    for (const [pane, ref] of Object.entries(assignments)) {
-      // The catalogue can also win the race. Drop a speculative insertion
-      // if the peer parked this new window before we published its pane.
-      // LayoutContainer will compact the now empty leaf.
-      if (
-        unpublishedSurfaceArrivals.has(ref) &&
-        next.parkedPlacements?.[ref] &&
-        !parked[ref]
-      )
-        delete assignments[pane];
-      else if (previous[pane] !== ref) remember(ref);
+    for (const [pane, ref] of Object.entries(next.assignments)) {
+      if (previous[pane] !== ref) rememberSurfacePlacement(ref);
     }
     for (const ref of Object.keys(next.parkedPlacements ?? {})) {
-      if (!parked[ref]) remember(ref);
+      if (!parked[ref]) rememberSurfacePlacement(ref);
     }
-    return assignments;
   }
 
   createTrackedEffect(() => {
@@ -4307,9 +4294,16 @@ function WorkspaceScreen(props: {
             explicitlyRestored: initiallyRestoredSurfaces.has(assignment),
           })
         ) {
-          if (props.workspaceSession)
-            unpublishedSurfaceArrivals.add(
+          if (
+            props.workspaceSession &&
+            !initiallyRestoredSurfaces.has(assignment)
+          )
+            unpublishedSurfaceArrivals.set(
               surfaceWorkspaceRefForId(surface.connectionId, surface.surfaceId),
+              {
+                focus: untrack(focusedAssignment),
+                soloedPaneId: untrack(layoutSoloedPaneId),
+              },
             );
           added.push(assignment);
         }
@@ -5260,19 +5254,21 @@ function WorkspaceScreen(props: {
   );
   createEffect(
     () => props.workspaceSession?.current().workspace,
-    (stored) => {
+    (stored, previous) => {
       if (!stored) return;
       const next = workspacePatchSequencer.receiveLayout(
         stored,
-        untrack(currentStoredWorkspace),
+        untrack(() =>
+          beforeSurfacePlacements(currentStoredWorkspace(), stored, previous),
+        ),
       );
       if (!next) return;
       // Publish the tree and its stable references together. The old live
       // aliases refer to paths in the previous tree and cannot fill any gaps.
-      const assignments = reconcileWatchedSurfacePlacements(next);
+      reconcileWatchedSurfacePlacements(next);
       setActiveLayout(next.layout);
       setLayoutAssignments(null);
-      setUnresolvedLayoutAssignments(assignments);
+      setUnresolvedLayoutAssignments(next.assignments);
       setParkedPlacements(next.parkedPlacements ?? {});
       setLayoutSoloedPaneId(next.soloedPaneId ?? null);
       setLayoutRevision((revision) => revision + 1);

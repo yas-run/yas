@@ -293,8 +293,23 @@ it.each(["watch", "catalogue"])(
   async (first) => {
     const { select, arrive } = mount();
     arrive(7n);
+    arrive(9n);
     const session = binding(7n);
-    const [current, publish] = createSignal(session.current());
+    const record = session.current();
+    record.workspace.layout = {
+      name: "Split",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: [
+          { node: { type: "leaf" }, weight: 1 },
+          { node: { type: "leaf" }, weight: 2 },
+        ],
+      },
+    };
+    record.workspace.assignments["1"] = surfaceWorkspaceRef("dev", 9n);
+    record.workspace.soloedPaneId = "1";
+    const [current, publish] = createSignal(record);
     select({ ...session, current });
     await vi.advanceTimersByTimeAsync(300);
     vi.mocked(session.patch).mockClear();
@@ -314,8 +329,82 @@ it.each(["watch", "catalogue"])(
     });
     if (first === "watch") arrive(11n);
     await vi.advanceTimersByTimeAsync(300);
-    expect(windowIds("[data-yas-pane-id]")).toEqual([7n]);
+    expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 9n]);
+    expect(windowIds("[data-yas-pane-focused]")).toEqual([9n]);
     expect(windowIds("[data-yas-preview-assignment]")).toEqual([11n]);
     expect(session.patch).not.toHaveBeenCalled();
   },
 );
+
+it.each(["watch", "catalogue"])(
+  "respects a peer's layout when a new surface arrives with the watch (%s first)",
+  async (first) => {
+    const { select, arrive } = mount();
+    arrive(7n);
+    const session = binding(7n);
+    const [current, publish] = createSignal(session.current());
+    select({ ...session, current });
+    await vi.advanceTimersByTimeAsync(300);
+    vi.mocked(session.patch).mockClear();
+
+    if (first === "catalogue") {
+      arrive(11n);
+      flush();
+    }
+    publish({
+      ...current(),
+      workspace: {
+        ...current().workspace,
+        layout: {
+          name: "Split",
+          root: {
+            type: "split",
+            direction: "vertical",
+            children: [
+              { node: { type: "leaf" }, weight: 1 },
+              { node: { type: "leaf" }, weight: 2 },
+            ],
+          },
+        },
+        assignments: {
+          "0": surfaceWorkspaceRef("dev", 11n),
+          "1": surfaceWorkspaceRef("dev", 7n),
+        },
+      },
+    });
+    if (first === "watch") arrive(11n);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(windowIds("[data-yas-pane-id]")).toEqual([11n, 7n]);
+    expect(windowIds("[data-yas-pane-focused]")).toEqual([7n]);
+    expect(session.patch).not.toHaveBeenCalled();
+  },
+);
+
+it("respects a parked surface that arrives after initial restore", async () => {
+  const { select, arrive, boot } = mount();
+  const session = binding(undefined, 11n);
+  const [current, publish] = createSignal(session.current());
+  select({ ...session, current });
+  await vi.advanceTimersByTimeAsync(300);
+  vi.mocked(session.patch).mockClear();
+  arrive(11n);
+  await vi.advanceTimersByTimeAsync(300);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([]);
+  expect(windowIds("[data-yas-preview-assignment]")).toEqual([11n]);
+  expect(session.patch).not.toHaveBeenCalled();
+
+  boot(2n);
+  flush();
+  arrive(11n);
+  flush();
+  // An unrelated watch still contains the original boot's parked handle.
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      layout: { ...current().workspace.layout!, name: "Renamed" },
+    },
+  });
+  flush();
+  expect(windowIds("[data-yas-pane-id]")).toEqual([11n]);
+});

@@ -32,6 +32,7 @@ const state = vi.hoisted(() => {
     ptyId: 1n,
     state: "active",
     title: "Terminal",
+    tag: "",
   } as YasSession;
   let snapshot = {
     connections: [
@@ -347,7 +348,7 @@ it("does not autofocus an editor while its layout is hidden", async () => {
   expect(document.querySelector("[data-editor]")).toBe(editor);
 });
 
-async function mountWatchedPane(ref: string) {
+async function mountWatchedPane(ref: string, legacyMain = false) {
   const record = createDefaultStoredWorkspaceSession({
     id: "00000000-0000-4000-8000-000000000001",
   });
@@ -355,8 +356,10 @@ async function mountWatchedPane(ref: string) {
     ...record,
     workspace: {
       ...record.workspace,
-      layout: { name: "Single", root: { type: "leaf" } },
-      assignments: { "0": ref },
+      layout: legacyMain ? null : { name: "Single", root: { type: "leaf" } },
+      assignments: legacyMain ? {} : { "0": ref },
+      main: legacyMain ? ref : null,
+      panels: { ...record.workspace.panels, previewOpen: true },
     },
   });
   const patch = vi.fn(async () => {});
@@ -500,4 +503,36 @@ it("keeps a focused editor in place when a peer splits and resizes its pane", as
     expect(patch).not.toHaveBeenCalled();
     expect(put).not.toHaveBeenCalled();
   }
+});
+
+it("keeps a legacy main editor in the dock when a peer parks it", async () => {
+  const put = vi.spyOn(state.workspace, "kvPut");
+  const fetchTab = vi.spyOn(state.workspace, "kvFetch");
+  const editor = tabWorkspaceRef("dev", tabId("editor:/src/example.ts"));
+  const { current, publish } = await mountWatchedPane(editor, true);
+  expect(
+    document.querySelector("[data-yas-pane-id] [data-editor]"),
+  ).toBeTruthy();
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      main: null,
+      assignments: { "0": terminalWorkspaceRef("dev", 1n) },
+      parkedPlacements: { [editor]: { mode: "tiled" } },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(
+    document.querySelector("[data-yas-pane-id] [data-terminal]"),
+  ).toBeTruthy();
+  expect(
+    document.querySelector(
+      '[data-yas-preview-assignment="editor:dev:/src/example.ts"]',
+    ),
+  ).toBeTruthy();
+  expect(
+    fetchTab.mock.calls.filter(([, key]) => key.startsWith("tabs/")),
+  ).toHaveLength(1);
+  expect(put).not.toHaveBeenCalled();
 });
