@@ -1417,6 +1417,7 @@ export class WorkspaceSessionStore {
     return this.enqueueStateOperation(async () => {
       const explicitId = input.id !== undefined;
       for (let attempt = 0; attempt <= this.casRetries; attempt++) {
+        this.assertOpen();
         const id = input.id ?? this.randomUUID();
         assertSessionId(id);
         if (
@@ -1520,7 +1521,9 @@ export class WorkspaceSessionStore {
     return this.enqueueStateOperation(async () => {
       let lastConflict: WorkspaceSessionKvConflictError | null = null;
       for (let attempt = 0; attempt <= this.casRetries; attempt++) {
+        this.assertOpen();
         const current = await this.fetchIndexed(kv, id);
+        this.assertOpen();
         if (!current) {
           this.removeLocal(id);
           throw new WorkspaceSessionNotFoundError(id);
@@ -1558,7 +1561,9 @@ export class WorkspaceSessionStore {
     return this.enqueueStateOperation(async () => {
       let lastConflict: WorkspaceSessionKvConflictError | null = null;
       for (let attempt = 0; attempt <= this.casRetries; attempt++) {
+        this.assertOpen();
         const current = await kv.kvFetch(workspaceSessionKey(id));
+        this.assertOpen();
         if (!current) {
           this.removeLocal(id);
           return;
@@ -1731,7 +1736,14 @@ export class WorkspaceSessionStore {
     // the current mirror as soon as the watch has opened successfully.
     if (!this.started || generation !== this.openGeneration || !this.watch)
       return;
-    if (!mirror.snapshotDone) this.snapshotGeneration++;
+    if (!mirror.snapshotDone) {
+      // A RESET keeps this watch open, but its cleared mirror cannot
+      // supply catalogue limits or a name for a new workspace yet.
+      this.snapshotGeneration++;
+      this.pendingReconcile = null;
+      if (this.snapshot.status === "ready") this.setStatus("loading", null);
+      return;
+    }
     this.pendingReconcile = { generation, kv, mirror };
     this.scheduleReconcile();
   }
@@ -2103,6 +2115,9 @@ export class WorkspaceSessionStore {
     indexed: IndexedSession,
     previousHash: WorkspaceSessionHash | null,
   ): void {
+    // An already dispatched write can still succeed after close. Return
+    // its durable result without publishing to the closed catalogue.
+    if (this.snapshot.status === "closed") return;
     const id = indexed.record.id;
     this.verifyOnReturn.delete(id);
     // A CAS retry can write on top of a peer edit the watch hasn't seen.
@@ -2150,6 +2165,7 @@ export class WorkspaceSessionStore {
   }
 
   private removeLocal(id: string, deletedHash?: WorkspaceSessionHash): void {
+    if (this.snapshot.status === "closed") return;
     const key = workspaceSessionKey(id);
     // A missing point read may also have been overtaken by a restore.
     // A reset clears even a queued restore. Let the next complete mirror

@@ -2735,6 +2735,53 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
+  it.each(["update", "delete"])(
+    "stops a pending %s and a queued create when the store closes during a read",
+    async (operation) => {
+      const backend = new FakeKvBackend();
+      const kv = backend.client();
+      const store = new WorkspaceSessionStore(kv);
+      await store.start();
+      const created = await store.create({ id: id(1) });
+      const gate = deferred();
+      const fetch = kv.kvFetch;
+      vi.spyOn(kv, "kvFetch").mockImplementationOnce(async (key) => {
+        await gate.promise;
+        return fetch(key);
+      });
+      const pending =
+        operation === "delete"
+          ? store.delete(created.id)
+          : store.rename(created.id, "Too late");
+      const queued = store.create({ id: id(2) });
+      await settle();
+      expect(kv.kvFetch).toHaveBeenCalledOnce();
+      store.close();
+      gate.resolve();
+      await expect(pending).rejects.toThrow("closed");
+      await expect(queued).rejects.toThrow("closed");
+      expect(backend.deletes).toHaveLength(0);
+      expect(backend.puts).toHaveLength(1);
+      expect(store.getSnapshot().sessions).toEqual([created]);
+    },
+  );
+
+  it("returns a committed write without publishing it after shutdown", async () => {
+    const backend = new FakeKvBackend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionStore(kv);
+    await store.start();
+    const put = kv.kvPut;
+    vi.spyOn(kv, "kvPut").mockImplementationOnce(async (...args) => {
+      const result = await put(...args);
+      store.close();
+      return result;
+    });
+    const created = await store.create({ id: id(1) });
+    expect(backendRecord(backend, created.id)).toEqual(created);
+    expect(store.getSnapshot().sessions).toEqual([]);
+  });
+
   it("stays closed when a listener disposes the store during a catalogue update", async () => {
     const backend = new FakeKvBackend();
     const store = new WorkspaceSessionStore(backend.client());
@@ -2748,6 +2795,26 @@ describe("WorkspaceSessionStore", () => {
     await settle();
     expect(store.getSnapshot().status).toBe("closed");
     await expect(store.start()).rejects.toThrow("closed");
+  });
+
+  it("waits for the replacement snapshot before naming a workspace during a watch reset", async () => {
+    const backend = new FakeKvBackend();
+    const store = new WorkspaceSessionStore(backend.client());
+    await store.start();
+    const [watch] = backend.watches;
+    backend.partialSnapshot([]);
+    // A peer claimed the first name while the live mirror was empty.
+    backend.watches.delete(watch);
+    const peer = createDefaultStoredWorkspaceSession({ id: id(1), name: "1" });
+    backend.setRaw(`${WORKSPACE_SESSION_KEY_PREFIX}${peer.id}`, document(peer));
+    const creating = store.create({ id: id(2) });
+    await settle();
+    expect(backend.puts).toHaveLength(0);
+
+    backend.watches.add(watch);
+    backend.finishSnapshot();
+    expect((await creating).name).toBe("2");
+    expect(store.get(peer.id)).toEqual(peer);
   });
 
   it("keeps the recovering watch when a layout save arrives during its first snapshot", async () => {
