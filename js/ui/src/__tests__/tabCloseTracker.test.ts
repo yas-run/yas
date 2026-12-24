@@ -12,12 +12,13 @@ describe("createTabCloseTracker", () => {
     flush();
     expect(tracker.isClosing(assignment)).toBe(true);
     tracker.settle(assignment, operation, 1n);
-    tracker.reconcile("hound", new Map([[`tabs/${tabId("manage:")}`, 1n]]));
+    const registered = new Map([[`tabs/${tabId("manage:")}`, 1n]]);
+    tracker.reconcile("hound", registered);
     tracker.reconcile("other", new Map());
     flush();
     expect(tracker.isClosing(assignment)).toBe(true);
 
-    tracker.reconcile("hound", new Map());
+    tracker.reconcile("hound", new Map(), registered);
     flush();
     expect(tracker.isClosing(assignment)).toBe(false);
   });

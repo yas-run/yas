@@ -3,7 +3,7 @@ import { stripConn, tabId, TAB_PREFIX } from "./tabRegistry";
 
 interface ClosingTab {
   operation: number;
-  /** Registry record still visible when the delete succeeded. */
+  /** Registry record still visible or awaiting its first watch echo. */
   closedRegistration?: bigint;
 }
 
@@ -77,15 +77,18 @@ export function createTabCloseTracker() {
           if (tab?.connectionId !== connectionId) continue;
           const key = TAB_PREFIX + tabId(tab.bare);
           const now = keys.get(key);
-          // A reset can hide both a deletion and a new registration.
-          // Recovery can also precede the delete reply. Compare against
-          // the last version we saw before the reset in that case.
-          const previousRegistration =
-            state.closedRegistration ?? previousKeys?.get(key);
-          // An initial empty snapshot can still precede the opening put.
-          if (previousRegistration === undefined) continue;
-          if (now !== undefined && (!recovered || now === previousRegistration))
-            continue;
+          const before = previousKeys?.get(key);
+          if (now === undefined) {
+            // An empty snapshot can precede both the opening put and its
+            // removal. Only a transition to absent confirms the close.
+            if (before === undefined) continue;
+          } else {
+            // After a gap or a missed initial put, a different registration
+            // can be the first evidence of a peer reopening the tab.
+            const closed = state.closedRegistration ?? before;
+            if (closed === undefined || now === closed) continue;
+            if (!recovered && before !== undefined) continue;
+          }
           next ??= new Map(previous);
           next.delete(assignment);
         }

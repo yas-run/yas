@@ -101,7 +101,7 @@ const state = vi.hoisted(() => {
         key.startsWith("tabs/")
           ? { value: new TextEncoder().encode("editor:/src/example.ts") }
           : null,
-      kvPut: async () => {},
+      kvPut: async () => ({ mtimeNs: 1n }),
       kvDelete: async () => {},
       watchKv: async (..._args: Parameters<YasWorkspace["watchKv"]>) => ({
         mirror: { live: new Map() },
@@ -1227,6 +1227,61 @@ it.each([
   tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot(bare, 2n) });
   flush();
   finishDelete?.();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector(selector)).toBeTruthy();
+});
+
+it.each([
+  "delayed put",
+  "first snapshot",
+  "reset",
+  "peer reopen",
+  "peer reopen before reply",
+])("keeps local closes ahead of a lagging tab registry (%s)", async (event) => {
+  const watch = vi.spyOn(state.workspace, "watchKv");
+  const put = vi.spyOn(state.workspace, "kvPut");
+  let finishDelete: (() => void) | undefined;
+  if (event === "peer reopen before reply") {
+    vi.spyOn(state.workspace, "kvDelete").mockImplementation(
+      () => new Promise<void>((resolve) => (finishDelete = resolve)),
+    );
+  }
+  await mountWatchedPane(terminalWorkspaceRef("dev", 1n));
+  const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+  if (event !== "first snapshot")
+    tabs.onUpdate!({ snapshotDone: true, live: new Map() });
+  flush();
+  const bare = "editor:/src/example.ts";
+  const selector = '[data-yas-preview-assignment="editor:dev:/src/example.ts"]';
+  dropBesideFirstPane("editor:dev:/src/example.ts", "left");
+  await vi.advanceTimersByTimeAsync(50);
+  key("b", true);
+  key("x");
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector(selector)).toBeNull();
+
+  // An unrelated delta can precede both our put and its removal.
+  tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot("editor:/other") });
+  if (event !== "delayed put" && event !== "first snapshot")
+    tabs.onUpdate!({ snapshotDone: false, live: new Map() });
+  const reopened = event.startsWith("peer reopen");
+  tabs.onUpdate!({
+    snapshotDone: true,
+    live: tabSnapshot(bare, reopened ? 2n : 1n),
+  });
+  flush();
+  finishDelete?.();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(!!document.querySelector(selector)).toBe(reopened);
+  if (reopened) return;
+
+  put.mockClear();
+  key("b", true);
+  key("[");
+  await vi.advanceTimersByTimeAsync(50);
+  expect(put).not.toHaveBeenCalled();
+  tabs.onUpdate!({ snapshotDone: true, live: new Map() });
+  tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot(bare, 2n) });
   await vi.advanceTimersByTimeAsync(50);
   expect(document.querySelector(selector)).toBeTruthy();
 });

@@ -2146,6 +2146,7 @@ function WorkspaceScreen(props: {
     connectionId: string;
     key: string;
     registered: boolean;
+    registration?: Promise<bigint | undefined>;
   }
   const [localTabs, setLocalTabs] = createSignal<LocalTab[]>([]);
   const closingTabs = createTabCloseTracker();
@@ -2171,6 +2172,7 @@ function WorkspaceScreen(props: {
       connectionId: tab.connectionId,
       key,
       registered: known ?? registered,
+      registration: registered ? undefined : registerTab(workspace, assignment),
     };
     setLocalTabs((prev) =>
       [entry, ...prev.filter((a) => a.assignment !== assignment)].slice(
@@ -2184,15 +2186,28 @@ function WorkspaceScreen(props: {
    *  that unregisters — see the effect below. */
   function closeTab(assignment: string) {
     const operation = closingTabs.begin(assignment);
+    const local = untrack(localTabs).find(
+      (tab) => tab.assignment === assignment,
+    );
     setLocalTabs((prev) => prev.filter((a) => a.assignment !== assignment));
-    void unregisterTab(workspace, assignment).then(
-      () =>
+    // The delete reply can beat the opening put to the watch. Suppress
+    // that exact registration without hiding a peer's subsequent reopen.
+    void Promise.all([
+      unregisterTab(workspace, assignment),
+      local?.registered ? undefined : local?.registration,
+    ]).then(
+      ([, opened]) => {
+        const watched = openTabs
+          .forDock()
+          .find((tab) => tab.assignment === assignment)?.mtimeNs;
+        const reopened =
+          opened != null && watched != null && opened !== watched;
         closingTabs.settle(
           assignment,
           operation,
-          openTabs.forDock().find((tab) => tab.assignment === assignment)
-            ?.mtimeNs,
-        ),
+          reopened ? undefined : (watched ?? opened),
+        );
+      },
       () => closingTabs.settle(assignment, operation),
     );
   }
@@ -2419,9 +2434,7 @@ function WorkspaceScreen(props: {
     // a reference to the KV record, not the URL itself.
     for (const a of shown) {
       if (prevOpenTiles.has(a)) continue;
-      const restoredTab = restored.has(a);
-      recordLocalTab(a, restoredTab);
-      if (!restoredTab) registerTab(workspace, a);
+      recordLocalTab(a, restored.has(a));
     }
     prevPaneAssignments = { ...next };
     // Remember a web pane here too, or the rules above can never see one
