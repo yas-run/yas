@@ -418,9 +418,11 @@ it("respects a parked surface that arrives after initial restore", async () => {
   expect(windowIds("[data-yas-pane-id]")).toEqual([11n]);
 });
 
-it.each([true, false])(
-  "respects a peer's layout across consecutive surface arrivals (both placed: %s)",
-  async (both) => {
+it.each(["both placed", "one placed", "one still loading"])(
+  "respects a peer's layout across consecutive surface arrivals (%s)",
+  async (scenario) => {
+    const both = scenario === "both placed";
+    const late = scenario === "one still loading";
     const { select, arrive } = mount();
     arrive(7n);
     const session = binding(7n);
@@ -429,11 +431,13 @@ it.each([true, false])(
     await vi.advanceTimersByTimeAsync(300);
     vi.mocked(session.patch).mockClear();
 
-    // Two independent catalogue updates can precede a single layout watch.
-    for (const id of [11n, 13n]) {
-      arrive(id);
+    // Our catalogue can deliver 13 even before the peer's 11 arrives.
+    if (!late) {
+      arrive(11n);
       flush();
     }
+    arrive(13n);
+    flush();
     expect(windowIds("[data-yas-pane-focused]")).toEqual([13n]);
     const placed = both ? [11n, 7n, 13n] : [11n, 7n];
     publish({
@@ -457,6 +461,11 @@ it.each([true, false])(
       },
     });
     await vi.advanceTimersByTimeAsync(300);
+    if (late) {
+      expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 13n]);
+      arrive(11n);
+      flush();
+    }
     expect(windowIds("[data-yas-pane-id]")).toEqual([11n, 7n, 13n]);
     expect(windowIds("[data-yas-pane-focused]")).toEqual([both ? 7n : 13n]);
     if (both) expect(session.patch).not.toHaveBeenCalled();

@@ -2140,7 +2140,13 @@ function WorkspaceScreen(props: {
   // real one, but a host without the native KV family contributes nothing, and
   // this list keeps the dock usable there.
   // Session-only; explicit closes prune it.
-  const [localTabs, setLocalTabs] = createSignal<string[]>([]);
+  interface LocalTab {
+    assignment: string;
+    connectionId: string;
+    key: string;
+    registered: boolean;
+  }
+  const [localTabs, setLocalTabs] = createSignal<LocalTab[]>([]);
   const closingTabs = createTabCloseTracker();
   // Recording pushes one entry per file navigated past, so the list is
   // LRU-capped — an unbounded dock also meant unbounded live fs syncs,
@@ -2149,10 +2155,18 @@ function WorkspaceScreen(props: {
   // Only the most recent cards render as live tiles (each live editor holds
   // a content sync of its parent dir); the rest are title-only.
   const LIVE_DOCK_PREVIEWS = 6;
-  function recordLocalTab(assignment: string) {
+  function recordLocalTab(assignment: string, registered: boolean) {
+    const tab = stripConn(assignment);
+    if (!tab) return;
     closingTabs.reopen(assignment);
+    const entry = {
+      assignment,
+      connectionId: tab.connectionId,
+      key: TAB_PREFIX + tabId(tab.bare),
+      registered,
+    };
     setLocalTabs((prev) =>
-      [assignment, ...prev.filter((a) => a !== assignment)].slice(
+      [entry, ...prev.filter((a) => a.assignment !== assignment)].slice(
         0,
         BACKGROUND_TILES_MAX,
       ),
@@ -2163,7 +2177,7 @@ function WorkspaceScreen(props: {
    *  that unregisters — see the effect below. */
   function closeTab(assignment: string) {
     const operation = closingTabs.begin(assignment);
-    setLocalTabs((prev) => prev.filter((a) => a !== assignment));
+    setLocalTabs((prev) => prev.filter((a) => a.assignment !== assignment));
     void unregisterTab(workspace, assignment).then(
       () =>
         closingTabs.settle(
@@ -2177,23 +2191,20 @@ function WorkspaceScreen(props: {
   }
   // The host-wide open-tab list, mirrored from every connected server's `tabs/`
   // prefix (docs/design/kv.md, ./ide/openTabs.ts).
-  const openTabs = createOpenTabs(
-    workspace,
-    () => wsState().connections,
-    (connectionId, removed) => {
-      // A peer's close must retire the local fallback too. Its pane
-      // removal can arrive either before or after the registry deletion.
-      setLocalTabs((tabs) =>
-        tabs.filter((assignment) => {
-          const tab = stripConn(assignment);
-          return (
-            tab?.connectionId !== connectionId ||
-            !removed.has(TAB_PREFIX + tabId(tab.bare))
-          );
-        }),
-      );
-    },
-  );
+  const openTabs = createOpenTabs(workspace, () => wsState().connections);
+  // A point read can restore a tab before the first full watch snapshot,
+  // or finish after a peer already closed it. Check on either update. Keep
+  // local opens until the watch has actually seen their registration.
+  createTrackedEffect(() => {
+    let changed = false;
+    const retained = localTabs().flatMap((tab) => {
+      const registered = openTabs.has(tab.connectionId, tab.key);
+      if (registered == null || registered === tab.registered) return [tab];
+      changed = true;
+      return registered ? [{ ...tab, registered }] : [];
+    });
+    if (changed) setLocalTabs(retained);
+  });
   /**
    * The dock: every open tab, on every connected host, that this client is not
    * currently displaying. DERIVED, not stored — which is the whole point:
@@ -2220,7 +2231,7 @@ function WorkspaceScreen(props: {
     // newest-touched sorts first); the local list then appends anything the
     // registry doesn't know about, which on a kv-less host is all of it.
     for (const tab of openTabs()) take(tab.assignment);
-    for (const a of localTabs()) take(a);
+    for (const tab of localTabs()) take(tab.assignment);
     return out.slice(0, BACKGROUND_TILES_MAX);
   });
   createEffect(
@@ -2257,7 +2268,7 @@ function WorkspaceScreen(props: {
     }
     const tabs = new Set<string>();
     for (const tab of openTabs()) tabs.add(tab.assignment);
-    for (const a of localTabs()) tabs.add(a);
+    for (const tab of localTabs()) tabs.add(tab.assignment);
     // `delete` returns whether it was there, so this both keeps the old order
     // and leaves only the newcomers behind — and a tab that has closed drops
     // out, rather than holding its slot forever.
@@ -2372,8 +2383,9 @@ function WorkspaceScreen(props: {
     // a reference to the KV record, not the URL itself.
     for (const a of shown) {
       if (prevOpenTiles.has(a)) continue;
-      recordLocalTab(a);
-      if (!restored.has(a)) registerTab(workspace, a);
+      const restoredTab = restored.has(a);
+      recordLocalTab(a, restoredTab);
+      if (!restoredTab) registerTab(workspace, a);
     }
     prevPaneAssignments = { ...next };
     // Remember a web pane here too, or the rules above can never see one
@@ -4216,7 +4228,15 @@ function WorkspaceScreen(props: {
       const assignment = pane && live[pane];
       return pane && assignment ? [{ ref, prior, pane, assignment }] : [];
     });
-    if (!arrivals.some(({ ref }) => placed.has(ref))) return current;
+    if (!arrivals.length) return current;
+    // A peer may split for a different surface or park an existing window.
+    // Reapply our automatic insertions to that layout too.
+    if (!arrivals.some(({ ref }) => placed.has(ref))) {
+      const changed =
+        previous && workspaceSessionPatch(previous, stored)?.workspace;
+      if (!changed || (!("layout" in changed) && !changed.assignments))
+        return current;
+    }
     const parked = { ...current.parkedPlacements };
     const initialFocus = current.focusedPaneId && live[current.focusedPaneId];
     let focus = initialFocus;
@@ -4295,13 +4315,6 @@ function WorkspaceScreen(props: {
     initialSessionWorkspace?.parkedPlacements ?? {},
   ))
     rememberSurfacePlacement(ref);
-  function reconcileWatchedSurfacePlacements(next: WorkspaceSessionWorkspace) {
-    const placed = changedPlacements(next, {
-      assignments: untrack(unresolvedLayoutAssignments),
-      parkedPlacements: untrack(parkedPlacements),
-    });
-    for (const ref of placed) rememberSurfacePlacement(ref);
-  }
 
   createTrackedEffect(() => {
     // Bind edits received before the remote's HELLO to its first boot.
@@ -5297,16 +5310,17 @@ function WorkspaceScreen(props: {
     () => props.workspaceSession?.current().workspace,
     (stored, previous) => {
       if (!stored) return;
-      const next = workspacePatchSequencer.receiveLayout(
-        stored,
-        untrack(() =>
-          beforeSurfacePlacements(currentStoredWorkspace(), stored, previous),
-        ),
+      const local = untrack(() =>
+        beforeSurfacePlacements(currentStoredWorkspace(), stored, previous),
       );
+      const next = workspacePatchSequencer.receiveLayout(stored, local);
       if (!next) return;
+      // Use the same baseline as the merge, so undoing an automatic
+      // placement cannot make an earlier boot's frame look newly parked.
+      for (const ref of changedPlacements(next, local))
+        rememberSurfacePlacement(ref);
       // Publish the tree and its stable references together. The old live
       // aliases refer to paths in the previous tree and cannot fill any gaps.
-      reconcileWatchedSurfacePlacements(next);
       setActiveLayout(next.layout);
       setLayoutAssignments(null);
       setUnresolvedLayoutAssignments(next.assignments);

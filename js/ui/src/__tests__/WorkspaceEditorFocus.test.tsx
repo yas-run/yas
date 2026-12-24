@@ -1,6 +1,7 @@
 import {
   createDefaultStoredWorkspaceSession,
   PALETTES,
+  type WorkspaceSessionPatch,
   type YasSession,
   type YasWasmModule,
   type YasWorkspace,
@@ -362,7 +363,7 @@ async function mountWatchedPane(ref: string, legacyMain = false) {
       panels: { ...record.workspace.panels, previewOpen: true },
     },
   });
-  const patch = vi.fn(async () => {});
+  const patch = vi.fn(async (_edit: WorkspaceSessionPatch) => {});
   dispose = render(
     () => (
       <Workspace
@@ -537,72 +538,97 @@ it("keeps a legacy main editor in the dock when a peer parks it", async () => {
   expect(put).not.toHaveBeenCalled();
 });
 
-it.each(["layout first", "registry first", "during reconnect"])(
-  "drops a peer-closed editor from the dock (%s)",
-  async (order) => {
-    const watch = vi.spyOn(state.workspace, "watchKv");
-    const bare = "editor:/src/example.ts";
-    const id = tabId(bare);
-    const { current, publish, patch } = await mountWatchedPane(
-      tabWorkspaceRef("dev", id),
+it.each([
+  "layout first",
+  "registry first",
+  "during reconnect",
+  "before first tab snapshot",
+  "during point read",
+])("drops a peer-closed editor from the dock (%s)", async (order) => {
+  const watch = vi.spyOn(state.workspace, "watchKv");
+  const bare = "editor:/src/example.ts";
+  const id = tabId(bare);
+  const value = new TextEncoder().encode(bare);
+  let resolveRead!: () => void;
+  if (order === "during point read") {
+    vi.spyOn(state.workspace, "kvFetch").mockImplementation(
+      async (_id, key) => {
+        if (key !== `tabs/${id}`) return null;
+        await new Promise<void>((resolve) => (resolveRead = resolve));
+        return { value };
+      },
     );
-    const tabs = () =>
-      watch.mock.calls.filter(([, prefix]) => prefix === "tabs/").at(-1)![2]!;
-    const update = tabs().onUpdate!;
-    const value = new TextEncoder().encode(bare);
-    const live = new Map([
-      [
-        `tabs/${id}`,
-        { value, size: value.length, hash: new Uint8Array(32), mtimeNs: 1n },
-      ],
-    ]);
+  }
+  const { current, publish, patch } = await mountWatchedPane(
+    tabWorkspaceRef("dev", id),
+  );
+  const tabs = () =>
+    watch.mock.calls.filter(([, prefix]) => prefix === "tabs/").at(-1)![2]!;
+  const update = tabs().onUpdate!;
+  const live = new Map([
+    [
+      `tabs/${id}`,
+      { value, size: value.length, hash: new Uint8Array(32), mtimeNs: 1n },
+    ],
+  ]);
+  if (order !== "before first tab snapshot") {
     update({ snapshotDone: true, live });
     flush();
-    const closePane = () => {
-      publish({
-        ...current(),
-        workspace: {
-          ...current().workspace,
-          assignments: { "0": terminalWorkspaceRef("dev", 1n) },
-        },
-      });
-      flush();
-    };
-    const closeTab = () => {
-      live.clear();
-      tabs().onUpdate!({ snapshotDone: true, live });
-      flush();
-    };
-    if (order !== "registry first") {
-      closePane();
-      // A watch reset or dropped connection alone does not close a tab.
-      if (order === "during reconnect") {
-        tabs().onClosed!(new Error("transport closed"));
-        await vi.advanceTimersByTimeAsync(300);
-        expect(tabs().onUpdate).not.toBe(update);
-      } else {
-        update({ snapshotDone: false, live: new Map() });
-      }
-      flush();
-      expect(
-        document.querySelector(
-          '[data-yas-preview-assignment="editor:dev:/src/example.ts"]',
-        ),
-      ).toBeTruthy();
-      closeTab();
-    } else {
-      closeTab();
-      closePane();
+  }
+  const closePane = () => {
+    publish({
+      ...current(),
+      workspace: {
+        ...current().workspace,
+        assignments: { "0": terminalWorkspaceRef("dev", 1n) },
+      },
+    });
+    flush();
+  };
+  const closeTab = () => {
+    live.clear();
+    tabs().onUpdate!({ snapshotDone: true, live });
+    flush();
+  };
+  if (order === "during point read") {
+    closeTab();
+    resolveRead();
+    await vi.advanceTimersByTimeAsync(50);
+    // The delayed read also delayed initial panel hydration.
+    for (const [edit] of patch.mock.calls) {
+      expect(edit).toEqual({ workspace: { panels: expect.any(Object) } });
     }
-    await vi.advanceTimersByTimeAsync(100);
-    expect(
-      document.querySelector("[data-yas-pane-id] [data-terminal]"),
-    ).toBeTruthy();
+    patch.mockClear();
+    closePane();
+  } else if (order !== "registry first") {
+    closePane();
+    // A watch reset or dropped connection alone does not close a tab.
+    if (order === "during reconnect") {
+      tabs().onClosed!(new Error("transport closed"));
+      await vi.advanceTimersByTimeAsync(300);
+      expect(tabs().onUpdate).not.toBe(update);
+    } else {
+      update({ snapshotDone: false, live: new Map() });
+    }
+    flush();
     expect(
       document.querySelector(
         '[data-yas-preview-assignment="editor:dev:/src/example.ts"]',
       ),
-    ).toBeNull();
-    expect(patch).not.toHaveBeenCalled();
-  },
-);
+    ).toBeTruthy();
+    closeTab();
+  } else {
+    closeTab();
+    closePane();
+  }
+  await vi.advanceTimersByTimeAsync(100);
+  expect(
+    document.querySelector("[data-yas-pane-id] [data-terminal]"),
+  ).toBeTruthy();
+  expect(
+    document.querySelector(
+      '[data-yas-preview-assignment="editor:dev:/src/example.ts"]',
+    ),
+  ).toBeNull();
+  expect(patch).not.toHaveBeenCalled();
+});

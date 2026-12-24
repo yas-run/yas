@@ -52,23 +52,18 @@ const MAX_REOPEN_ATTEMPTS = 5;
 
 interface Watch {
   handle: WorkspaceSessionKvWatch | null;
-  /** Set from `onUpdate`/the resolved handle; null until the first arrives. */
-  live: ReadonlyMap<string, { value: Uint8Array | null; mtimeNs: bigint }>;
+  mirror: WorkspaceSessionKvMirror;
 }
 
 export function createOpenTabs(
   workspace: YasWorkspace,
   connections: () => readonly ConnectionInfo[],
-  onRemoved?: (connectionId: string, keys: ReadonlySet<string>) => void,
-): () => OpenTab[] {
+) {
   // KvMirror.live is a plain Map mutated outside Solid's graph, so the memo
   // below is driven by this counter rather than by the map itself.
   const [version, setVersion] = createSignal(0);
   const bump = () => setVersion((n) => n + 1);
   const watches = new Map<string, Watch>();
-  // Keep the last complete snapshot across watch replacements. A peer can
-  // close a tab while this connection is down or the watch is reopening.
-  const previousKeys = new Map<string, Set<string>>();
   const reopenAttempts = new Map<string, number>();
   const [reopenTick, setReopenTick] = createSignal(0);
   let disposed = false;
@@ -81,21 +76,14 @@ export function createOpenTabs(
         if (!c.ready || !c.supportsKv) continue;
         wanted.add(c.id);
         if (watches.has(c.id)) continue;
-        const watch: Watch = { handle: null, live: new Map() };
+        const watch: Watch = {
+          handle: null,
+          mirror: { live: new Map(), snapshotDone: false },
+        };
         watches.set(c.id, watch);
-        // The native mirror mutates in place. Compare complete snapshots
-        // only, so a reset or a dropped watch never looks like a close.
         const update = (mirror: WorkspaceSessionKvMirror) => {
           if (watches.get(c.id) !== watch) return;
-          watch.live = mirror.live;
-          if (onRemoved && mirror.snapshotDone) {
-            const removed = previousKeys.get(c.id);
-            previousKeys.set(c.id, new Set(mirror.live.keys()));
-            if (removed) {
-              for (const key of mirror.live.keys()) removed.delete(key);
-              if (removed.size) onRemoved(c.id, removed);
-            }
-          }
+          watch.mirror = mirror;
           bump();
         };
         void workspace
@@ -128,10 +116,6 @@ export function createOpenTabs(
             if (watches.get(c.id) === watch) watches.delete(c.id);
           });
       }
-      for (const id of previousKeys.keys()) {
-        if (!wanted.has(id) && !current.some((c) => c.id === id))
-          previousKeys.delete(id);
-      }
       for (const [id, watch] of [...watches]) {
         if (wanted.has(id)) continue;
         watch.handle?.close();
@@ -148,11 +132,11 @@ export function createOpenTabs(
     watches.clear();
   });
 
-  return createMemo<OpenTab[]>(() => {
+  const tabs = createMemo<OpenTab[]>(() => {
     version();
     const tabs: OpenTab[] = [];
     for (const [connectionId, watch] of watches) {
-      for (const [key, entry] of watch.live) {
+      for (const [key, entry] of watch.mirror.live) {
         if (!key.startsWith(TAB_PREFIX)) continue;
         // Tab values are a handful of bytes, so they always arrive inline;
         // a metadata-only entry would mean someone else wrote the key.
@@ -168,5 +152,15 @@ export function createOpenTabs(
       a.mtimeNs === b.mtimeNs ? 0 : a.mtimeNs > b.mtimeNs ? -1 : 1,
     );
     return tabs;
+  });
+
+  return Object.assign(tabs, {
+    /** A reset or a dropped watch temporarily empties the native mirror.
+     * Only a complete snapshot can confirm that a tab was closed. */
+    has(connectionId: string, key: string): boolean | undefined {
+      version();
+      const mirror = watches.get(connectionId)?.mirror;
+      return mirror?.snapshotDone ? mirror.live.has(key) : undefined;
+    },
   });
 }
