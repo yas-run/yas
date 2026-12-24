@@ -1,4 +1,5 @@
 import {
+  createDefaultStoredWorkspaceSession,
   PALETTES,
   type YasSession,
   type YasWasmModule,
@@ -95,7 +96,10 @@ const state = vi.hoisted(() => {
           ? { value: new TextEncoder().encode("editor:/src/example.ts") }
           : null,
       kvPut: async () => {},
-      watchKv: async () => ({ mirror: { live: new Map() }, close: () => {} }),
+      watchKv: async (..._args: Parameters<YasWorkspace["watchKv"]>) => ({
+        mirror: { live: new Map() },
+        close: () => {},
+      }),
     },
   };
 });
@@ -340,4 +344,86 @@ it("does not autofocus an editor while its layout is hidden", async () => {
   expect(document.activeElement).toBe(document.body);
   expect(focus).not.toHaveBeenCalled();
   expect(document.querySelector("[data-editor]")).toBe(editor);
+});
+
+it("holds a watched editor split until its tab registration arrives", async () => {
+  const watch = vi.spyOn(state.workspace, "watchKv");
+  const fetchTab = vi.spyOn(state.workspace, "kvFetch").mockResolvedValue(null);
+  const record = createDefaultStoredWorkspaceSession({
+    id: "00000000-0000-4000-8000-000000000001",
+  });
+  const [current, publish] = createSignal<typeof record>({
+    ...record,
+    workspace: {
+      ...record.workspace,
+      layout: { name: "Terminal", root: { type: "leaf" } },
+      assignments: { "0": terminalWorkspaceRef("dev", 1n) },
+    },
+  });
+  const patch = vi.fn(async () => {});
+  dispose = render(
+    () => (
+      <Workspace
+        connections={[{ id: "dev", label: "Development" }]}
+        wasm={{} as YasWasmModule}
+        workspaceSession={{
+          id: record.id,
+          current,
+          patch,
+          restoring: () => false,
+          finishRestoring: () => {},
+          setRemoteActive: async () => {},
+        }}
+        onAuthError={() => {}}
+      />
+    ),
+    document.body,
+  );
+  await vi.advanceTimersByTimeAsync(50);
+  patch.mockClear();
+
+  const bare = "editor:/src/example.ts";
+  const id = tabId(bare);
+  publish({
+    ...record,
+    workspace: {
+      ...current().workspace,
+      layout: {
+        name: "Split",
+        root: {
+          type: "split",
+          direction: "horizontal",
+          children: [
+            { node: { type: "leaf" }, weight: 1 },
+            { node: { type: "leaf" }, weight: 1 },
+          ],
+        },
+      },
+      assignments: {
+        ...current().workspace.assignments,
+        "1": tabWorkspaceRef("dev", id),
+      },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(fetchTab).toHaveBeenCalledWith("dev", `tabs/${id}`);
+  expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(2);
+  expect(patch).not.toHaveBeenCalled();
+
+  const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/");
+  const value = new TextEncoder().encode(bare);
+  tabs![2]!.onUpdate!({
+    snapshotDone: true,
+    live: new Map([
+      [
+        `tabs/${id}`,
+        { value, size: value.length, hash: new Uint8Array(32), mtimeNs: 1n },
+      ],
+    ]),
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(
+    document.querySelector('[data-yas-pane-id="1"] [data-editor]'),
+  ).toBeTruthy();
+  expect(patch).not.toHaveBeenCalled();
 });

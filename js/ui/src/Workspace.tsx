@@ -4129,9 +4129,7 @@ function WorkspaceScreen(props: {
    * Explicit drag/move paths keep using moveToPane because their intent is to
    * relocate an existing view. */
   function openAssignmentInPane(assignment: string, paneId: string): boolean {
-    const occupant = layoutAssignments()?.assignments[paneId] ?? null;
-    if (occupant != null && openInContainerFn?.(assignment, paneId))
-      return true;
+    if (openInContainerFn?.(assignment, paneId)) return true;
     if (!moveToPaneFn) return false;
     moveToPaneFn(assignment, paneId);
     return true;
@@ -4212,7 +4210,46 @@ function WorkspaceScreen(props: {
   const initialSurfaceCataloguesComplete = new Set<string>();
   const knownTopLevelSurfacePlacementKeys = new Set<string>();
   const deferredRestoredSurfacePlacements = new Set<string>();
+
+  // The workspace watch can beat the surface catalogue. The peer already
+  // chose a pane or parked the window, so its eventual arrival must not
+  // trigger a second placement or move local focus.
+  const watchedSurfacePlacements = new Map<
+    string,
+    Pick<YasSurface, "connectionId" | "surfaceId">
+  >();
+  function noteWatchedSurfacePlacements(next: WorkspaceSessionWorkspace) {
+    const previous = untrack(unresolvedLayoutAssignments);
+    const parked = untrack(parkedPlacements);
+    function remember(value: string) {
+      const ref = parseWorkspaceRef(value);
+      if (ref?.kind !== "surface" || ref.surfaceHandle === 0n) return;
+      const { connectionId } = ref;
+      const surfaceId = surfaceIdForWorkspaceRef(ref);
+      const assignment = surfaceAssignment(connectionId, surfaceId);
+      pendingManagedWindowPlacements.delete(assignment);
+      deferredRestoredSurfacePlacements.delete(assignment);
+      watchedSurfacePlacements.set(assignment, { connectionId, surfaceId });
+    }
+    for (const [pane, ref] of Object.entries(next.assignments)) {
+      if (previous[pane] !== ref) remember(ref);
+    }
+    for (const ref of Object.keys(next.parkedPlacements ?? {})) {
+      if (!parked[ref]) remember(ref);
+    }
+  }
+
   createTrackedEffect(() => {
+    // Bind edits received before the remote's HELLO to its first boot.
+    // A later compositor restart can reuse the same numeric handle.
+    layoutRevision();
+    for (const [assignment, surface] of watchedSurfacePlacements) {
+      const boot = surfaceBootGeneration(surface.connectionId);
+      knownTopLevelSurfacePlacementKeys.add(
+        surfacePlacementIdentity(surface, boot),
+      );
+      if (boot !== null) watchedSurfacePlacements.delete(assignment);
+    }
     const current = surfaces();
     const restoredAssignmentsResolved = assignmentsResolved();
     const readyConnections = readyConnIds();
@@ -5196,6 +5233,7 @@ function WorkspaceScreen(props: {
       if (!next) return;
       // Publish the tree and its stable references together. The old live
       // aliases refer to paths in the previous tree and cannot fill any gaps.
+      noteWatchedSurfacePlacements(next);
       setActiveLayout(next.layout);
       setLayoutAssignments(null);
       setUnresolvedLayoutAssignments(next.assignments);
@@ -5815,6 +5853,7 @@ function WorkspaceScreen(props: {
                     storedParkedPlacements={parkedPlacements()}
                     onParkedPlacementsChange={setParkedPlacements}
                     storedAssignments={storedPaneAssignments()}
+                    openTabs={openTabs()}
                     storedFocusedPaneId={
                       clientFocusedPaneKey
                         ? readStorage(clientFocusedPaneKey)

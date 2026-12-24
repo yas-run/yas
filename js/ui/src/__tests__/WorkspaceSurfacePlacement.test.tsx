@@ -43,20 +43,24 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function mount() {
+function mount(bootGeneration: bigint | null = 1n) {
   const surfaceStore = new SurfaceStore();
   surfaceStore.setConnectionId("dev");
+  const listeners = new Set<() => void>();
   const connection = {
     id: "dev",
     surfaceStore,
     getSnapshot: () => ({
       id: "dev",
       status: "connected",
-      ready: true,
-      bootGeneration: 1n,
+      ready: bootGeneration != null,
+      bootGeneration,
       sessions: [],
     }),
-    subscribe: () => () => {},
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     onTermCwd: () => () => {},
     onTermAttention: () => () => {},
     setFontSize() {},
@@ -83,6 +87,11 @@ function mount() {
   );
   return {
     select,
+    boot: (generation: bigint) => {
+      surfaceStore.reset();
+      bootGeneration = generation;
+      for (const listener of listeners) listener();
+    },
     arrive: (id: bigint) =>
       surfaceStore.handleSurfaceCreated(
         id,
@@ -226,9 +235,11 @@ it("applies watched splits, moves and parking without remounting or writing back
   await vi.advanceTimersByTimeAsync(300);
   expect(document.querySelectorAll(pane)).toHaveLength(2);
   expect(session.patch).not.toHaveBeenCalled();
+  expect(windowIds("[data-yas-pane-focused]")).toEqual([7n]);
   arrive(11n);
   flush();
   expect(windowIds(pane)).toEqual([11n, 7n]);
+  expect(windowIds("[data-yas-pane-focused]")).toEqual([7n]);
   update(initial);
   expect(windowIds(pane)).toEqual([7n]);
   expect(windowIds("[data-yas-preview-assignment]")).toContain(9n);
@@ -236,3 +247,43 @@ it("applies watched splits, moves and parking without remounting or writing back
   window.dispatchEvent(new Event("pagehide"));
   expect(session.patch).not.toHaveBeenCalled();
 });
+
+it.each([1n, null])(
+  "keeps a late surface parked only for the matching boot (initial boot %s)",
+  async (initialBoot) => {
+    const { select, arrive, boot } = mount(initialBoot);
+    const session = binding();
+    const [current, publish] = createSignal(session.current());
+    select({ ...session, current });
+    await vi.advanceTimersByTimeAsync(300);
+    vi.mocked(session.patch).mockClear();
+
+    // The workspace watch can deliver a park before this client has seen
+    // either the window or its earlier assignment.
+    publish({
+      ...current(),
+      workspace: {
+        ...current().workspace,
+        parkedPlacements: {
+          [surfaceWorkspaceRef("dev", 11n)]: { mode: "tiled" },
+        },
+      },
+    });
+    flush();
+    if (initialBoot === null) {
+      boot(1n);
+      flush();
+    }
+    arrive(11n);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(windowIds("[data-yas-pane-id]")).toEqual([]);
+    expect(windowIds("[data-yas-preview-assignment]")).toEqual([11n]);
+    expect(session.patch).not.toHaveBeenCalled();
+
+    boot(2n);
+    flush();
+    arrive(11n);
+    flush();
+    expect(windowIds("[data-yas-pane-id]")).toEqual([11n]);
+  },
+);

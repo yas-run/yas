@@ -7,6 +7,11 @@ import {
   LayoutContainer,
   type ReserveTerminalPane,
 } from "../layout/LayoutContainer";
+import {
+  surfaceAssignment,
+  surfaceWorkspaceRef,
+  terminalWorkspaceRef,
+} from "../layout/store";
 
 const snapshot = vi.hoisted(() => ({
   sessions: [] as Array<{
@@ -73,10 +78,7 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-function mountLayout(occupied: boolean): {
-  reserve: () => ReserveTerminalPane;
-  assignments: () => Readonly<Record<string, string | null>>;
-} {
+function mountLayout(occupied: boolean) {
   if (occupied) {
     snapshot.sessions.push({
       id: "old",
@@ -90,12 +92,23 @@ function mountLayout(occupied: boolean): {
     name: "Spawn sizing",
     root: { type: "leaf" },
   });
+  const [stored, setStored] = createSignal<Record<string, string>>();
+  const [revision, setRevision] = createSignal(0);
+  const [surfaces, setSurfaces] = createSignal<string[]>([]);
+  const create = vi.fn();
   let reserve: ReserveTerminalPane | undefined;
+  let open!: (value: string, paneId: string) => boolean;
+  let addManaged!: (value: string) => boolean;
+  let park!: (paneId: string) => void;
   let assignments: Readonly<Record<string, string | null>> = {};
   dispose = render(
     () => (
       <LayoutContainer
         layout={layout()}
+        liveSurfaceKeys={surfaces()}
+        storedAssignments={stored()}
+        restoreKey={String(revision())}
+        onCreateInPane={create}
         onLayoutChange={(next) => next && setLayout(next)}
         connectionId="dev"
         palette={PALETTES[0]}
@@ -110,6 +123,15 @@ function mountLayout(occupied: boolean): {
         onReserveTerminalPane={(fn) => {
           reserve = fn;
         }}
+        onOpenInContainer={(fn) => {
+          open = fn;
+        }}
+        onAddManagedWindow={(fn) => {
+          addManaged = fn;
+        }}
+        onClearPaneAssignment={(fn) => {
+          park = fn;
+        }}
       />
     ),
     document.body,
@@ -120,6 +142,24 @@ function mountLayout(occupied: boolean): {
       return reserve;
     },
     assignments: () => assignments,
+    create,
+    open,
+    addManaged,
+    park,
+    close(id: bigint) {
+      setSurfaces((keys) => keys.filter((key) => key !== `dev:${id}`));
+      flush();
+    },
+    arrive(id: bigint) {
+      setSurfaces((keys) => [...keys, `dev:${id}`]);
+      flush();
+    },
+    restore(refs: Record<string, string>, next?: WorkspaceLayout) {
+      if (next) setLayout(next);
+      setStored(refs);
+      setRevision((value) => value + 1);
+      flush();
+    },
   };
 }
 
@@ -156,3 +196,94 @@ it("commits the created terminal into the pane that was measured", async () => {
   expect(Object.values(mounted.assignments())).toEqual(["old", "new"]);
   expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(2);
 });
+
+it("keeps a measured split through a watched update while CREATE is pending", async () => {
+  const mounted = mountLayout(true);
+  const reservation = await mounted.reserve()("0", "split");
+  mounted.restore({ "0": terminalWorkspaceRef("dev", 1n) });
+
+  expect(reservation?.commit("new")).toBe(true);
+  flush();
+  expect(mounted.assignments()).toEqual({ "0": "old", "1": "new" });
+});
+
+it("does not launch a watched pane's command ahead of its assigned terminal", () => {
+  const mounted = mountLayout(false);
+  const layout: WorkspaceLayout = {
+    name: "Command",
+    root: { type: "leaf", command: "top" },
+  };
+  mounted.restore({ "0": terminalWorkspaceRef("dev", 2n) }, layout);
+  expect(mounted.create).not.toHaveBeenCalled();
+
+  mounted.restore({}, layout);
+  expect(mounted.create).toHaveBeenCalledExactlyOnceWith("0", "top");
+});
+
+it.each(["create", "open", "managed window"])(
+  "keeps a watched pane occupied during %s before its surface arrives",
+  async (operation) => {
+    const mounted = mountLayout(false);
+    mounted.restore({ "0": surfaceWorkspaceRef("dev", 2n) });
+    const value =
+      operation === "managed window" ? surfaceAssignment("dev", 3n) : "new";
+    if (operation === "create") {
+      const reservation = await mounted.reserve()("0");
+      expect(reservation).toMatchObject({ rows: 20, cols: 40 });
+      expect(reservation?.commit(value)).toBe(true);
+    } else if (operation === "open") {
+      expect(mounted.open(value, "0")).toBe(true);
+    } else {
+      mounted.arrive(3n);
+      expect(mounted.addManaged(value)).toBe(true);
+    }
+    flush();
+    expect(mounted.assignments()).toEqual({ "0": null, "1": value });
+    mounted.arrive(2n);
+    expect(mounted.assignments()).toEqual({
+      "0": surfaceAssignment("dev", 2n),
+      "1": value,
+    });
+  },
+);
+
+it("reserves separate destinations for concurrent terminal creates", async () => {
+  const mounted = mountLayout(false);
+  const first = await mounted.reserve()("0");
+  const second = await mounted.reserve()("0");
+  expect(second?.commit("second")).toBe(true);
+  expect(first?.commit("first")).toBe(true);
+  flush();
+  expect(mounted.assignments()).toEqual({ "0": "first", "1": "second" });
+});
+
+it.each(["close", "park"])(
+  "retains an unresolved pane in place during a sibling %s",
+  async (operation) => {
+    const mounted = mountLayout(false);
+    await Promise.resolve();
+    mounted.arrive(2n);
+    mounted.arrive(3n);
+    const refs = [1n, 2n, 3n].map((id) => surfaceWorkspaceRef("dev", id));
+    mounted.restore(Object.fromEntries(refs.entries()), {
+      name: "Three",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: refs.map(() => ({ node: { type: "leaf" }, weight: 1 })),
+      },
+    });
+    if (operation === "park") mounted.park("1");
+    else mounted.close(2n);
+    flush();
+    expect(mounted.assignments()).toEqual({
+      "0": null,
+      "1": surfaceAssignment("dev", 3n),
+    });
+    mounted.arrive(1n);
+    expect(mounted.assignments()).toEqual({
+      "0": surfaceAssignment("dev", 1n),
+      "1": surfaceAssignment("dev", 3n),
+    });
+  },
+);

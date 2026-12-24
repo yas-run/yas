@@ -134,9 +134,16 @@ is absent and aborts conservatively if the device record races.
 Attached browsers apply layout changes from the catalogue watch in place.
 They match surviving panes by stable resource reference, so moving a pane
 preserves its content and local focus. The browser advances its persistence
-baseline for incoming changes while keeping pending local edits. A new
-terminal or surface can reach the workspace watch before its own catalogue.
-The receiving browser reserves its pane until the resource arrives.
+baseline for incoming changes while keeping pending local edits. When a split
+or collapse changes pane paths, the browser sends the tree, assignments and
+solo selection together. A partial edit such as a resize applies only while
+its original pane paths still exist. The store checks this on every CAS
+attempt so unrelated edits such as panel toggles can still commit.
+
+A terminal, surface or editor tab can reach the workspace watch before its
+own catalogue or registry. The receiving browser reserves that pane while
+allowing other panes to open and close. A late surface arrival respects a
+peer's placement or parking decision for that compositor boot.
 
 Discrete edits publish after the current UI turn. During a resize, the
 browser sends the latest geometry at most once per 50 ms. Initial hydration

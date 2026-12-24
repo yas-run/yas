@@ -10,12 +10,12 @@ export function retainAssignedLeaves(
   nextRefs: Readonly<Record<string, string>>,
 ): LayoutNode {
   const available = new Map<string, LayoutLeaf>();
-  const oldLeaves = new Set<LayoutLeaf>();
+  const oldLeaves = new Map<LayoutLeaf, string | undefined>();
   for (const { id, leaf } of enumeratePanes(previous)) {
+    if (oldLeaves.has(leaf)) continue;
     const ref = previousRefs[id];
-    if (ref && !available.has(ref) && !oldLeaves.has(leaf))
-      available.set(ref, leaf);
-    oldLeaves.add(leaf);
+    if (ref && !available.has(ref)) available.set(ref, leaf);
+    oldLeaves.set(leaf, ref);
   }
 
   const panes = enumeratePanes(next);
@@ -28,6 +28,9 @@ export function retainAssignedLeaves(
         available.delete(ref);
         return retained;
       }
+      // An unchanged empty leaf can be reserved by an in-flight terminal
+      // CREATE. Its reservation follows the leaf object, not the pane path.
+      if (!ref && !oldLeaves.get(node)) return node;
       // An assignment-only edit can move this same leaf to another path.
       return oldLeaves.has(node) ? { ...node } : node;
     }
