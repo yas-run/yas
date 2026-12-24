@@ -518,6 +518,44 @@ it.each(["dock", "pane"])(
   },
 );
 
+it.each(["live", "reserved"])(
+  "groups a dragged pane parked by a peer with a %s drop target",
+  async (target) => {
+    const mounted = mountLayout(true);
+    await Promise.resolve();
+    const ref = surfaceWorkspaceRef("dev", 2n);
+    const surface = surfaceAssignment("dev", 2n);
+    if (target === "live") mounted.arrive(2n);
+    // While dragging the terminal from 0, a peer replaces it with a
+    // surface. The original source marker is still present at drop time.
+    mounted.restore({ "0": ref });
+    mounted.move("old", "0", "0");
+    flush();
+    expect(mounted.layout().root).toMatchObject({ direction: "tabs" });
+    expect(mounted.refs()).toEqual({
+      "0": ref,
+      "1": terminalWorkspaceRef("dev", 1n),
+    });
+    if (target === "reserved") mounted.arrive(2n);
+    expect(mounted.assignments()).toEqual({ "0": surface, "1": "old" });
+  },
+);
+
+it("groups a dock drop with a command before its reservation begins", () => {
+  const mounted = mountLayout(true);
+  mounted.restore(
+    {},
+    {
+      name: "Command",
+      root: { type: "leaf", command: "top" },
+    },
+  );
+  expect(mounted.create).toHaveBeenCalledExactlyOnceWith("0", "top");
+  expect(mounted.group("old", "0")).toBe(true);
+  flush();
+  expect(mounted.assignments()).toEqual({ "0": null, "1": "old" });
+});
+
 it("keeps a view mounted when swapping with an unresolved pane", async () => {
   const mounted = mountLayout(true);
   await Promise.resolve();

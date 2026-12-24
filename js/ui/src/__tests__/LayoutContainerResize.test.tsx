@@ -21,6 +21,7 @@ vi.mock("@yas-run/solid", () => {
 let dispose: (() => void) | undefined;
 afterEach(() => {
   dispose?.();
+  vi.unstubAllGlobals();
   document.body.replaceChildren();
 });
 
@@ -28,11 +29,17 @@ describe.each(["horizontal", "vertical"] as const)(
   "%s divider dragging",
   (direction) => {
     it.each([
-      { weights: [1, 1], nested: false },
-      { weights: [1, 1, 1], nested: false },
-      { weights: [1, 2, 3, 4], nested: false },
-      { weights: [1, 2, 3], nested: true },
-    ])(
+      { weights: [1, 1], nested: null },
+      { weights: [1, 1, 1], nested: null },
+      { weights: [1, 2, 3, 4], nested: null },
+      {
+        weights: [1, 2, 3],
+        nested: direction === "horizontal" ? "vertical" : "horizontal",
+      },
+      { weights: [1, 2, 3], nested: "tabs" },
+      { weights: [1, 2, 3], nested: "stacking" },
+      { weights: [1, 2, 3], nested: "workspace" },
+    ] as const)(
       "tracks the pointer with $weights (nested: $nested)",
       ({ weights, nested }) => {
         const split: LayoutSplit = {
@@ -43,13 +50,28 @@ describe.each(["horizontal", "vertical"] as const)(
             weight,
           })),
         };
+        const floating = nested === "workspace";
+        if (floating)
+          vi.stubGlobal(
+            "ResizeObserver",
+            class {
+              observe() {}
+              disconnect() {}
+            },
+          );
         const root: LayoutNode = nested
           ? {
               type: "split",
-              direction: direction === "horizontal" ? "vertical" : "horizontal",
+              direction: nested,
               children: [
                 { node: { type: "leaf" }, weight: 1 },
-                { node: split, weight: 1 },
+                {
+                  node: split,
+                  weight: 1,
+                  rect: floating
+                    ? { x: 10, y: 10, width: 60, height: 60 }
+                    : undefined,
+                },
               ],
             }
           : split;
@@ -68,7 +90,10 @@ describe.each(["horizontal", "vertical"] as const)(
               fontSize={14}
               focusedSessionId={null}
               lruSessionIds={[]}
-              storedAssignments={{}}
+              storedFocusedPaneId={nested ? "1.0" : "0"}
+              storedAssignments={
+                nested ? { "1.0": terminalWorkspaceRef("dev", 1n) } : {}
+              }
               onFocusSession={() => {}}
             />
           ),

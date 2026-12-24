@@ -277,10 +277,11 @@ it.each([
 );
 
 it.each([
-  { parked: 1n, grouped: false },
-  { parked: 1n, grouped: true },
-  { parked: 2n, grouped: false },
-  { parked: "all", grouped: false },
+  { parked: 1n, grouped: null },
+  { parked: 1n, grouped: "tabs" },
+  { parked: 1n, grouped: "horizontal" },
+  { parked: 2n, grouped: null },
+  { parked: "all", grouped: null },
 ] as const)(
   "keeps a drag on frame 2 when a peer parks $parked (grouped: $grouped)",
   async ({ parked, grouped }) => {
@@ -302,10 +303,17 @@ it.each([
                     grouped && id === 2n
                       ? {
                           type: "split",
-                          direction: "tabs",
+                          direction: grouped,
                           children: [
                             { node: { type: "leaf" }, weight: 1 },
-                            { node: { type: "leaf" }, weight: 1 },
+                            {
+                              node: { type: "leaf" },
+                              weight:
+                                grouped === "horizontal" &&
+                                frames().length === 2
+                                  ? 2
+                                  : 1,
+                            },
                           ],
                         }
                       : { type: "leaf" },
@@ -377,6 +385,10 @@ it.each([
       const root = change.mock.calls[0][0]!.root;
       if (root.type !== "split") throw new Error("missing floating workspace");
       expect(root.children.map(({ rect }) => rect?.x)).toEqual([45.5, 60]);
+      if (grouped === "horizontal")
+        expect(root.children[0].node).toMatchObject({
+          children: [{ weight: 1 }, { weight: 2 }],
+        });
     }
   },
 );

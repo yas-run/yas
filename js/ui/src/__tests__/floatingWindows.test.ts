@@ -1,9 +1,9 @@
 import type { LayoutNode } from "@yas-run/core/layout";
 import { describe, expect, it } from "vitest";
 import type { YasSession, YasSurface } from "@yas-run/core";
+import { identifyLayoutChildren } from "../layout/childIdentity";
 import {
   floatingLayerStackingStyle,
-  floatingFrameNodes,
   newlyLaunchedSurface,
   floatingDropAppendsWindow,
   floatingPaneIds,
@@ -65,16 +65,17 @@ describe("floating window chrome", () => {
     } as LayoutNode;
     expect(root.type).toBe("split");
     if (root.type !== "split") return;
-    const before = floatingFrameNodes(root.children);
+    const before = identifyLayoutChildren([], root.children);
     const rebased = root.children.map((child, index) => ({
       ...child,
       rect: { x: index * 10, y: index * 10, width: 50, height: 50 },
     }));
 
-    const afterRebase = floatingFrameNodes(rebased);
-    expect(afterRebase[0]).toBe(before[0]);
-    expect(afterRebase[1]).toBe(before[1]);
-    expect(floatingFrameNodes(rebased.slice(1))).toEqual([before[1]]);
+    const afterRebase = identifyLayoutChildren(before, rebased);
+    expect(afterRebase[0].key).toBe(before[0].key);
+    expect(afterRebase[1].key).toBe(before[1].key);
+    const remaining = identifyLayoutChildren(afterRebase, rebased.slice(1));
+    expect(remaining[0].key).toBe(before[1].key);
   });
 
   it("drops duplicate restored owners before they can mount two windows", () => {

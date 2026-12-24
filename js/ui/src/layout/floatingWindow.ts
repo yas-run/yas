@@ -46,13 +46,6 @@ export const floatingLayerStackingStyle = {
   "z-index": 0,
 } as const;
 
-/** Stable keys for floating frames across rect-wrapper rewrites. */
-export function floatingFrameNodes(
-  children: readonly LayoutChild[],
-): LayoutNode[] {
-  return children.map((child) => child.node);
-}
-
 /** Match a launch against identities that did not exist before its request.
  * Surface CREATE and app-id metadata are separate events, so the baseline is
  * launch-time state rather than the immediately preceding UI snapshot. */

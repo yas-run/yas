@@ -113,7 +113,6 @@ import { registerPrefixAction } from "../keyPrefix";
 import type { SurfaceTouchMode, SurfaceZoomMode } from "../storage";
 import {
   floatingLayerStackingStyle,
-  floatingFrameNodes,
   floatingDropAppendsWindow,
   floatingPaneIds,
   floatingWindowTitle,
@@ -1245,6 +1244,9 @@ export function LayoutContainer(props: {
     // grouping, swapping and moving stable refs, even if the browser dropped
     // the source marker. Only explicit pane drags request a tab group.
     const source = owner?.pane === pane ? undefined : owner?.pane;
+    // If a peer parked the source mid-drag, this is now a parked-card
+    // drop. Keep the target in its group even if it took the old source id.
+    if (fromPaneId && !owner && openTabInPane(value, pane)) return;
     if (fromPaneId && source && paneOccupied(pane)) {
       const movement = moveViewIntoStack(root(), previous, source, pane);
       if (movement) {
@@ -1311,12 +1313,10 @@ export function LayoutContainer(props: {
     sourcePaneId: string,
     activate: boolean,
   ): boolean {
-    const previous = layoutState();
-    const sourceValue = previous.assignments[sourcePaneId] ?? null;
-    // A watched resource or measured terminal owns its slot before the
-    // live assignment arrives. A center drop must group with that slot.
-    if (!sourceValue && !reservations().pending.has(sourcePaneId)) return false;
-    if (paneOwner(value)) return false;
+    // Commands, measured terminals and watched resources own their slots
+    // before the live assignment arrives. Center drops must group with them.
+    if (!paneOccupied(sourcePaneId) || paneOwner(value)) return false;
+    const sourceValue = layoutState().assignments[sourcePaneId] ?? null;
     const inserted = insertTabAtPane(root(), sourcePaneId);
     if (!inserted) return false;
 
@@ -2936,6 +2936,7 @@ function PaneNode(props: {
             >
               <WorkspaceScene
                 split={split()}
+                childKeys={childKeys()}
                 assignments={props.assignments}
                 focusedPaneId={props.focusedPaneId}
                 visible={props.visible}
@@ -3041,12 +3042,13 @@ function PaneNode(props: {
                     "font-size": `${scale().sm}px`,
                   }}
                 >
-                  <For each={split().children}>
-                    {(child, index) => {
-                      const sourcePaneId = () => paneForChild(child, index());
+                  <For each={childKeys()}>
+                    {(_key, index) => {
+                      const child = () => split().children[index()];
+                      const sourcePaneId = () => paneForChild(child(), index());
                       const assignment = () =>
                         props.assignments[sourcePaneId()] ?? null;
-                      const label = () => tabLabel(child, index());
+                      const label = () => tabLabel(child(), index());
                       return (
                         <button
                           title={label()}
@@ -3112,8 +3114,8 @@ function PaneNode(props: {
                       without waiting for the user to focus its tab. Persistent
                       bodies also preserve in-frame navigation when switching
                       between tabs; inactive bodies are only hidden. */}
-                  <For each={split().children}>
-                    {(child, index) => {
+                  <For each={childKeys()}>
+                    {(_key, index) => {
                       const active = () => index() === activeTab();
                       return (
                         <div
@@ -3124,7 +3126,7 @@ function PaneNode(props: {
                           }}
                         >
                           <PaneNode
-                            node={child.node}
+                            node={split().children[index()].node}
                             assignments={props.assignments}
                             focusedPaneId={props.focusedPaneId}
                             visible={props.visible && active()}
@@ -3552,6 +3554,7 @@ function percentOf(pixels: number, total: number): number {
  */
 function WorkspaceScene(props: {
   split: LayoutSplit;
+  childKeys: readonly object[];
   assignments: Record<string, string | null>;
   focusedPaneId: string | null;
   visible: boolean;
@@ -3603,8 +3606,8 @@ function WorkspaceScene(props: {
     );
   };
   const isFrame = (child: LayoutChild) => child.rect != null;
-  const frameNodes = () =>
-    floatingFrameNodes(props.split.children.filter(isFrame));
+  const frameKeys = () =>
+    props.childKeys.filter((_, index) => isFrame(props.split.children[index]));
   const baseNode = () =>
     props.split.direction === "workspace"
       ? props.split.children.find((child) => child.rect == null)?.node
@@ -3616,10 +3619,10 @@ function WorkspaceScene(props: {
       : -1;
   };
   let layer!: HTMLDivElement;
-  // A peer can remove a sibling during pointer capture. Follow the retained
-  // frame node, and allow cancellation during scene disposal.
+  // A peer can remove a sibling or resize a nested split during pointer
+  // capture. Follow the frame key through both index and node changes.
   const [dragging, setDragging] = createSignal<{
-    node: LayoutNode;
+    key: object;
     rect: LayoutRect;
   } | null>(null, { ownedWrite: true });
   let previousLayerBox: DOMRect | null = null;
@@ -3665,7 +3668,7 @@ function WorkspaceScene(props: {
 
   const rectOf = (child: LayoutChild, index: number): LayoutRect => {
     const live = dragging();
-    if (live && live.node === child.node) return live.rect;
+    if (live && live.key === props.childKeys[index]) return live.rect;
     return clampRect(child.rect ?? cascadeRect(index));
   };
 
@@ -3677,7 +3680,7 @@ function WorkspaceScene(props: {
     mode: FloatingDragMode,
   ) => {
     if (event.button !== 0 && !(event.altKey && event.button === 2)) return;
-    const node = props.split.children[index].node;
+    const key = props.childKeys[index];
     const box = layer.getBoundingClientRect();
     const originX = event.clientX;
     const originY = event.clientY;
@@ -3694,14 +3697,14 @@ function WorkspaceScene(props: {
       const snapX = percentOf(12, box.width);
       const snapY = percentOf(12, box.height);
       const neighbors = props.split.children.flatMap((child, at) => {
-        if (child.node === node || !isFrame(child)) return [];
+        if (props.childKeys[at] === key || !isFrame(child)) return [];
         const occupied = floatingPaneIds(child.node, [...props.path, at]).some(
           (paneId) => props.assignments[paneId] != null,
         );
         return occupied ? [rectOf(child, at)] : [];
       });
       setDragging({
-        node,
+        key,
         rect: snapFloatingRect(next, mode, snapX, snapY, neighbors),
       });
     };
@@ -3709,10 +3712,9 @@ function WorkspaceScene(props: {
       const live = dragging();
       setDragging(null);
       if (!completed || !live) return;
-      const at = props.split.children.findIndex(
-        (child) => child.node === live.node && isFrame(child),
-      );
-      if (at >= 0) ctx.onRectChange(props.split, at, live.rect);
+      const at = props.childKeys.indexOf(live.key);
+      if (at >= 0 && isFrame(props.split.children[at]))
+        ctx.onRectChange(props.split, at, live.rect);
     };
     if (startDrag(event, move, done)) ctx.onRaisePane(paneIdAt(index));
   };
@@ -3817,17 +3819,14 @@ function WorkspaceScene(props: {
           );
         }}
       </Show>
-      {/* Key floating windows by the node inside each layout child. The child
-          wrapper is rewritten whenever its rect is rebased, so keying by the
-          wrapper remounts every terminal/surface once per viewport resize.
-          The node survives both rect changes and sibling removal, while still
-          disposing exactly the subtree that is actually removed. */}
-      <For each={frameNodes()}>
-        {(node) => {
-          const index = () =>
-            props.split.children.findIndex((child) => child.node === node);
+      {/* Keep pointer capture inside a frame when a divider drag rewrites
+          its split node and when a peer changes another frame. */}
+      <For each={frameKeys()}>
+        {(key) => {
+          const index = () => props.childKeys.indexOf(key);
           const child = () => props.split.children[index()];
-          const paneIds = () => floatingPaneIds(node, [...props.path, index()]);
+          const paneIds = () =>
+            floatingPaneIds(child().node, [...props.path, index()]);
           const paneId = () => ctx.preferredPane(paneIds());
           const assignment = () => props.assignments[paneId()] ?? null;
           // A reserved frame needs to mount before CREATE so we can
@@ -3983,7 +3982,7 @@ function WorkspaceScene(props: {
                 </div>
                 <div style={{ flex: 1, position: "relative", "min-height": 0 }}>
                   <PaneNode
-                    node={node}
+                    node={child().node}
                     assignments={props.assignments}
                     focusedPaneId={props.focusedPaneId}
                     visible={props.visible && !hidden()}
