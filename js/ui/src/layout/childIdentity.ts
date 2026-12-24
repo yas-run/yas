@@ -10,8 +10,7 @@ import type {
   LayoutSplit,
 } from "@yas-run/core/layout";
 
-/** Match mounted content by stable resource reference for watched trees,
- * or by live assignment for a local swap. */
+/** Match mounted content by stable resource reference for watched trees. */
 export function retainAssignedLeaves(
   previous: LayoutNode,
   previousRefs: Readonly<Record<string, string | null>>,

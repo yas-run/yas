@@ -202,6 +202,21 @@ export function splitPaneWithAssignment(
   );
 }
 
+/** Swap the two mounted panes without moving either container or frame. */
+export function swapPaneLeaves(
+  root: LayoutNode,
+  sourcePaneId: string,
+  targetPaneId: string,
+): LayoutNode {
+  const from = pathForPane(root, sourcePaneId);
+  const to = pathForPane(root, targetPaneId);
+  if (!from || !to) return root;
+  const source = nodeAtPath(root, from);
+  const target = nodeAtPath(root, to);
+  if (source?.type !== "leaf" || target?.type !== "leaf") return root;
+  return replaceAtPath(replaceAtPath(root, from, target), to, source);
+}
+
 /** Change the focused container's current child layout. */
 export function setPaneLayout(
   root: LayoutNode,

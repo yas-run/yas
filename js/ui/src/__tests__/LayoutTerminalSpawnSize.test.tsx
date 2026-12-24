@@ -1208,3 +1208,58 @@ it("releases a measured split when a peer replaces it with an empty launcher", a
   expect(reservation?.commit("new")).toBe(false);
   expect(mounted.assignments()).toEqual({ "0": null });
 });
+
+it.each(["empty", "measured", "command"])(
+  "moves a running command into a %s pane without launching it again",
+  async (target) => {
+    const running = { type: "leaf" as const, command: "top" };
+    const pending = {
+      type: "leaf" as const,
+      command: target === "command" ? "htop" : undefined,
+    };
+    const live = terminalWorkspaceRef("dev", 1n);
+    const mounted = mountLayout(true, {
+      layout: {
+        name: "Command",
+        root: {
+          type: "split",
+          direction: "horizontal",
+          children: [
+            { node: running, weight: 1 },
+            { node: pending, weight: 1 },
+          ],
+        },
+      },
+      refs: { "0": live },
+    });
+    // Before the initial compaction an empty pane can still receive a move.
+    const reservation =
+      target === "empty" ? null : await mounted.reserve()("1");
+    mounted.move("old", "1");
+    flush();
+    await Promise.resolve();
+    flush();
+    if (target === "empty") {
+      expect(mounted.create).not.toHaveBeenCalled();
+      expect(mounted.layout().root).toEqual(running);
+      expect(mounted.assignments()).toEqual({ "0": "old" });
+      return;
+    }
+    expect(mounted.layout().root).toEqual({
+      type: "split",
+      direction: "horizontal",
+      children: [
+        { node: pending, weight: 1 },
+        { node: running, weight: 1 },
+      ],
+    });
+    mounted.restore({ "1": live }, structuredClone(mounted.layout()));
+    expect(mounted.create.mock.calls).toEqual(
+      pending.command ? [["1", pending.command]] : [],
+    );
+    expect(mounted.resolved()).toBe(false);
+    expect(reservation?.commit("new")).toBe(true);
+    flush();
+    expect(mounted.assignments()).toEqual({ "0": "new", "1": "old" });
+  },
+);

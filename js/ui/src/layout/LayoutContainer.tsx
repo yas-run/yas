@@ -46,6 +46,7 @@ import {
   clampRect,
   LAYOUT_MAX_PANES,
   leafCount,
+  sameLayoutTree,
   withChild,
 } from "@yas-run/core/layout";
 import type { LayoutAssignments, WorkspaceLayout } from "./store";
@@ -152,6 +153,7 @@ import {
   paneParentLayout,
   setPaneLayout,
   splitPaneWithAssignment,
+  swapPaneLeaves,
   togglePaneSplit,
   type LayoutMutation,
   type TiledLayout,
@@ -1306,8 +1308,7 @@ export function LayoutContainer(props: {
     // If a peer parked the source mid-drag, this is now a parked-card
     // drop. Keep the target in its group even if it took the old source id.
     if (fromPaneId && !owner && openTabInPane(value, pane)) return;
-    const occupied = paneOccupied(pane);
-    if (fromPaneId && source && occupied) {
+    if (fromPaneId && source && paneOccupied(pane)) {
       const movement = moveViewIntoStack(root(), previous, source, pane);
       if (movement) {
         applyLayoutMutation(movement);
@@ -1327,7 +1328,7 @@ export function LayoutContainer(props: {
       }
       touchPendingRefs();
     }
-    const next = setLayoutState((prev) => {
+    setLayoutState((prev) => {
       const assignments = assignmentsAfterDrop(
         prev.assignments,
         value,
@@ -1337,17 +1338,13 @@ export function LayoutContainer(props: {
       );
       return assignments ? { ...prev, assignments } : prev;
     });
-    if (source && occupied) {
-      // A swap changes ownership without changing the saved tree. Keep
-      // both mounted views on their own leaves, as on a watched swap.
-      soloRoot = retainAssignedLeaves(
-        root(),
-        previous,
-        root(),
-        next.assignments,
-        pendingTerminalLeaves,
-      );
-      setRoot(soloRoot);
+    if (source) {
+      // Move pending launches and command settings with their owners.
+      // Leaving a command in the newly empty slot would start it again.
+      const current = root();
+      soloRoot = swapPaneLeaves(current, source, pane);
+      if (sameLayoutTree(current, soloRoot)) setRoot(soloRoot);
+      else updateRoot(soloRoot);
     }
     focusPane(pane);
   }
