@@ -205,7 +205,9 @@ When pane paths are unchanged, the browser and the store merge independent
 assignment edits against the same starting assignments. A conflicting move
 or swap keeps the local edit across all affected panes so each view has one
 owner. Commands and font settings follow the winning assignments, including
-when one client swaps two panes with identical settings.
+when one client swaps two panes with identical settings. If a peer moves a
+terminal without changing its settings, a pending font edit follows it
+through the move and any subsequent undo.
 The browser tracks which panes were edited locally, including while
 an edit waits for the save timer or an earlier write. A temporary peer
 swap or replacement cannot expand that set, even when a queued save starts

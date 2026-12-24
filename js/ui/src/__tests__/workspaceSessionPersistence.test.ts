@@ -526,35 +526,42 @@ describe("workspace semantic persistence", () => {
     expect(sequencer.receiveLayout(peer, local)).toEqual(expected);
   });
 
-  it("keeps a pending frame move when only its new occupant matches the peer", () => {
-    const baseline = frames(10, 30, 50);
-    const local = {
-      ...frames(20, 40, 50),
-      assignments: { ...baseline.assignments, "0": "x", "1": "y" },
-    };
-    // Both clients restored x in the first slot, at different positions.
-    // The second restore is still pending only on this client.
-    const peer = {
-      ...frames(70, 30, 50),
-      assignments: { ...baseline.assignments, "0": "x" },
-    };
-    const target = {
-      patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
-    };
-    const sequencer = new WorkspaceSessionPatchSequencer();
-    sequencer.reset(target, baseline);
-    expect(sequencer.receiveLayout(peer, local)).toBeNull();
+  it.each([false, true])(
+    "keeps a pending frame move when only its new occupant matches the peer (second restore %s)",
+    (another) => {
+      const baseline = frames(10, 30, 50);
+      const local = {
+        ...frames(20, another ? 40 : 30, 50),
+        assignments: {
+          ...baseline.assignments,
+          "0": "x",
+          ...(another ? { "1": "y" } : {}),
+        },
+      };
+      // Both clients restored x in the first slot, at different positions.
+      // Any second restore is still pending only on this client.
+      const peer = {
+        ...frames(70, 30, 50),
+        assignments: { ...baseline.assignments, "0": "x" },
+      };
+      const target = {
+        patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
+      };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      expect(sequencer.receiveLayout(peer, local)).toBeNull();
 
-    const latest = { ...peer, soloedPaneId: "2" };
-    const merged = sequencer.receiveLayout(latest, local)!;
-    expect(merged).toEqual({ ...local, soloedPaneId: "2" });
-    sequencer.submit(target, merged);
-    const [{ workspace }, base] = target.patch.mock.calls[0];
-    expect({
-      ...latest,
-      ...rebaseWorkspacePatch(base!, workspace!, latest),
-    }).toEqual(merged);
-  });
+      const latest = { ...peer, soloedPaneId: "2" };
+      const merged = sequencer.receiveLayout(latest, local)!;
+      expect(merged).toEqual({ ...local, soloedPaneId: "2" });
+      sequencer.submit(target, merged);
+      const [{ workspace }, base] = target.patch.mock.calls[0];
+      expect({
+        ...latest,
+        ...rebaseWorkspacePatch(base!, workspace!, latest),
+      }).toEqual(merged);
+    },
+  );
 
   it("keeps a third frame move while two clients tile different windows", () => {
     const target = { patch: vi.fn(async () => {}) };
@@ -686,6 +693,49 @@ describe("workspace semantic persistence", () => {
         ...rebaseWorkspacePatch(base!, workspace!, peer),
       }).toEqual(expected);
       expect(sequencer.receiveLayout(peer, local)).toEqual(expected);
+    },
+  );
+
+  it.each([
+    ["font", "row"],
+    ["swap", "row"],
+    ["font", "floating"],
+    ["swap", "floating"],
+  ])(
+    "keeps a terminal's font through a peer's %s edit and undo (%s)",
+    (operation, mode) => {
+      function scene(swapped: boolean, fontSize: number) {
+        const workspace = mode === "row" ? row(1, 1) : frames(10, 30);
+        const root = workspace.layout!.root;
+        if (root.type !== "split") throw new Error("expected a row");
+        root.children[swapped ? 1 : 0].node = { type: "leaf", fontSize };
+        workspace.assignments = swapped
+          ? { "0": "b", "1": "a" }
+          : { "0": "a", "1": "b" };
+        return workspace;
+      }
+      const baseline = scene(false, 14);
+      const swapped = scene(true, 14);
+      const resized = scene(false, 18);
+      const local = operation === "font" ? swapped : resized;
+      const peer = operation === "font" ? resized : swapped;
+      const target = {
+        patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
+      };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      sequencer.submit(target, local);
+      const [{ workspace }, base] = target.patch.mock.calls[0];
+      expect({
+        ...peer,
+        ...rebaseWorkspacePatch(base!, workspace!, peer),
+      }).toEqual(scene(true, 18));
+      expect(sequencer.receiveLayout(peer, local)).toEqual(scene(true, 18));
+      // The peer can undo its edit before this client saves.
+      sequencer.reset(target, baseline);
+      const merged = sequencer.receiveLayout(peer, local)!;
+      expect(merged).toEqual(scene(true, 18));
+      expect(sequencer.receiveLayout(baseline, merged)).toEqual(local);
     },
   );
 

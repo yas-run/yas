@@ -72,6 +72,20 @@ function frameLayer(layout: LayoutPatch["layout"]) {
     return { root, tiled: root.children.findIndex((child) => !child.rect) };
 }
 
+// Divider drags don't need the occupants. Font and command changes do,
+// since a peer can move the edited terminal without changing pane paths.
+function paneSettingsChanged(before: LayoutNode, after: LayoutNode): boolean {
+  if (before === after) return false;
+  if (before.type === "leaf" || after.type === "leaf")
+    return !sameLayoutTree(before, after);
+  return (
+    before.children.length !== after.children.length ||
+    before.children.some((child, i) =>
+      paneSettingsChanged(child.node, after.children[i].node),
+    )
+  );
+}
+
 /** A structural edit replaces all paths together. Other edits carry just
  * the starting values needed to reapply them to the latest workspace. */
 function prepareLayoutPatch(
@@ -117,10 +131,12 @@ function prepareLayoutPatch(
           : committed.assignments;
     } else if (
       edit.layout &&
-      (frameLayer(edit.layout) || frameLayer(committed.layout))
+      (frameLayer(edit.layout) ||
+        frameLayer(committed.layout) ||
+        (committed.layout &&
+          paneSettingsChanged(committed.layout.root, edit.layout.root)))
     ) {
-      // When entering or leaving floating mode, a peer can swap the panes
-      // even if this client only changes their frames.
+      // When entering or leaving floating mode a peer can also swap panes.
       base.assignments = committed.assignments;
     }
   }
@@ -291,10 +307,15 @@ function rebaseLayoutEdit(
       edits.layout.root,
       remote.layout.root,
     );
-    nextBase.layout = recoverBase(
-      { layout: { ...original.layout, root } },
-      { layout: rebased.layout },
-    ).layout;
+    // Undo settings on the terminal they followed, even if a peer moved
+    // it. Keep the recovered owners of frames that already changed hands.
+    const before: LayoutPatch = { layout: { ...original.layout, root } };
+    const merged: LayoutPatch = { layout: rebased.layout };
+    if (original.assignments) {
+      before.assignments = nextBase.assignments ?? original.assignments;
+      merged.assignments = rebased.assignments ?? remote.assignments;
+    }
+    nextBase.layout = recoverBase(before, merged).layout;
   }
   return {
     rebased,
