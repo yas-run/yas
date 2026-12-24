@@ -144,10 +144,12 @@ pending local edits. When a split or collapse changes pane paths, the browser
 sends the tree, assignments and solo selection together. A partial edit
 such as a resize applies only while its original pane paths still exist.
 The store checks this on every CAS attempt so unrelated edits such as
-panel toggles can still commit. Resizes
-of separate splits and moves of different floating frames merge independently.
-Changing a split to tabs discards a pending resize of that split while
-preserving resizes inside its children.
+panel toggles can still commit. Resizes of separate splits and moves of
+different floating frames merge independently. In a single row or column,
+two divider drags merge when they affect separate pairs of panes. If the
+pairs overlap, the local drag wins on both sides of the divider. Changing
+a split to tabs discards a pending resize of that split while preserving
+resizes inside its children.
 
 When pane paths are unchanged, the browser and the store merge independent
 assignment edits against the same starting assignments. A conflicting move

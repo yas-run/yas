@@ -56,6 +56,28 @@ test("devices attached to one workspace share live pane changes", async ({
 
     await split(page, peer);
 
+    // Share the divider position while the two devices focus opposite panes.
+    await visibleTerminals(peer).first().click({ force: true });
+    await visibleTerminals(page).last().click({ force: true });
+    await paneCommand(page, "Alt+ArrowLeft");
+    for (const client of [page, peer]) {
+      await expect
+        .poll(() =>
+          client
+            .locator("[data-yas-pane-id]")
+            .evaluateAll(
+              ([left, right]) =>
+                left.getBoundingClientRect().width /
+                right.getBoundingClientRect().width,
+            ),
+        )
+        .toBeLessThan(0.9);
+    }
+    await expect(peer.locator("[data-yas-pane-focused]")).toHaveAttribute(
+      "data-yas-pane-id",
+      "0",
+    );
+
     await paneCommand(page, "z");
     await expect(visibleTerminals(page)).toHaveCount(1);
     await expect(visibleTerminals(peer)).toHaveCount(1);

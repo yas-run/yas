@@ -1284,6 +1284,40 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
+  it.each([
+    { peer: [1, 1, 1, 0.75, 1.25], expected: [1.5, 0.5, 1, 0.75, 1.25] },
+    { peer: [1, 0.75, 1.25, 1, 1], expected: [1.5, 0.5, 1, 1, 1] },
+    { peer: [1, 0.5, 1.5, 0.75, 1.25], expected: [1.5, 0.5, 1, 0.75, 1.25] },
+    { peer: [1.5, 0.5, 0.75, 1.25, 1], expected: [1.5, 0.5, 0.75, 1.25, 1] },
+  ])(
+    "merges independent divider drags without splitting an overlapping pair ($peer)",
+    async ({ peer, expected }) => {
+      const row = (weights: number[]) => ({
+        name: "Row",
+        root: {
+          type: "split" as const,
+          direction: "horizontal" as const,
+          children: weights.map((weight) => ({
+            node: { type: "leaf" as const },
+            weight,
+          })),
+        },
+      });
+      const backend = new FakeKvBackend();
+      const store = new WorkspaceSessionStore(backend.client());
+      await store.start();
+      const initial = workspace(row([1, 1, 1, 1, 1]));
+      const created = await store.create({ id: id(1), workspace: initial });
+      await store.update(created.id, { workspace: { layout: row(peer) } });
+      const updated = await store.update(
+        created.id,
+        { workspace: { layout: row([1.5, 0.5, 1, 1, 1]) } },
+        { layout: initial.layout },
+      );
+      expect(updated.workspace.layout).toEqual(row(expected));
+    },
+  );
+
   it("does not revive a split resized before a peer converted it to tabs", async () => {
     const backend = new FakeKvBackend();
     const store = new WorkspaceSessionStore(backend.client());

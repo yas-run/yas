@@ -195,7 +195,7 @@ it.each([
   },
 );
 
-function mountSplit(restoring: boolean) {
+function mountSplit(restoring: boolean, startEmpty = false) {
   const resize = (weight: number): WorkspaceLayout => ({
     name: "Split",
     root: {
@@ -212,12 +212,13 @@ function mountSplit(restoring: boolean) {
   });
   const record = {
     ...initial,
-    workspace: { ...initial.workspace, layout: resize(1) },
+    workspace: { ...initial.workspace, layout: startEmpty ? null : resize(1) },
   };
+  const [current, publish] = createSignal(record);
   const patch = vi.fn(async (_patch: WorkspaceSessionPatch) => {});
   const binding: WorkspaceSessionBinding = {
     id: record.id,
-    current: () => record,
+    current,
     restoring: () => restoring,
     finishRestoring: () => {},
     patch,
@@ -234,8 +235,40 @@ function mountSplit(restoring: boolean) {
     ),
     document.body,
   );
-  return { resize, record, patch };
+  return { resize, record, patch, publish };
 }
+
+it("keeps a peer's first floating window when the local launcher has not been saved", async () => {
+  const { record, publish, patch } = mountSplit(false, true);
+  const layout: WorkspaceLayout = {
+    name: "Floating",
+    root: {
+      type: "split",
+      direction: "workspace",
+      children: [
+        {
+          node: { type: "leaf" },
+          weight: 1,
+          rect: { x: 10, y: 10, width: 60, height: 60 },
+        },
+      ],
+    },
+  };
+  publish({
+    ...record,
+    workspace: {
+      ...record.workspace,
+      layout,
+      assignments: { "0": tabWorkspaceRef("dev", tabId("manage:")) },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(state.layoutProps!.layout).toEqual(layout);
+  for (const [edit] of patch.mock.calls) {
+    expect(edit.workspace).not.toHaveProperty("layout");
+    expect(edit.workspace).not.toHaveProperty("assignments");
+  }
+});
 
 it("does not drain a partial layout on detach during restoration", async () => {
   const { patch } = mountSplit(true);

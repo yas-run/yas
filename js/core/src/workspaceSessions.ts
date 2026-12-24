@@ -533,6 +533,41 @@ function assignments(value: unknown): Record<string, string> {
   return out;
 }
 
+/** A divider transfers weight between adjacent children. Its two sides
+ * must win or lose together. A peer can send several drags in one update:
+ * at an unchanged boundary the next drag is independent. */
+function rebaseWeights(
+  base: LayoutSplit,
+  local: LayoutSplit,
+  remote: LayoutSplit,
+): number[] {
+  if (local.direction !== remote.direction) {
+    const winner = local.direction === base.direction ? remote : local;
+    return winner.children.map((child) => child.weight);
+  }
+  const weights = local.children.map((child) => child.weight);
+  for (let i = 0; i < weights.length; ) {
+    const start = i;
+    let before = 0;
+    let after = 0;
+    let conflict = false;
+    do {
+      before += base.children[i].weight;
+      after += remote.children[i].weight;
+      if (weights[i] !== base.children[i].weight) conflict = true;
+      i++;
+    } while (
+      i < weights.length &&
+      Math.abs(before - after) > Number.EPSILON * Math.max(before, after) &&
+      base.children[i].weight !== remote.children[i].weight
+    );
+    if (!conflict) {
+      for (let j = start; j < i; j++) weights[j] = remote.children[j].weight;
+    }
+  }
+  return weights;
+}
+
 /** Resize only the original split or frame. A peer can change a container's
  * direction or switch a pane to floating without changing any pane paths. */
 function rebaseLayoutNode(
@@ -553,12 +588,7 @@ function rebaseLayoutNode(
   // Changing a tiled container's direction invalidates a resize of that
   // split only. Its children can still have independent edits.
   const changedDirection = local.direction !== base.direction;
-  const useLocalWeights =
-    local.direction !== remote.direction
-      ? changedDirection
-      : local.children.some(
-          (child, i) => child.weight !== base.children[i].weight,
-        );
+  const weights = rebaseWeights(base, local, remote);
   return {
     ...remote,
     direction: changedDirection ? local.direction : remote.direction,
@@ -567,9 +597,9 @@ function rebaseLayoutNode(
       const edited = local.children[i];
       const next = {
         ...child,
+        weight: weights[i],
         node: rebaseLayoutNode(before.node, edited.node, child.node),
       };
-      if (useLocalWeights) next.weight = edited.weight;
       if (before.label !== edited.label) next.label = edited.label;
       if (!sameLayoutRect(before.rect, edited.rect)) next.rect = edited.rect;
       return next;
@@ -652,6 +682,17 @@ export function rebaseWorkspacePatch(
     delete workspace.layout;
     delete workspace.assignments;
     delete workspace.soloedPaneId;
+  }
+  // On first attach the UI materializes an unconfigured workspace as one
+  // plain leaf. That initialization must not tile a peer's first floating
+  // window, which has the very same pane path ("0").
+  if (
+    base.layout === null &&
+    current.layout &&
+    workspace.layout &&
+    sameLayoutTree(workspace.layout.root, { type: "leaf" })
+  ) {
+    delete workspace.layout;
   }
   if (
     base.layout &&
