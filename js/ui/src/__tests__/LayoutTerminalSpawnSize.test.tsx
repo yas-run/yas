@@ -106,6 +106,8 @@ function mountLayout(
   let resolved = false;
   let reserve: ReserveTerminalPane | undefined;
   let open!: (value: string, paneId: string) => boolean;
+  let group!: (value: string, paneId: string) => boolean;
+  let move!: (value: string, paneId: string, from?: string) => void;
   let split!: (value: string, paneId: string) => void;
   let addFloating!: (value: string) => boolean;
   let addManaged!: (value: string) => boolean;
@@ -147,6 +149,12 @@ function mountLayout(
         onOpenInContainer={(fn) => {
           open = fn;
         }}
+        onOpenTabInPane={(fn) => {
+          group = fn;
+        }}
+        onMoveToPane={(fn) => {
+          move = fn;
+        }}
         onSplitPane={(fn) => {
           split = fn;
         }}
@@ -177,6 +185,9 @@ function mountLayout(
       flush();
     },
     create,
+    layout,
+    group,
+    move,
     open,
     split,
     addFloating,
@@ -301,6 +312,49 @@ it("keeps a peer's assignment when the split falls back after CREATE", async () 
   mounted.split("new", "0");
   flush();
   expect(mounted.assignments()).toEqual({ "0": "old", "1": "new" });
+});
+
+it("keeps a peer's floating placement when the measured command pane survives CREATE", async () => {
+  snapshot.sessions.push({
+    id: "new",
+    connectionId: "dev",
+    state: "running",
+    ptyId: 2n,
+  });
+  const command = { type: "leaf" as const, command: "top" };
+  const mounted = mountLayout(false, {
+    layout: { name: "Command", root: command },
+    refs: {},
+  });
+  expect(mounted.create).toHaveBeenCalledExactlyOnceWith("0", "top");
+  const reservation = await mounted.reserve()("0");
+  const ref = terminalWorkspaceRef("dev", 2n);
+  const rect = { x: 10, y: 10, width: 40, height: 50 };
+  mounted.restore(
+    { "1": ref },
+    {
+      name: "Command",
+      root: {
+        type: "split",
+        direction: "workspace",
+        children: [
+          { node: { ...command }, weight: 1 },
+          { node: { type: "leaf" }, weight: 1, rect },
+        ],
+      },
+    },
+  );
+  expect(mounted.resolved()).toBe(false);
+  expect(mounted.assignments()).toEqual({ "0": null, "1": "new" });
+  expect(reservation?.commit("new")).toBe(true);
+  flush();
+  expect(mounted.resolved()).toBe(true);
+  expect(mounted.assignments()).toEqual({ "0": "new" });
+  expect(mounted.refs()).toEqual({ "0": ref });
+  expect(mounted.layout().root).toMatchObject({
+    direction: "workspace",
+    children: [{ rect }],
+  });
 });
 
 it.each(["resize", "collapse", "reorder"])(
@@ -436,6 +490,71 @@ it.each(["create", "open", "managed window"])(
     });
   },
 );
+
+it.each(["dock", "pane"])(
+  "groups a %s drop with a watched pane before its surface arrives",
+  async (source) => {
+    const mounted = mountLayout(true);
+    await Promise.resolve();
+    const first = surfaceWorkspaceRef("dev", 2n);
+    const second = terminalWorkspaceRef("dev", 1n);
+    mounted.restore({ "0": first });
+    if (source === "pane") {
+      mounted.open("old", "0");
+      flush();
+      mounted.move("old", "0", "1");
+    } else {
+      expect(mounted.group("old", "0")).toBe(true);
+    }
+    flush();
+    expect(mounted.layout().root).toMatchObject({ direction: "tabs" });
+    expect(mounted.refs()).toEqual({ "0": first, "1": second });
+    expect(mounted.assignments()).toEqual({ "0": null, "1": "old" });
+    mounted.arrive(2n);
+    expect(mounted.assignments()).toEqual({
+      "0": surfaceAssignment("dev", 2n),
+      "1": "old",
+    });
+  },
+);
+
+it("keeps a view mounted when swapping with an unresolved pane", async () => {
+  const mounted = mountLayout(true);
+  await Promise.resolve();
+  const surface = surfaceWorkspaceRef("dev", 2n);
+  mounted.restore({ "0": surface });
+  mounted.open("old", "0");
+  flush();
+  const original = document.querySelector('[data-yas-pane-id="1"]');
+  mounted.move("old", "0");
+  flush();
+  expect(document.querySelector('[data-yas-pane-id="0"]')).toBe(original);
+  expect(mounted.refs()).toEqual({
+    "0": terminalWorkspaceRef("dev", 1n),
+    "1": surface,
+  });
+  mounted.arrive(2n);
+  expect(mounted.assignments()).toEqual({
+    "0": "old",
+    "1": surfaceAssignment("dev", 2n),
+  });
+});
+
+it("preserves a terminal destination when a dock item becomes a tab", async () => {
+  const mounted = mountLayout(true);
+  const reservation = await mounted.reserve()("0");
+  mounted.arrive(2n);
+  const surface = surfaceAssignment("dev", 2n);
+  expect(mounted.group(surface, "1")).toBe(true);
+  flush();
+  expect(reservation?.commit("new")).toBe(true);
+  flush();
+  expect(mounted.assignments()).toEqual({
+    "0": "old",
+    "1.0": "new",
+    "1.1": surface,
+  });
+});
 
 it("reserves separate destinations for concurrent terminal creates", async () => {
   const mounted = mountLayout(false);

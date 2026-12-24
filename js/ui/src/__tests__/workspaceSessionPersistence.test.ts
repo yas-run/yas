@@ -509,6 +509,42 @@ describe("workspace semantic persistence", () => {
     },
   );
 
+  it("releases a matched assignment while a peer swap still conflicts elsewhere", () => {
+    const baseline = {
+      ...row(1, 1, 1),
+      assignments: { "0": "a", "1": "b", "2": "c" },
+    };
+    const local = {
+      ...baseline,
+      assignments: { "0": "x", "1": "b", "2": "y" },
+    };
+    const swapped = {
+      ...baseline,
+      assignments: { "0": "b", "1": "a", "2": "y" },
+    };
+    const target = { patch: vi.fn(async () => {}) };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+    expect(sequencer.receiveLayout(swapped, local)).toBeNull();
+
+    // Both clients chose y. The peer can now replace it without the
+    // pending replacement of a in pane 0 writing y back over that change.
+    const peer = {
+      ...baseline,
+      assignments: { ...swapped.assignments, "2": "z" },
+    };
+    const merged = sequencer.receiveLayout(peer, local)!;
+    expect(merged?.assignments).toEqual({ ...local.assignments, "2": "z" });
+    sequencer.submit(target, merged);
+    expect(target.patch).toHaveBeenCalledExactlyOnceWith(
+      { workspace: { assignments: merged.assignments } },
+      {
+        layout: baseline.layout,
+        assignments: { ...baseline.assignments, "2": "z" },
+      },
+    );
+  });
+
   it("keeps a peer swap out of the write when another local pane changes", () => {
     const baseline = state();
     const local = {

@@ -314,6 +314,16 @@ async function mountSurfacePair(soloedPaneId: string | null = null) {
   select({ ...session, current });
   await vi.advanceTimersByTimeAsync(300);
   expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 9n]);
+  if (soloedPaneId) {
+    for (const [edit] of vi.mocked(session.patch).mock.calls) {
+      expect(edit.workspace).not.toHaveProperty("soloedPaneId");
+    }
+    expect(
+      document
+        .querySelector("[data-yas-pane-focused]")
+        ?.getAttribute("data-yas-pane-id"),
+    ).toBe(soloedPaneId);
+  }
   vi.mocked(session.patch).mockClear();
 
   function swap() {
@@ -614,3 +624,57 @@ it("parks a dragged surface when a peer swaps the panes before the drop", async 
   expect(windowIds("[data-yas-preview-assignment]")).toEqual([7n]);
   expect(session.patch).toHaveBeenCalledOnce();
 });
+
+it.each(["together", "separately"])(
+  "keeps every pane when new surfaces arrive %s in the middle of a row",
+  async (order) => {
+    const { arrive, session } = await mountSurfacePair();
+    arrive(11n);
+    if (order === "separately") flush();
+    arrive(13n);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 11n, 13n, 9n]);
+    expect(windowIds("[data-yas-pane-focused]")).toEqual([13n]);
+    expect(session.patch).toHaveBeenCalledOnce();
+    expect(
+      vi.mocked(session.patch).mock.calls[0][0].workspace?.assignments,
+    ).toEqual({
+      "0": surfaceWorkspaceRef("dev", 7n),
+      "1": surfaceWorkspaceRef("dev", 11n),
+      "2": surfaceWorkspaceRef("dev", 13n),
+      "3": surfaceWorkspaceRef("dev", 9n),
+    });
+  },
+);
+
+it.each(["1", "0", null])(
+  "retains a peer's solo (%s) when it parks two new surfaces in separate updates",
+  async (soloedPaneId) => {
+    const { arrive, session, current, publish } = await mountSurfacePair("1");
+    arrive(11n);
+    flush();
+    arrive(13n);
+    flush();
+    for (const id of [11n, 13n]) {
+      publish({
+        ...current(),
+        workspace: {
+          ...current().workspace,
+          soloedPaneId,
+          parkedPlacements: {
+            ...current().workspace.parkedPlacements,
+            [surfaceWorkspaceRef("dev", id)]: { mode: "tiled" },
+          },
+        },
+      });
+      flush();
+    }
+    await vi.advanceTimersByTimeAsync(300);
+    expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 9n]);
+    if (soloedPaneId)
+      expect(windowIds("[data-yas-pane-focused]")).toEqual([
+        soloedPaneId === "1" ? 9n : 7n,
+      ]);
+    expect(session.patch).not.toHaveBeenCalled();
+  },
+);

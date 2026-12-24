@@ -102,31 +102,17 @@ function prepareLayoutPatch(
   return base;
 }
 
-// A peer swap can displace an occupant we never edited. Diffing against
-// the swap would claim that pane in our next write. Undo only the local
-// edits in the merged map to recover the base, including unrelated changes
-// from the peer, while this edit waits for the timer or an earlier write.
-function displacedAssignmentBase(
+function hasDisplacedAssignment(
   before: Assignments,
   edit: Assignments,
   remote: Assignments,
   merged: Assignments,
-): Assignments | undefined {
+): boolean {
   const displaced = (id: string) =>
     before[id] === edit[id] && remote[id] !== merged[id];
-  if (
-    !Object.keys(remote).some(displaced) &&
-    !Object.keys(merged).some(displaced)
-  )
-    return;
-  const base = { ...merged };
-  for (const id of Object.keys(edit)) {
-    if (before[id] === undefined) delete base[id];
-  }
-  for (const id of Object.keys(before)) {
-    if (before[id] !== edit[id]) base[id] = before[id];
-  }
-  return base;
+  return (
+    Object.keys(remote).some(displaced) || Object.keys(merged).some(displaced)
+  );
 }
 
 function rebaseLayout(
@@ -167,6 +153,8 @@ function rebaseLayoutEdit(
     !remote.assignments["0"]
   )
     nextBase.autoFill = rebased.assignments?.["0"];
+  const before: LayoutPatch = {};
+  const merged: LayoutPatch = {};
   if (
     original.layout &&
     edits.layout &&
@@ -176,27 +164,39 @@ function rebaseLayoutEdit(
     original.layout !== remote.layout &&
     !sameLayoutTree(rebased.layout.root, remote.layout.root)
   ) {
-    // Replay the outstanding edits on their original layout, excluding
-    // dividers the peer has already matched. Undo only those edits in
-    // the merged layout to avoid claiming a displaced neighboring pane.
-    const outstanding = rebaseWorkspacePatch(
-      { layout: remote.layout },
-      { layout: rebased.layout },
-      { ...remote, layout: original.layout },
-    );
-    nextBase.layout = rebaseWorkspacePatch(
-      { layout: outstanding.layout },
-      { layout: original.layout },
-      { ...remote, layout: rebased.layout },
-    ).layout;
+    before.layout = original.layout;
+    merged.layout = rebased.layout;
   }
-  if (original.assignments && edits.assignments && rebased.assignments)
-    nextBase.assignments = displacedAssignmentBase(
+  if (
+    original.assignments &&
+    edits.assignments &&
+    rebased.assignments &&
+    hasDisplacedAssignment(
       original.assignments,
       edits.assignments,
       remote.assignments,
       rebased.assignments,
-    );
+    )
+  ) {
+    before.assignments = original.assignments;
+    merged.assignments = rebased.assignments;
+  }
+  if (before.layout || before.assignments) {
+    // Replay only edits the peer hasn't matched on the original panes.
+    // Undo them in the merged layout to recover the base for the next
+    // write. This keeps displaced panes out of the edit, while releasing
+    // independent assignments and dividers that already match.
+    const outstanding = rebaseWorkspacePatch(remote, merged, {
+      ...remote,
+      ...before,
+    });
+    const restored = rebaseWorkspacePatch(outstanding, before, {
+      ...remote,
+      ...merged,
+    });
+    if (before.layout) nextBase.layout = restored.layout;
+    if (before.assignments) nextBase.assignments = restored.assignments;
+  }
   return {
     rebased,
     displaced:
@@ -341,12 +341,14 @@ export class WorkspaceSessionPatchSequencer {
   stage(
     target: WorkspaceSessionPatchTarget,
     stored: WorkspaceSessionWorkspace,
-    workspace: WorkspaceSessionWorkspace,
+    workspace: WorkspaceSessionWorkspace | null,
   ): void {
     if (this.disposed) return;
     if (this.target !== target) this.reset(target, stored);
-    if (!this.inFlight) this.committed = stored;
-    this.setDesired(workspace);
+    // receiveLayout advances the shared fields. Panels still reflect the
+    // original attachment, so diffing them against a newer watch snapshot
+    // would overwrite a peer toggle when hydration finishes.
+    this.setDesired(workspace ?? this.committed ?? stored);
   }
 
   submit(

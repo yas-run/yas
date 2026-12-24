@@ -15,9 +15,8 @@ export function moveViewIntoStack(
   const sourceLeaf = enumeratePanes(root).find(
     ({ id }) => id === sourcePaneId,
   )?.leaf;
-  if (!sourceLeaf || !assignments[sourcePaneId] || !assignments[targetPaneId]) {
-    return null;
-  }
+  // A reserved target has a leaf but no live assignment yet.
+  if (!sourceLeaf || !assignments[sourcePaneId]) return null;
   // Insertion wraps only the target or appends to its group, so the
   // original source path remains valid. Reuse its leaf, including its
   // settings and mounted content, before collapsing the original branch.

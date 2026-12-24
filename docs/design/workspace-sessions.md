@@ -143,8 +143,10 @@ automatically by one browser cannot replace a pane the other has filled
 or reopen a terminal it has parked. This holds even when the launcher and
 its first assignment arrive in separate watch updates.
 
-The browser updates its saved baseline when changes arrive and keeps any
-pending local edits. When a split or collapse changes pane paths, the browser
+The browser updates its layout baseline when changes arrive and keeps any
+pending local edits. Panel settings are loaded on attach. A layout update
+during restore cannot turn a peer's panel toggle into a local edit.
+When a split or collapse changes pane paths, the browser
 sends the tree, assignments and solo selection together. A partial edit
 such as a resize applies only while its original pane paths still exist.
 The store checks this on every CAS attempt so unrelated edits such as
@@ -162,7 +164,9 @@ assignment edits against the same starting assignments. A conflicting move
 or swap keeps the local edit across all affected panes so each view has one
 owner. The browser tracks which panes were edited locally, including while
 an edit waits for the save timer or an earlier write. This keeps a temporary
-peer swap from expanding the set of panes being edited. If a save fails,
+peer swap from expanding the set of panes being edited. Once the peer
+matches an independent assignment or divider position, later peer changes
+to it take effect even if another edit is still pending. If a save fails,
 the next write still includes only the original edits and any later local
 changes. Parked placements merge by resource reference, so restoring one
 window keeps the saved frame of a window parked by a peer.
@@ -176,7 +180,8 @@ can arrive after its deletion.
 
 A terminal, surface or editor tab can reach the workspace watch before its
 own catalogue or registry. The receiving browser reserves that pane while
-allowing other panes to open and close. A missing tab keeps its pane until
+allowing other panes to open and close. A center drop on a reserved pane
+groups the new view with the pending one. A missing tab keeps its pane until
 the registry entry arrives or the pane is reassigned or removed. A pending
 lookup follows the tab as it moves. Once the registry watch supplies the
 tab, the browser can save edits without waiting for that lookup. Resolving

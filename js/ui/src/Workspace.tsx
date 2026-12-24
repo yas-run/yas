@@ -4141,8 +4141,10 @@ function WorkspaceScreen(props: {
   /** Add a compositor toplevel without evicting an existing window. */
   function showAsManagedWindow(assignment: string): boolean {
     pendingManagedWindowPlacements.add(assignment);
-    const layout = activeLayout();
-    if (!layout) return true;
+    // A watched tree clears aliases until its panes and focus are remapped.
+    // Wait for that handoff before choosing where to insert a sibling.
+    if (!activeLayout() || (layoutRevision() > 0 && !layoutAssignments()))
+      return true;
     const shown = paneShowing(assignment);
     if (shown) {
       pendingManagedWindowPlacements.delete(assignment);
@@ -4363,18 +4365,16 @@ function WorkspaceScreen(props: {
             explicitlyRestored: restored,
           })
         ) {
+          const ref = surfaceWorkspaceRefForId(
+            surface.connectionId,
+            surface.surfaceId,
+          );
+          // LayoutContainer owns stable assignments, including on the first
+          // catalogue and after a reboot. Opening them again would switch
+          // focus and clear a saved solo while their aliases are resolving.
+          if (Object.values(untrack(unresolvedLayoutAssignments)).includes(ref))
+            continue;
           if (props.workspaceSession && !restored) {
-            const ref = surfaceWorkspaceRefForId(
-              surface.connectionId,
-              surface.surfaceId,
-            );
-            // A restarted compositor can repopulate an assigned pane before
-            // the old catalogue disappears. Its leaf was never inserted by
-            // us, so unwinding it would drop the peer's next layout edit.
-            if (
-              Object.values(untrack(unresolvedLayoutAssignments)).includes(ref)
-            )
-              continue;
             unpublishedSurfaceArrivals.set(ref, {
               focus: untrack(focusedAssignment),
               soloedPaneId: untrack(layoutSoloedPaneId),
@@ -4420,6 +4420,8 @@ function WorkspaceScreen(props: {
       }
       if (!liveTopLevels.has(assignment)) continue;
       showAsManagedWindow(assignment);
+      // The next split needs the first one's new pane paths and focus.
+      if (pendingManagedWindowPlacements.has(assignment)) break;
     }
   });
 
@@ -5318,11 +5320,18 @@ function WorkspaceScreen(props: {
     () => props.workspaceSession?.current().workspace,
     (stored, previous) => {
       if (!stored) return;
+      const current = untrack(currentStoredWorkspace);
       const local = untrack(() =>
-        beforeSurfacePlacements(currentStoredWorkspace(), stored, previous),
+        beforeSurfacePlacements(current, stored, previous),
       );
       const next = workspacePatchSequencer.receiveLayout(stored, local);
       if (!next) return;
+      if (local !== current) {
+        // Unplaced arrivals will split the merged layout again. If another
+        // watch parks them, undo that split against the merged solo choice.
+        for (const prior of unpublishedSurfaceArrivals.values())
+          prior.soloedPaneId = next.soloedPaneId ?? null;
+      }
       // Use the same baseline as the merge, so undoing an automatic
       // placement cannot make an earlier boot's frame look newly parked.
       for (const ref of changedPlacements(next, local))
@@ -5394,7 +5403,7 @@ function WorkspaceScreen(props: {
         workspacePatchSequencer.stage(
           binding,
           previous,
-          resolved ? next : previous,
+          resolved ? next : null,
         );
         return;
       }

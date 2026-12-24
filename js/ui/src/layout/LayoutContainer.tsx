@@ -187,7 +187,8 @@ function resolveLeafFontSize(leaf: LayoutLeaf, baseFontSize: number): number {
 export interface TerminalPaneReservation {
   rows: number;
   cols: number;
-  /** Fill the measured pane. False means the layout changed meanwhile. */
+  /** Fill the measured pane or focus an existing placement. Return false
+   * when the destination is no longer available and the caller must retry. */
   commit: (assignment: string) => boolean;
   /** Remove a newly inserted pane, or release an existing empty pane. */
   cancel: () => void;
@@ -763,7 +764,12 @@ export function LayoutContainer(props: {
         .connections.filter((c) => c.ready)
         .map((c) => c.id),
     );
+    // The catalogue can insert a sibling during this same reactive turn.
+    // The setter already sees the new assignments while panes() still has
+    // the old paths. Reconcile on the next run with a matching snapshot.
+    const state = layoutState();
     setLayoutState((previous) => {
+      if (previous !== state) return previous;
       const next = reconcileAssignments({
         panes: p,
         previous,
@@ -1239,7 +1245,7 @@ export function LayoutContainer(props: {
     // grouping, swapping and moving stable refs, even if the browser dropped
     // the source marker. Only explicit pane drags request a tab group.
     const source = owner?.pane === pane ? undefined : owner?.pane;
-    if (fromPaneId && source && previous[pane] != null) {
+    if (fromPaneId && source && paneOccupied(pane)) {
       const movement = moveViewIntoStack(root(), previous, source, pane);
       if (movement) {
         applyLayoutMutation(movement);
@@ -1269,7 +1275,7 @@ export function LayoutContainer(props: {
       );
       return assignments ? { ...prev, assignments } : prev;
     });
-    if (source && previous[pane] != null) {
+    if (source && (previous[pane] != null || targetRef)) {
       // A swap changes ownership without changing the saved tree. Keep
       // both mounted views on their own leaves, as on a watched swap.
       soloRoot = retainAssignedLeaves(
@@ -1307,7 +1313,9 @@ export function LayoutContainer(props: {
   ): boolean {
     const previous = layoutState();
     const sourceValue = previous.assignments[sourcePaneId] ?? null;
-    if (!sourceValue || sourceValue === value) return false;
+    // A watched resource or measured terminal owns its slot before the
+    // live assignment arrives. A center drop must group with that slot.
+    if (!sourceValue && !reservations().pending.has(sourcePaneId)) return false;
     if (paneOwner(value)) return false;
     const inserted = insertTabAtPane(root(), sourcePaneId);
     if (!inserted) return false;
@@ -1609,13 +1617,21 @@ export function LayoutContainer(props: {
         if (settled || !layoutAlive) return false;
         settled = true;
         const currentPaneId = paneId();
-        const canCommit =
-          currentPaneId != null &&
-          layoutState().assignments[currentPaneId] == null;
         pendingTerminalLeaves.delete(leaf);
         touchPendingTerminals();
-        if (canCommit) moveToPane(assignment, currentPaneId);
-        return canCommit;
+        if (
+          currentPaneId == null ||
+          layoutState().assignments[currentPaneId] != null ||
+          pendingRefs[currentPaneId]
+        )
+          return false;
+        // A peer may have placed the terminal elsewhere while this slot
+        // survived. Empty command leaves need explicit removal because the
+        // compactor preserves them for launch.
+        if (focusExistingPane(assignment)) {
+          if (leaf.command) removePaneWithPlacement(currentPaneId, false);
+        } else moveToPane(assignment, currentPaneId);
+        return true;
       },
       cancel,
     };

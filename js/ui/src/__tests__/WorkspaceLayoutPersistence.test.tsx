@@ -270,6 +270,31 @@ it("keeps a peer's first floating window when the local launcher has not been sa
   }
 });
 
+it("does not overwrite a peer panel toggle while restoring its layout", async () => {
+  const { resize, record, publish, patch } = mountSplit(true);
+  await vi.advanceTimersByTimeAsync(1);
+  const layout = resize(2);
+  publish({
+    ...record,
+    workspace: {
+      ...record.workspace,
+      layout,
+      panels: { ...record.workspace.panels, debugOpen: true },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(state.layoutProps!.layout).toEqual(layout);
+  state.layoutProps!.onLayoutChange(resize(3));
+  await vi.advanceTimersByTimeAsync(1);
+  expect(patch).not.toHaveBeenCalled();
+  dispose!();
+  dispose = undefined;
+  expect(patch).toHaveBeenCalledOnce();
+  const [{ workspace }] = patch.mock.calls[0];
+  expect(workspace?.layout).toEqual(resize(3));
+  expect(workspace?.panels?.debugOpen).toBeUndefined();
+});
+
 it("does not drain a partial layout on detach during restoration", async () => {
   const { patch } = mountSplit(true);
   state.layoutProps!.onAssignmentsResolved(false);
