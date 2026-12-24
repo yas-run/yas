@@ -1900,7 +1900,12 @@ export class WorkspaceSessionStore {
     this.pending.delete(id);
     const key = workspaceSessionKey(id);
     this.rememberDelete(id, this.watch?.mirror.live.get(key)?.hash ?? hash);
-    if (!this.entries.has(id) && !this.invalidRecords.has(key)) return;
+    if (
+      !this.entries.has(id) &&
+      !this.invalidRecords.has(key) &&
+      !this.attachments.has(id)
+    )
+      return;
     const next = new Map(this.entries);
     next.delete(id);
     const invalid = new Map(this.invalidRecords);
@@ -1981,27 +1986,22 @@ export class WorkspaceSessionStore {
     next: Map<string, IndexedSession>,
     invalidNext: Map<string, WorkspaceSessionInvalidRecord>,
   ): void {
-    const changed = new Set<string>();
-    for (const [id, value] of this.entries) {
-      if (!workspaceSessionHashesEqual(next.get(id)?.hash, value.hash))
-        changed.add(id);
-    }
-    for (const [id, value] of next) {
-      if (!workspaceSessionHashesEqual(this.entries.get(id)?.hash, value.hash))
-        changed.add(id);
-    }
-    const invalidChanged = !sameInvalid(this.invalidRecords, invalidNext);
-    if (changed.size === 0 && !invalidChanged) return;
     const previousInvalid = this.invalidRecords;
-    this.entries = next;
-    this.invalidRecords = invalidNext;
-    this.publish();
-    for (const id of changed) {
-      const handles = this.attachments.get(id);
-      if (!handles) continue;
+    if (
+      !sameCatalog(this.entries, next) ||
+      !sameInvalid(previousInvalid, invalidNext)
+    ) {
+      this.entries = next;
+      this.invalidRecords = invalidNext;
+      this.publish();
+    }
+    // A quarantined workspace can fall outside both catalogue budgets.
+    // Drop its document but keep the subscription until repair or deletion,
+    // even if neither bounded list changes when the key disappears.
+    for (const [id, handles] of this.attachments) {
       const record = this.entries.get(id)?.record;
-      if (record) {
-        for (const attachment of handles) attachment.replace(record);
+      if (record || this.getPresence(id) === "quarantined") {
+        for (const attachment of handles) attachment.replace(record ?? null);
       } else {
         this.attachments.delete(id);
         for (const attachment of handles) attachment.recordDeleted();
@@ -2301,6 +2301,18 @@ function quarantine(
   if (!target.has(key) && target.size >= WORKSPACE_SESSION_MAX_CATALOG_ENTRIES)
     return;
   target.set(key, { key, message });
+}
+
+function sameCatalog(
+  left: ReadonlyMap<string, IndexedSession>,
+  right: ReadonlyMap<string, IndexedSession>,
+): boolean {
+  if (left.size !== right.size) return false;
+  for (const [id, entry] of left) {
+    if (!workspaceSessionHashesEqual(entry.hash, right.get(id)?.hash))
+      return false;
+  }
+  return true;
 }
 
 function sameInvalid(

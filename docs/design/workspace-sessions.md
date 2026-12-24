@@ -114,9 +114,10 @@ Direct attachment is subject to the same catalogue-entry and aggregate
 retained-byte budgets as watch reconciliation; it cannot install an over-cap
 record or evict an existing entry. If a previously valid exact record becomes
 malformed or over-budget, the store quarantines it and retains the last-good
-attachment when that record still fits. `getPresence(id)` distinguishes that
-state from an actual deletion, and repair replaces the last-good value in
-place.
+attachment when that record still fits. If the record no longer fits, the
+attachment releases its snapshot and stays subscribed. `getPresence(id)`
+distinguishes quarantine from deletion. The same attachment receives the
+repaired record or a subsequent deletion.
 
 ## Concurrency
 

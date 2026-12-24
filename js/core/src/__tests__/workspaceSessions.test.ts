@@ -1722,6 +1722,53 @@ describe("WorkspaceSessionStore", () => {
     expect(attachment.getSnapshot()).toBeNull();
   });
 
+  it.each(["repair", "deletion"])(
+    "reports %s after catalogue growth leaves no room for an attached record",
+    async (operation) => {
+      const backend = new FakeKvBackend();
+      const reportedSize =
+        (WORKSPACE_SESSION_MAX_RETAINED_BYTES / 16 - 4_096) / 4;
+      const addLargeRecord = (index: number) => {
+        const record = createDefaultStoredWorkspaceSession({ id: id(index) });
+        backend.setRaw(
+          `${WORKSPACE_SESSION_KEY_PREFIX}${record.id}`,
+          document(record),
+          reportedSize,
+        );
+      };
+      for (let i = 1; i < 16; i++) addLargeRecord(i);
+      const selected = createDefaultStoredWorkspaceSession({ id: id(17) });
+      const key = `${WORKSPACE_SESSION_KEY_PREFIX}${selected.id}`;
+      backend.setRaw(key, document(selected));
+      const store = new WorkspaceSessionStore(backend.client());
+      await store.start();
+      const attachment = await store.attach(selected.id);
+      const presence: string[] = [];
+      attachment.subscribe(() => presence.push(store.getPresence(selected.id)));
+
+      addLargeRecord(16);
+      await settle();
+      expect(presence).toEqual(["quarantined"]);
+      expect(store.get(selected.id)).toBeNull();
+      expect(attachment.getSnapshot()).toBeNull();
+      expect(attachment.detached).toBe(false);
+
+      if (operation === "repair") {
+        backend.deleteRaw(`${WORKSPACE_SESSION_KEY_PREFIX}${id(16)}`);
+        const repaired = { ...selected, name: "Repaired" };
+        backend.setRaw(key, document(repaired));
+        await settle();
+        expect(presence).toEqual(["quarantined", "available"]);
+        expect(attachment.getSnapshot()).toEqual(repaired);
+      } else {
+        backend.deleteRaw(key);
+        await settle();
+        expect(presence).toEqual(["quarantined", "absent"]);
+        expect(attachment.detached).toBe(true);
+      }
+    },
+  );
+
   it("does not let direct attach bypass the catalogue entry cap", async () => {
     const backend = new FakeKvBackend();
     for (
