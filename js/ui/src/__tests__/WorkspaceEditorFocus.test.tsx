@@ -96,6 +96,7 @@ const state = vi.hoisted(() => {
           ? { value: new TextEncoder().encode("editor:/src/example.ts") }
           : null,
       kvPut: async () => {},
+      kvDelete: async () => {},
       watchKv: async (..._args: Parameters<YasWorkspace["watchKv"]>) => ({
         mirror: { live: new Map() },
         close: () => {},
@@ -383,11 +384,13 @@ async function mountWatchedPane(ref: string) {
 }
 
 it("holds a watched editor split until its tab registration arrives", async () => {
+  const put = vi.spyOn(state.workspace, "kvPut");
   const watch = vi.spyOn(state.workspace, "watchKv");
   const fetchTab = vi.spyOn(state.workspace, "kvFetch").mockResolvedValue(null);
   const { current, publish, patch } = await mountWatchedPane(
     terminalWorkspaceRef("dev", 1n),
   );
+  put.mockClear();
   const bare = "editor:/src/example.ts";
   const id = tabId(bare);
   publish({
@@ -432,6 +435,32 @@ it("holds a watched editor split until its tab registration arrives", async () =
     document.querySelector('[data-yas-pane-id="1"] [data-editor]'),
   ).toBeTruthy();
   expect(patch).not.toHaveBeenCalled();
+  expect(put).not.toHaveBeenCalled();
+});
+
+it("does not mutate the tab registry when a peer parks an editor and shows its preview", async () => {
+  const put = vi.spyOn(state.workspace, "kvPut");
+  const remove = vi.spyOn(state.workspace, "kvDelete");
+  const editor = tabWorkspaceRef("dev", tabId("editor:/src/example.ts"));
+  const { current, publish } = await mountWatchedPane(editor);
+  put.mockClear();
+  const preview = "preview:/src/example.ts";
+  const fetchTab = vi.spyOn(state.workspace, "kvFetch").mockResolvedValue({
+    value: new TextEncoder().encode(preview),
+  });
+  const id = tabId(preview);
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      assignments: { "0": tabWorkspaceRef("dev", id) },
+      parkedPlacements: { [editor]: { mode: "tiled" } },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(fetchTab).toHaveBeenCalledWith("dev", `tabs/${id}`);
+  expect(remove).not.toHaveBeenCalled();
+  expect(put).not.toHaveBeenCalled();
 });
 
 it("keeps a focused editor in place when a peer splits and resizes its pane", async () => {

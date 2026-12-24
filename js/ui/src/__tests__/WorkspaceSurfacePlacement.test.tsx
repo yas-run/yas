@@ -287,3 +287,35 @@ it.each([1n, null])(
     expect(windowIds("[data-yas-pane-id]")).toEqual([11n]);
   },
 );
+
+it.each(["watch", "catalogue"])(
+  "keeps a surface parked when the watch and catalogue arrive together (%s first)",
+  async (first) => {
+    const { select, arrive } = mount();
+    arrive(7n);
+    const session = binding(7n);
+    const [current, publish] = createSignal(session.current());
+    select({ ...session, current });
+    await vi.advanceTimersByTimeAsync(300);
+    vi.mocked(session.patch).mockClear();
+
+    if (first === "catalogue") {
+      arrive(11n);
+      flush();
+    }
+    publish({
+      ...current(),
+      workspace: {
+        ...current().workspace,
+        parkedPlacements: {
+          [surfaceWorkspaceRef("dev", 11n)]: { mode: "tiled" },
+        },
+      },
+    });
+    if (first === "watch") arrive(11n);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(windowIds("[data-yas-pane-id]")).toEqual([7n]);
+    expect(windowIds("[data-yas-preview-assignment]")).toEqual([11n]);
+    expect(session.patch).not.toHaveBeenCalled();
+  },
+);

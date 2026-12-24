@@ -2322,10 +2322,9 @@ function WorkspaceScreen(props: {
   // One prev/next pass over the displayed set (pane assignments plus the
   // single-view active tile) serves two jobs:
   //
-  //  - registration: a tile ENTERING the set is written to the server's tabs/
-  //    registry (docs/design/kv.md) so workspace-session refs resolve anywhere,
-  //    and
-  //    recorded in the local fallback list;
+  //  - register locally opened tiles in the server's tabs/ registry
+  //    (docs/design/kv.md) so workspace-session refs resolve anywhere.
+  //    Keep restored tiles in the local fallback list too.
   //  - in-place replacement: the Edit⇄Staged⇄Unstaged switcher REPLACES a tab
   //    rather than opening a second one beside it, so the outgoing view is
   //    closed — otherwise it would linger in the dock as a stale card.
@@ -2368,12 +2367,23 @@ function WorkspaceScreen(props: {
     // re-register every surviving tab on the server.
     if (!resolved || (!la && activeLayout())) return;
     const shown = new Set<string>();
-    for (const v of Object.values(next)) {
+    // A tab resolved from a stable pane reference was opened elsewhere.
+    // Replaying it must neither bump its registry mtime nor close a parked
+    // view of the same file that happened to occupy this pane.
+    const restored = new Set<string>();
+    const refs = unresolvedLayoutAssignments();
+    for (const [paneId, v] of Object.entries(next)) {
       if (
         typeof v === "string" &&
         (isTileAssignment(v) || isWebAssignment(v))
       ) {
         shown.add(v);
+        if (
+          prevPaneAssignments[paneId] !== v &&
+          refs[paneId] &&
+          refs[paneId] === stableTabRef(v)
+        )
+          restored.add(v);
       }
     }
     const at = activeTile();
@@ -2392,6 +2402,7 @@ function WorkspaceScreen(props: {
           typeof now === "string" &&
           now !== prev &&
           isTileAssignment(now) &&
+          !restored.has(now) &&
           !shown.has(prev) &&
           sameTileFile(prev, now)
         ) {
@@ -2416,7 +2427,7 @@ function WorkspaceScreen(props: {
     for (const a of shown) {
       if (prevOpenTiles.has(a)) continue;
       recordLocalTab(a);
-      registerTab(workspace, a);
+      if (!restored.has(a)) registerTab(workspace, a);
     }
     prevPaneAssignments = { ...next };
     // Remember a web pane here too, or the rules above can never see one
@@ -4213,6 +4224,7 @@ function WorkspaceScreen(props: {
   const initialSurfaceCataloguesComplete = new Set<string>();
   const knownTopLevelSurfacePlacementKeys = new Set<string>();
   const deferredRestoredSurfacePlacements = new Set<string>();
+  const unpublishedSurfaceArrivals = new Set<string>();
 
   // The workspace watch can beat the surface catalogue. The peer already
   // chose a pane or parked the window, so its eventual arrival must not
@@ -4221,7 +4233,7 @@ function WorkspaceScreen(props: {
     string,
     Pick<YasSurface, "connectionId" | "surfaceId">
   >();
-  function noteWatchedSurfacePlacements(next: WorkspaceSessionWorkspace) {
+  function reconcileWatchedSurfacePlacements(next: WorkspaceSessionWorkspace) {
     const previous = untrack(unresolvedLayoutAssignments);
     const parked = untrack(parkedPlacements);
     function remember(value: string) {
@@ -4234,12 +4246,23 @@ function WorkspaceScreen(props: {
       deferredRestoredSurfacePlacements.delete(assignment);
       watchedSurfacePlacements.set(assignment, { connectionId, surfaceId });
     }
-    for (const [pane, ref] of Object.entries(next.assignments)) {
-      if (previous[pane] !== ref) remember(ref);
+    const assignments = { ...next.assignments };
+    for (const [pane, ref] of Object.entries(assignments)) {
+      // The catalogue can also win the race. Drop a speculative insertion
+      // if the peer parked this new window before we published its pane.
+      // LayoutContainer will compact the now empty leaf.
+      if (
+        unpublishedSurfaceArrivals.has(ref) &&
+        next.parkedPlacements?.[ref] &&
+        !parked[ref]
+      )
+        delete assignments[pane];
+      else if (previous[pane] !== ref) remember(ref);
     }
     for (const ref of Object.keys(next.parkedPlacements ?? {})) {
       if (!parked[ref]) remember(ref);
     }
+    return assignments;
   }
 
   createTrackedEffect(() => {
@@ -4284,6 +4307,10 @@ function WorkspaceScreen(props: {
             explicitlyRestored: initiallyRestoredSurfaces.has(assignment),
           })
         ) {
+          if (props.workspaceSession)
+            unpublishedSurfaceArrivals.add(
+              surfaceWorkspaceRefForId(surface.connectionId, surface.surfaceId),
+            );
           added.push(assignment);
         }
       }
@@ -4612,9 +4639,8 @@ function WorkspaceScreen(props: {
     placement: "container" | "split" = "container",
   ): Promise<TerminalPaneReservation | null> {
     // Reserving a pane suspends saves until CREATE completes. Flush the last
-    // complete resize now so a page hide during CREATE cannot discard it.
-    if (workspacePatchTimer !== undefined && pendingResize)
-      flushWorkspacePatch();
+    // complete edit now so a page hide during CREATE cannot discard it.
+    if (workspacePatchTimer !== undefined) flushWorkspacePatch();
     try {
       return (await reserveTerminalPaneFn?.(paneId, placement)) ?? null;
     } catch {
@@ -5094,13 +5120,17 @@ function WorkspaceScreen(props: {
   // replacement browser SessionId appears.
   const durableSessionRefs = new Map<string, string>();
 
+  function stableTabRef(assignment: string): string | null {
+    const tab = stripConn(assignment);
+    return tab ? tabWorkspaceRef(tab.connectionId, tabId(tab.bare)) : null;
+  }
+
   function stableAssignmentRef(
     assignment: string,
     bySessionId: ReadonlyMap<string, YasSession>,
   ): string | null {
     if (isTileAssignment(assignment) || isWebAssignment(assignment)) {
-      const tab = stripConn(assignment);
-      return tab ? tabWorkspaceRef(tab.connectionId, tabId(tab.bare)) : null;
+      return stableTabRef(assignment);
     }
     const surface = parseSurfaceAssignment(assignment);
     if (surface) {
@@ -5155,8 +5185,7 @@ function WorkspaceScreen(props: {
     } else if (main == null) {
       const tile = activeTile();
       if (tile) {
-        const tab = stripConn(tile);
-        if (tab) main = tabWorkspaceRef(tab.connectionId, tabId(tab.bare));
+        main = stableTabRef(tile);
       } else {
         const surfaceId = focusedSurfaceId();
         const surfaceConnectionId = focusedSurfaceConnId();
@@ -5219,7 +5248,6 @@ function WorkspaceScreen(props: {
   // Name and activeRemotes are deliberately absent, so concurrent CRUD and
   // remote management are not overwritten by a layout/panel update.
   let workspacePatchTimer: ReturnType<typeof setTimeout> | undefined;
-  let pendingResize = false;
   const workspacePatchSequencer = new WorkspaceSessionPatchSequencer();
   let latestWorkspacePatchTarget: WorkspaceSessionBinding | null = null;
   let latestUiWorkspace = untrack(currentStoredWorkspace);
@@ -5241,10 +5269,10 @@ function WorkspaceScreen(props: {
       if (!next) return;
       // Publish the tree and its stable references together. The old live
       // aliases refer to paths in the previous tree and cannot fill any gaps.
-      noteWatchedSurfacePlacements(next);
+      const assignments = reconcileWatchedSurfacePlacements(next);
       setActiveLayout(next.layout);
       setLayoutAssignments(null);
-      setUnresolvedLayoutAssignments(next.assignments);
+      setUnresolvedLayoutAssignments(assignments);
       setParkedPlacements(next.parkedPlacements ?? {});
       setLayoutSoloedPaneId(next.soloedPaneId ?? null);
       setLayoutRevision((revision) => revision + 1);
@@ -5312,7 +5340,6 @@ function WorkspaceScreen(props: {
         return;
       }
       if (!resolved) return;
-      pendingResize = resizing;
       workspacePatchTimer = setTimeout(
         flushWorkspacePatch,
         resizing ? WORKSPACE_RESIZE_INTERVAL_MS : 0,
@@ -5323,6 +5350,7 @@ function WorkspaceScreen(props: {
     clearTimeout(workspacePatchTimer);
     workspacePatchTimer = undefined;
     if (latestWorkspacePatchTarget) {
+      unpublishedSurfaceArrivals.clear();
       workspacePatchSequencer.submit(
         latestWorkspacePatchTarget,
         latestUiWorkspace,

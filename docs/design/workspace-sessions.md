@@ -140,10 +140,19 @@ solo selection together. A partial edit such as a resize applies only while
 its original pane paths still exist. The store checks this on every CAS
 attempt so unrelated edits such as panel toggles can still commit.
 
+When pane paths are unchanged, the browser and the store merge independent
+assignment edits against the same starting assignments. A conflicting move
+or swap keeps the local edit across all affected panes so each view has one
+owner. The store checks an unexpected or missing watch entry against the
+server before replacing a pending write or restoring a deleted workspace.
+
 A terminal, surface or editor tab can reach the workspace watch before its
 own catalogue or registry. The receiving browser reserves that pane while
-allowing other panes to open and close. A late surface arrival respects a
-peer's placement or parking decision for that compositor boot.
+allowing other panes to open and close. A missing tab keeps its pane until
+the registry entry arrives or the pane is reassigned or removed. Resolving
+a tab from the registry leaves its recency and other open views unchanged.
+A late surface arrival respects a peer's placement or parking decision for
+that compositor boot.
 
 Discrete edits publish after the current UI turn. During a resize, the
 browser sends the latest geometry at most once per 50 ms. Initial hydration

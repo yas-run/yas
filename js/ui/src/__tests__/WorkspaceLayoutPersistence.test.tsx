@@ -268,25 +268,29 @@ it("publishes the latest resize while edits keep arriving", async () => {
   );
 });
 
-it("saves a pending resize before reserving an incomplete terminal split", async () => {
-  const { resize, record, patch } = mountSplit(false);
-  await vi.advanceTimersByTimeAsync(100);
-  patch.mockClear();
-  const props = state.layoutProps!;
-  props.onLayoutChange(resize(2), { debounceHistory: true });
-  await vi.advanceTimersByTimeAsync(10);
-  expect(patch).not.toHaveBeenCalled();
+it.each([true, false])(
+  "saves a pending edit before reserving an incomplete terminal split (resize %s)",
+  async (resizeOnly) => {
+    const { resize, record, patch } = mountSplit(false);
+    await vi.advanceTimersByTimeAsync(100);
+    patch.mockClear();
+    const props = state.layoutProps!;
+    props.onLayoutChange(resize(2), { debounceHistory: resizeOnly });
+    if (resizeOnly) await vi.advanceTimersByTimeAsync(10);
+    else await Promise.resolve();
+    expect(patch).not.toHaveBeenCalled();
 
-  props.onReserveTerminalPane(async () => {
-    props.onAssignmentsResolved(false);
-    props.onLayoutChange({ name: "Partial", root: { type: "leaf" } });
-    return new Promise<null>(() => {});
-  });
-  props.onCreateInPane("0");
-  await vi.advanceTimersByTimeAsync(10);
-  window.dispatchEvent(new Event("pagehide"));
-  expect(patch).toHaveBeenCalledExactlyOnceWith(
-    { workspace: { layout: resize(2) } },
-    record.workspace.layout,
-  );
-});
+    props.onReserveTerminalPane(async () => {
+      props.onAssignmentsResolved(false);
+      props.onLayoutChange({ name: "Partial", root: { type: "leaf" } });
+      return new Promise<null>(() => {});
+    });
+    props.onCreateInPane("0");
+    await vi.advanceTimersByTimeAsync(10);
+    window.dispatchEvent(new Event("pagehide"));
+    expect(patch).toHaveBeenCalledExactlyOnceWith(
+      { workspace: { layout: resize(2) } },
+      record.workspace.layout,
+    );
+  },
+);
