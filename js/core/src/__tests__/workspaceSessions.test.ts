@@ -948,19 +948,26 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
-  it.each(["repair", "delete"])(
-    "reports %s for a pending subscription even when the quarantine list is full",
-    async (operation) => {
+  it.each([
+    { operation: "repair", acknowledged: false },
+    { operation: "repair", acknowledged: true },
+    { operation: "delete", acknowledged: false },
+    { operation: "delete", acknowledged: true },
+  ])(
+    "reports $operation when the quarantine list is full (create acknowledged $acknowledged)",
+    async ({ operation, acknowledged }) => {
       const backend = new FakeKvBackend();
       const store = new WorkspaceSessionStore(backend.client());
       await store.start();
       const [watch] = backend.watches;
-      backend.watches.delete(watch);
+      if (!acknowledged) backend.watches.delete(watch);
       const created = await store.create({ id: id(1) });
       const attachment = await store.attach(created.id);
+      backend.watches.delete(watch);
+      const key = `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`;
 
-      // Every warning slot is already occupied before the pending create
-      // reaches this watch. Its exact record is still on the server.
+      // Occupy every warning slot before this workspace's key. Its exact
+      // record is still on the server, even if its create hasn't arrived.
       const entry = {
         hash: testHash(100n),
         mtimeNs: 100n,
@@ -969,7 +976,7 @@ describe("WorkspaceSessionStore", () => {
       };
       for (let i = 0; i < WORKSPACE_SESSION_MAX_CATALOG_ENTRIES; i++)
         watch.mirror.live.set(
-          `${WORKSPACE_SESSION_KEY_PREFIX}invalid-${i}`,
+          `${WORKSPACE_SESSION_KEY_PREFIX}!invalid-${i}`,
           entry,
         );
       watch.options.onUpdate?.(watch.mirror);
@@ -978,13 +985,23 @@ describe("WorkspaceSessionStore", () => {
       expect(attachment.detached).toBe(false);
       expect(store.getPresence(created.id)).toBe("quarantined");
 
+      watch.mirror.live.delete(key);
       if (operation === "repair") {
+        // Direct verification sees a restore ahead of its watch update,
+        // but the catalogue is still too full to readmit the document.
+        const restored = { ...created, name: "Restored" };
+        backend.setRaw(key, document(restored));
+        watch.options.onUpdate?.(watch.mirror);
+        await settle();
+        expect(store.getPresence(created.id)).toBe("quarantined");
+        expect(attachment.detached).toBe(false);
+
         backend.watches.add(watch);
         backend.finishSnapshot();
         await settle();
-        expect(attachment.getSnapshot()).toEqual(created);
+        expect(attachment.getSnapshot()).toEqual(restored);
       } else {
-        backend.deleteRaw(`${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`);
+        backend.deleteRaw(key);
         watch.options.onUpdate?.(watch.mirror);
         await settle();
         expect(attachment.detached).toBe(true);
@@ -1520,6 +1537,49 @@ describe("WorkspaceSessionStore", () => {
       },
     };
   }
+
+  it.each([
+    { source: "local", action: "float" },
+    { source: "peer", action: "float" },
+    { source: "local", action: "tile" },
+    { source: "peer", action: "tile" },
+  ])(
+    "keeps a nested divider drag when the $source client switches a window to $action",
+    async ({ source, action }) => {
+      const backend = new FakeKvBackend();
+      const store = new WorkspaceSessionStore(backend.client());
+      await store.start();
+      // Float the right leaf of a tiled row, or tile the first of two
+      // floating frames. In both cases the left split stays at 0.0/0.1.
+      const nested = (switched: boolean, weight: number) => {
+        const layout = switched
+          ? frames(null, 50)
+          : action === "float"
+            ? split("horizontal")
+            : frames(10, 50);
+        layout.root.children[0].node = split("vertical", weight).root;
+        return { ...layout, name: "Working" };
+      };
+      const initial = workspace(nested(false, 1));
+      initial.assignments = {
+        "0.0": "terminal:dev:1",
+        "0.1": "terminal:dev:2",
+        "1": "terminal:dev:3",
+      };
+      const created = await store.create({ id: id(1), workspace: initial });
+      const switched = nested(true, 1);
+      const resized = nested(false, 1.5);
+      await store.update(created.id, {
+        workspace: { layout: source === "peer" ? switched : resized },
+      });
+      const updated = await store.update(
+        created.id,
+        { workspace: { layout: source === "local" ? switched : resized } },
+        initial,
+      );
+      expect(updated.workspace.layout).toEqual(nested(true, 1.5));
+    },
+  );
 
   it.each(["local", "peer"])(
     "keeps a nested resize across a %s change of the parent to tabs",

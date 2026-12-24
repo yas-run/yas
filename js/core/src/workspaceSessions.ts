@@ -612,11 +612,20 @@ function rebaseLayoutNode(
   if (base === local) return remote;
   if (base.type === "leaf") return sameLayoutTree(base, local) ? remote : local;
   const compatible = (node: LayoutNode): node is LayoutSplit =>
-    node.type === "split" &&
-    (node.direction === "workspace") === (base.direction === "workspace") &&
-    node.children.length === base.children.length;
+    node.type === "split" && node.children.length === base.children.length;
   if (!compatible(local)) return local;
   if (!compatible(remote)) return remote;
+
+  // Floating one side of a split changes its parent into a workspace.
+  // The new parent owns the frames and weights, but a nested split can
+  // still be resized independently at its original pane paths.
+  const changedLayer = (split: LayoutSplit) =>
+    (split.direction === "workspace") !== (base.direction === "workspace");
+  const layer = changedLayer(local)
+    ? local
+    : changedLayer(remote)
+      ? remote
+      : null;
 
   // Switching a window to tiled mode can move several frames to new
   // indices. Keep that placement together without discarding changes to
@@ -627,12 +636,12 @@ function rebaseLayoutNode(
     );
   const localMode = changedMode(local);
   const remoteMode = changedMode(remote);
-  if (localMode && remoteMode) {
+  if (!layer && localMode && remoteMode) {
     if (changedMode(local, remote)) return local;
     if (!owners) return remote;
   }
   const placement =
-    localMode === remoteMode ? null : localMode ? local : remote;
+    layer ?? (localMode === remoteMode ? null : localMode ? local : remote);
   // Tiling the first window changes no assignments. Tiling a different
   // window shifts its predecessors, even when their frames are identical.
   // Take displaced frames from the client that supplied their occupants.
@@ -652,19 +661,22 @@ function rebaseLayoutNode(
   const weights = rebaseWeights(base, local, remote);
   return {
     ...remote,
-    direction: changedDirection ? local.direction : remote.direction,
+    direction:
+      layer?.direction ??
+      (changedDirection ? local.direction : remote.direction),
     children: remote.children.map((child, i) => {
       const before = base.children[i];
       const placed = placement?.children[i];
-      if (placed && !sameLayoutRect(before.rect, placed.rect)) return placed;
       const movedFrame = moved?.get(i)?.children[i];
-      if (movedFrame) return movedFrame;
+      const frame =
+        placed && (layer || !sameLayoutRect(before.rect, placed.rect))
+          ? placed
+          : movedFrame;
+      if (frame && (movedFrame || frame.node.type === "leaf")) return frame;
       const edited = local.children[i];
-      const next = {
-        ...child,
-        weight: weights[i],
-        node: rebaseLayoutNode(before.node, edited.node, child.node),
-      };
+      const node = rebaseLayoutNode(before.node, edited.node, child.node);
+      if (frame) return { ...frame, node };
+      const next = { ...child, weight: weights[i], node };
       if (before.label !== edited.label) next.label = edited.label;
       if (!sameLayoutRect(before.rect, edited.rect)) next.rect = edited.rect;
       return next;
@@ -1779,10 +1791,12 @@ export class WorkspaceSessionStore {
     }
     for (const id of unseen) {
       let pending = this.pending.get(id);
-      // A pending create can lose its cached document to the catalogue budget
-      // before its watch arrives. Keep verifying the attachment after eviction.
       if (!pending && (this.entries.has(id) || !this.attachments.has(id)))
         continue;
+      // Even an acknowledged document can be evicted. Keep its subscription
+      // under verification until we confirm deletion or readmit it. A full
+      // warning list cannot represent the result of the direct lookup.
+      if (pending === undefined) this.pending.set(id, null);
       const key = workspaceSessionKey(id);
       try {
         const fetched = await this.fetchIndexed(kv, id);
