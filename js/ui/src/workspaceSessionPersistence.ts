@@ -31,8 +31,6 @@ type LayoutState = Pick<
 >;
 type LayoutPatch = Partial<LayoutState>;
 
-type Assignments = LayoutState["assignments"];
-
 function layoutPatch(stored: LayoutState, current: LayoutState): LayoutPatch {
   const workspace: LayoutPatch = {};
   if (stored === current) return workspace;
@@ -124,28 +122,6 @@ function prepareLayoutPatch(
   return base;
 }
 
-function hasLinkedAssignments(
-  before: Assignments,
-  edit: Assignments,
-  remote: Assignments,
-  merged: Assignments,
-): boolean {
-  const displaced = (id: string) =>
-    before[id] === edit[id] && remote[id] !== merged[id];
-  if (
-    Object.keys(remote).some(displaced) ||
-    Object.keys(merged).some(displaced)
-  )
-    return true;
-  // A local move links the source and destination even if a watch already
-  // matches one of them. Retain the original owners until the whole move lands.
-  const removed = new Set<string>();
-  for (const id of Object.keys(before)) {
-    if (before[id] !== edit[id]) removed.add(before[id]);
-  }
-  return Object.values(edit).some((ref) => removed.has(ref));
-}
-
 function rebaseLayout(
   base: WorkspaceSessionWorkspace,
   local: WorkspaceSessionWorkspace,
@@ -233,15 +209,17 @@ function rebaseLayoutEdit(
     original.assignments &&
     edits.assignments &&
     rebased.assignments &&
-    hasLinkedAssignments(
-      original.assignments,
-      edits.assignments,
-      remote.assignments,
-      rebased.assignments,
-    )
+    // Keep the original owner even for a single conflicting replacement.
+    // Using the peer's temporary occupant as the base would also undo a
+    // later move of that occupant into an unrelated pane.
+    !sameAssignments(rebased.assignments, remote.assignments)
   ) {
-    before.assignments = original.assignments;
-    merged.assignments = rebased.assignments;
+    if (original.assignments === remote.assignments) {
+      nextBase.assignments = original.assignments;
+    } else {
+      before.assignments = original.assignments;
+      merged.assignments = rebased.assignments;
+    }
   }
   if (before.layout || before.assignments) {
     // Replay only edits the peer hasn't matched on the original panes.

@@ -228,7 +228,11 @@ describe("workspace semantic persistence", () => {
       {
         workspace: { assignments: local.assignments },
       },
-      { layout: baseline.layout, assignments: peer.assignments },
+      // Pane 0 is still based on its original owner. Both clients cleared pane 1.
+      {
+        layout: baseline.layout,
+        assignments: { "0": baseline.assignments["0"] },
+      },
     );
   });
 
@@ -596,6 +600,37 @@ describe("workspace semantic persistence", () => {
         { workspace: { assignments: expected.assignments } },
         { layout: baseline.layout, assignments: peer.assignments },
       );
+    },
+  );
+
+  it.each(["watch", "save"])(
+    "keeps a peer's temporary occupant when it moves to an independent pane before the next %s",
+    (timing) => {
+      const baseline = { ...row(1, 1), assignments: { "0": "a", "1": "b" } };
+      const local = { ...baseline, assignments: { "0": "x", "1": "b" } };
+      const target = {
+        patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
+      };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+
+      // Both clients replace a. We never owned y, so a later move of y
+      // to pane 1 cannot make pane 1 part of our replacement.
+      const first = { ...baseline, assignments: { "0": "y", "1": "b" } };
+      expect(sequencer.receiveLayout(first, local)).toBeNull();
+      const latest = { ...baseline, assignments: { "0": "a", "1": "y" } };
+      const expected = { "0": "x", "1": "y" };
+      if (timing === "watch") {
+        expect(sequencer.receiveLayout(latest, local)?.assignments).toEqual(
+          expected,
+        );
+      } else {
+        sequencer.submit(target, local);
+        const [{ workspace }, base] = target.patch.mock.calls[0];
+        expect(
+          rebaseWorkspacePatch(base!, workspace!, latest).assignments,
+        ).toEqual(expected);
+      }
     },
   );
 
