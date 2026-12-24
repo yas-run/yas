@@ -547,32 +547,19 @@ export function LayoutContainer(props: {
         ]),
       ),
   );
-  const tabFetchesInFlight = new Set<string>();
-  const settledTabLookups = new Map<string, string>();
-  let restoreGeneration = 0;
-  function applyResolvedTab(
-    paneId: string,
-    ref: string,
-    generation: number,
-    assignment: string | null,
-  ) {
-    if (generation !== restoreGeneration) return;
-    if (pendingRefs[paneId] !== ref) return;
-    if (assignment) {
-      awaitingCatalogue.delete(ref);
-      setLayoutState((prev) => ({
-        assignments: mergeUniquePaneAssignments(
-          prev.assignments,
-          { [paneId]: assignment },
-          paneIds(),
-        ),
-      }));
-    }
+  // One point read per unresolved tab and connection generation. A pane
+  // move keeps the read, while a watch hit or a close retires it immediately.
+  interface TabLookup {
+    generation: number;
+    assignment?: string | null;
   }
+  let tabLookups = new Map<string, TabLookup>();
 
   createTrackedEffect(() => {
     pendingRefsRevision();
     const entries = Object.entries(pendingRefs);
+    const previousLookups = tabLookups;
+    tabLookups = new Map();
     if (entries.length === 0) {
       setResolvingRefs(false);
       return;
@@ -623,34 +610,29 @@ export function LayoutContainer(props: {
         continue;
       }
       if (
-        conn?.supportsKv &&
-        (conn.status === "connected" || conn.status === "authenticating") &&
-        !tabFetchesInFlight.has(paneId) &&
-        pendingRefs[paneId] === ref &&
-        settledTabLookups.get(paneId) !== `${ref}\u0000${conn.generation}`
-      ) {
-        const generation = restoreGeneration;
-        const lookupKey = `${ref}\u0000${conn.generation}`;
-        tabFetchesInFlight.add(paneId);
-        waitingForInitialRemoteState = true;
-        resolveTab(workspace, parsed.connectionId, parsed.tabId)
-          .then((assignment) => {
-            if (generation !== restoreGeneration) return;
-            settledTabLookups.set(paneId, lookupKey);
-            applyResolvedTab(paneId, ref, generation, assignment);
-          })
-          .catch(() => {
-            if (generation !== restoreGeneration) return;
-            // A reconnect will change the workspace snapshot and retry. The
-            // stable ref remains authoritative meanwhile.
-            settledTabLookups.set(paneId, lookupKey);
-          })
-          .finally(() => {
-            if (generation !== restoreGeneration) return;
-            tabFetchesInFlight.delete(paneId);
-            touchPendingRefs();
-          });
+        untrack(layoutState).assignments[paneId] ||
+        !conn?.supportsKv ||
+        (conn.status !== "connected" && conn.status !== "authenticating")
+      )
+        continue;
+
+      let lookup = previousLookups.get(ref);
+      if (!lookup || lookup.generation !== conn.generation) {
+        const request: TabLookup = { generation: conn.generation };
+        lookup = request;
+        const settle = (assignment: string | null) => {
+          if (tabLookups.get(ref) !== request) return;
+          request.assignment = assignment;
+          touchPendingRefs();
+        };
+        resolveTab(workspace, parsed.connectionId, parsed.tabId).then(
+          settle,
+          () => settle(null),
+        );
       }
+      tabLookups.set(ref, lookup);
+      if (lookup.assignment === undefined) waitingForInitialRemoteState = true;
+      else if (lookup.assignment) resolved[paneId] = lookup.assignment;
     }
 
     if (Object.keys(resolved).length > 0) {
@@ -665,9 +647,7 @@ export function LayoutContainer(props: {
         ),
       }));
     }
-    setResolvingRefs(
-      waitingForInitialRemoteState || tabFetchesInFlight.size > 0,
-    );
+    setResolvingRefs(waitingForInitialRemoteState);
   });
 
   // Capture identities for assignments created after hydration as soon as
@@ -1013,9 +993,6 @@ export function LayoutContainer(props: {
     if (refsChanged || moved) remapPaneHistory(paths, nextRoot);
     if (refsChanged) {
       pendingRefs = nextRefs;
-      restoreGeneration += 1;
-      tabFetchesInFlight.clear();
-      settledTabLookups.clear();
       touchPendingRefs();
       setResolvingRefs(Object.keys(pendingRefs).length > 0);
     }

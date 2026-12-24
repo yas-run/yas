@@ -172,7 +172,9 @@ can arrive after its deletion.
 A terminal, surface or editor tab can reach the workspace watch before its
 own catalogue or registry. The receiving browser reserves that pane while
 allowing other panes to open and close. A missing tab keeps its pane until
-the registry entry arrives or the pane is reassigned or removed. Resolving
+the registry entry arrives or the pane is reassigned or removed. A pending
+lookup follows the tab as it moves. Once the registry watch supplies the
+tab, the browser can save edits without waiting for that lookup. Resolving
 a tab from the registry leaves its recency and other open views unchanged.
 Opening a reserved tab locally fills its existing pane. A peer closing the
 tab removes its fallback dock entry once a complete registry snapshot shows

@@ -2,6 +2,7 @@ import {
   createDefaultStoredWorkspaceSession,
   PALETTES,
   type WorkspaceSessionPatch,
+  type WorkspaceSessionWorkspace,
   type YasSession,
   type YasWasmModule,
   type YasWorkspace,
@@ -349,7 +350,7 @@ it("does not autofocus an editor while its layout is hidden", async () => {
   expect(document.querySelector("[data-editor]")).toBe(editor);
 });
 
-async function mountWatchedPane(ref: string, legacyMain = false) {
+function mountPane(ref: string | null, legacyMain = false) {
   const record = createDefaultStoredWorkspaceSession({
     id: "00000000-0000-4000-8000-000000000001",
   });
@@ -357,8 +358,9 @@ async function mountWatchedPane(ref: string, legacyMain = false) {
     ...record,
     workspace: {
       ...record.workspace,
-      layout: legacyMain ? null : { name: "Single", root: { type: "leaf" } },
-      assignments: legacyMain ? {} : { "0": ref },
+      layout:
+        legacyMain || !ref ? null : { name: "Single", root: { type: "leaf" } },
+      assignments: legacyMain || !ref ? {} : { "0": ref },
       main: legacyMain ? ref : null,
       panels: { ...record.workspace.panels, previewOpen: true },
     },
@@ -382,15 +384,46 @@ async function mountWatchedPane(ref: string, legacyMain = false) {
     ),
     document.body,
   );
-  await vi.advanceTimersByTimeAsync(50);
-  patch.mockClear();
   return { current, publish, patch };
 }
 
-it("holds a watched editor split until its tab registration arrives", async () => {
+async function mountWatchedPane(ref: string, legacyMain = false) {
+  const mounted = mountPane(ref, legacyMain);
+  await vi.advanceTimersByTimeAsync(50);
+  mounted.patch.mockClear();
+  return mounted;
+}
+
+function editorSplit(
+  ref: string,
+  weight = 1,
+): Pick<WorkspaceSessionWorkspace, "layout" | "assignments"> {
+  return {
+    layout: {
+      name: "Split",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: [
+          { node: { type: "leaf" }, weight },
+          { node: { type: "leaf" }, weight: 1 },
+        ],
+      },
+    },
+    assignments: { "0": terminalWorkspaceRef("dev", 1n), "1": ref },
+  };
+}
+
+it.each(["miss", "delay"])("restores a split on tab read %s", async (read) => {
   const put = vi.spyOn(state.workspace, "kvPut");
   const watch = vi.spyOn(state.workspace, "watchKv");
-  const fetchTab = vi.spyOn(state.workspace, "kvFetch").mockResolvedValue(null);
+  const fetchTab = vi
+    .spyOn(state.workspace, "kvFetch")
+    .mockImplementation(async (_connectionId, key) =>
+      read === "delay" && key.startsWith("tabs/")
+        ? new Promise<null>(() => {})
+        : null,
+    );
   const { current, publish, patch } = await mountWatchedPane(
     terminalWorkspaceRef("dev", 1n),
   );
@@ -401,21 +434,7 @@ it("holds a watched editor split until its tab registration arrives", async () =
     ...current(),
     workspace: {
       ...current().workspace,
-      layout: {
-        name: "Split",
-        root: {
-          type: "split",
-          direction: "horizontal",
-          children: [
-            { node: { type: "leaf" }, weight: 1 },
-            { node: { type: "leaf" }, weight: 1 },
-          ],
-        },
-      },
-      assignments: {
-        ...current().workspace.assignments,
-        "1": tabWorkspaceRef("dev", id),
-      },
+      ...editorSplit(tabWorkspaceRef("dev", id)),
     },
   });
   await vi.advanceTimersByTimeAsync(100);
@@ -440,6 +459,51 @@ it("holds a watched editor split until its tab registration arrives", async () =
   ).toBeTruthy();
   expect(patch).not.toHaveBeenCalled();
   expect(put).not.toHaveBeenCalled();
+
+  // The watch has resolved the pane. A slow point read must no longer
+  // block edits to this workspace.
+  key("b", true);
+  key("z");
+  await vi.advanceTimersByTimeAsync(100);
+  expect(patch.mock.calls.map(([edit]) => edit)).toEqual([
+    { workspace: { soloedPaneId: "0" } },
+  ]);
+});
+
+it("keeps a pending tab lookup through a peer's pane move", async () => {
+  const bare = "editor:/src/example.ts";
+  const id = tabId(bare);
+  const ref = tabWorkspaceRef("dev", id);
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => (finish = resolve));
+  const read = vi
+    .spyOn(state.workspace, "kvFetch")
+    .mockImplementation(async (_connectionId, key) => {
+      if (key !== `tabs/${id}`) return null;
+      await pending;
+      return { value: new TextEncoder().encode(bare) };
+    });
+  const { current, publish } = await mountWatchedPane(ref);
+  expect(read).toHaveBeenCalledWith("dev", `tabs/${id}`);
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      ...editorSplit(ref),
+    },
+  });
+  flush();
+  finish();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(
+    read.mock.calls.filter(([, key]) => key === `tabs/${id}`),
+  ).toHaveLength(1);
+  expect(
+    document.querySelector('[data-yas-pane-id="1"] [data-editor]'),
+  ).toBeTruthy();
+  expect(
+    document.querySelector('[data-yas-pane-id="0"] [data-terminal]'),
+  ).toBeTruthy();
 });
 
 it("does not mutate the tab registry when a peer parks an editor and shows its preview", async () => {
@@ -482,18 +546,7 @@ it("keeps a focused editor in place when a peer splits and resizes its pane", as
       ...current(),
       workspace: {
         ...current().workspace,
-        layout: {
-          name: "Split",
-          root: {
-            type: "split",
-            direction: "horizontal",
-            children: [
-              { node: { type: "leaf" }, weight },
-              { node: { type: "leaf" }, weight: 1 },
-            ],
-          },
-        },
-        assignments: { "0": terminalWorkspaceRef("dev", 1n), "1": ref },
+        ...editorSplit(ref, weight),
       },
     });
     await vi.advanceTimersByTimeAsync(100);
