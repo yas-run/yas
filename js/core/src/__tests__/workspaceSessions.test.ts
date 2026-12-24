@@ -1823,6 +1823,40 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
+  it.each(["local", "peer"])(
+    "keeps a font edit on the command pane shifted by a %s switch to tiling",
+    async (source) => {
+      const store = new WorkspaceSessionStore(new FakeKvBackend().client());
+      await store.start();
+      const scene = (tiled: boolean, fontSize: number) => {
+        const layout = tiled ? frames(null, 10) : frames(10, 30);
+        layout.root.children[tiled ? 1 : 0].node = {
+          type: "leaf",
+          command: "top",
+          fontSize,
+        };
+        const assignments = tiled
+          ? { "0": "b", "1": "a" }
+          : { "0": "a", "1": "b" };
+        return { layout, assignments };
+      };
+      const initial = { ...workspace(), ...scene(false, 14) };
+      const created = await store.create({ id: id(1), workspace: initial });
+      // Tiling B puts it first, shifting A and its command to frame 1.
+      const tiled = scene(true, 14);
+      const resized = { layout: scene(false, 18).layout };
+      await store.update(created.id, {
+        workspace: source === "local" ? resized : tiled,
+      });
+      const updated = await store.update(
+        created.id,
+        { workspace: source === "local" ? tiled : resized },
+        initial,
+      );
+      expect(updated.workspace).toMatchObject(scene(true, 18));
+    },
+  );
+
   it("merges independent frame drags when both clients tile the same window", async () => {
     const backend = new FakeKvBackend();
     const store = new WorkspaceSessionStore(backend.client());

@@ -6,6 +6,7 @@ import {
   sameLayoutTree,
   validateLayoutNode,
   validateWorkspaceLayout,
+  type LayoutLeaf,
   type LayoutNode,
   type LayoutRect,
   type LayoutSplit,
@@ -786,6 +787,7 @@ function rebaseWorkspaceAssignments(
  * a command from a competing swap, take the winning pane's settings too,
  * without touching independently edited splits or frames. */
 function rebasePaneSettings(
+  base: WorkspaceSessionPatchBase,
   local: WorkspaceSessionWorkspacePatch,
   remote: WorkspaceSessionWorkspace,
   merged: WorkspaceSessionWorkspacePatch,
@@ -805,6 +807,24 @@ function rebasePaneSettings(
   // Traversal order agrees even when one side wraps pane "0" in a frame.
   const ours = enumeratePanes(local.layout.root);
   const theirs = enumeratePanes(remote.layout.root);
+  // Tiling or swapping can move an otherwise unchanged leaf. Keep edits
+  // made by the client that still has its occupant at the original path.
+  const edits = new Map<string, { before: LayoutLeaf; after: LayoutLeaf }>();
+  if (base.layout && base.assignments) {
+    const original = enumeratePanes(base.layout.root);
+    for (const [i, { id, leaf }] of original.entries()) {
+      const ref = base.assignments[id];
+      if (!ref || mergedRefs[id] === ref) continue;
+      const retained =
+        localRefs[id] === ref
+          ? ours[i]
+          : remote.assignments[id] === ref
+            ? theirs[i]
+            : undefined;
+      if (retained && !sameLayoutTree(leaf, retained.leaf))
+        edits.set(ref, { before: leaf, after: retained.leaf });
+    }
+  }
   let index = 0;
   const visit = (node: LayoutNode): LayoutNode => {
     if (node.type === "leaf") {
@@ -812,6 +832,8 @@ function rebasePaneSettings(
       const other = theirs[index++].leaf;
       if (localRefs[id] === remote.assignments[id]) return node;
       const winner = mergedRefs[id] === localRefs[id] ? leaf : other;
+      const edit = edits.get(mergedRefs[id]);
+      if (edit && sameLayoutTree(winner, edit.before)) return edit.after;
       return sameLayoutTree(node, winner) ? node : winner;
     }
     const children = node.children.map((child) => {
@@ -969,6 +991,7 @@ export function rebaseWorkspacePatch(
   // still contain the old leaves, even if a peer has since swapped panes.
   if (base.assignments && (workspace.assignments || workspace.layout))
     rebasePaneSettings(
+      base,
       { layout: base.layout, assignments: base.assignments, ...edit },
       current,
       workspace,
