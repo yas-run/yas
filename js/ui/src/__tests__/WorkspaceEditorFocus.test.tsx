@@ -537,18 +537,18 @@ it("keeps a legacy main editor in the dock when a peer parks it", async () => {
   expect(put).not.toHaveBeenCalled();
 });
 
-it.each(["layout", "registry"])(
-  "drops a peer-closed editor from the dock (%s first)",
-  async (first) => {
+it.each(["layout first", "registry first", "during reconnect"])(
+  "drops a peer-closed editor from the dock (%s)",
+  async (order) => {
     const watch = vi.spyOn(state.workspace, "watchKv");
     const bare = "editor:/src/example.ts";
     const id = tabId(bare);
     const { current, publish, patch } = await mountWatchedPane(
       tabWorkspaceRef("dev", id),
     );
-    const update = watch.mock.calls.find(
-      ([, prefix]) => prefix === "tabs/",
-    )![2]!.onUpdate!;
+    const tabs = () =>
+      watch.mock.calls.filter(([, prefix]) => prefix === "tabs/").at(-1)![2]!;
+    const update = tabs().onUpdate!;
     const value = new TextEncoder().encode(bare);
     const live = new Map([
       [
@@ -570,13 +570,19 @@ it.each(["layout", "registry"])(
     };
     const closeTab = () => {
       live.clear();
-      update({ snapshotDone: true, live });
+      tabs().onUpdate!({ snapshotDone: true, live });
       flush();
     };
-    if (first === "layout") {
+    if (order !== "registry first") {
       closePane();
-      // A watch reset alone does not close a tab.
-      update({ snapshotDone: false, live: new Map() });
+      // A watch reset or dropped connection alone does not close a tab.
+      if (order === "during reconnect") {
+        tabs().onClosed!(new Error("transport closed"));
+        await vi.advanceTimersByTimeAsync(300);
+        expect(tabs().onUpdate).not.toBe(update);
+      } else {
+        update({ snapshotDone: false, live: new Map() });
+      }
       flush();
       expect(
         document.querySelector(

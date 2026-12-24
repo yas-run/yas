@@ -66,6 +66,9 @@ export function createOpenTabs(
   const [version, setVersion] = createSignal(0);
   const bump = () => setVersion((n) => n + 1);
   const watches = new Map<string, Watch>();
+  // Keep the last complete snapshot across watch replacements. A peer can
+  // close a tab while this connection is down or the watch is reopening.
+  const previousKeys = new Map<string, Set<string>>();
   const reopenAttempts = new Map<string, number>();
   const [reopenTick, setReopenTick] = createSignal(0);
   let disposed = false;
@@ -82,14 +85,16 @@ export function createOpenTabs(
         watches.set(c.id, watch);
         // The native mirror mutates in place. Compare complete snapshots
         // only, so a reset or a dropped watch never looks like a close.
-        let previousKeys = new Set<string>();
         const update = (mirror: WorkspaceSessionKvMirror) => {
           if (watches.get(c.id) !== watch) return;
           watch.live = mirror.live;
           if (onRemoved && mirror.snapshotDone) {
-            for (const key of mirror.live.keys()) previousKeys.delete(key);
-            if (previousKeys.size) onRemoved(c.id, previousKeys);
-            previousKeys = new Set(mirror.live.keys());
+            const removed = previousKeys.get(c.id);
+            previousKeys.set(c.id, new Set(mirror.live.keys()));
+            if (removed) {
+              for (const key of mirror.live.keys()) removed.delete(key);
+              if (removed.size) onRemoved(c.id, removed);
+            }
           }
           bump();
         };
@@ -122,6 +127,10 @@ export function createOpenTabs(
             // nothing. The effect retries when the connection list changes.
             if (watches.get(c.id) === watch) watches.delete(c.id);
           });
+      }
+      for (const id of previousKeys.keys()) {
+        if (!wanted.has(id) && !current.some((c) => c.id === id))
+          previousKeys.delete(id);
       }
       for (const [id, watch] of [...watches]) {
         if (wanted.has(id)) continue;
