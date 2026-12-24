@@ -962,11 +962,12 @@ describe("WorkspaceSessionStore", () => {
   it.each([
     { operation: "repair", acknowledged: false },
     { operation: "repair", acknowledged: true },
+    { operation: "repair", acknowledged: true, omitted: true },
     { operation: "delete", acknowledged: false },
     { operation: "delete", acknowledged: true },
   ])(
-    "reports $operation when the quarantine list is full (create acknowledged $acknowledged)",
-    async ({ operation, acknowledged }) => {
+    "checks workspace presence with a full quarantine list (%j)",
+    async ({ operation, acknowledged, omitted }) => {
       const backend = new FakeKvBackend();
       const store = new WorkspaceSessionStore(backend.client());
       await store.start();
@@ -979,6 +980,7 @@ describe("WorkspaceSessionStore", () => {
 
       // Occupy every warning slot before this workspace's key. Its exact
       // record is still on the server, even if its create hasn't arrived.
+      if (omitted) watch.mirror.live.delete(key);
       const entry = {
         hash: testHash(100n),
         mtimeNs: 100n,
@@ -1153,6 +1155,44 @@ describe("WorkspaceSessionStore", () => {
       }
       await vi.waitFor(() => expect(store.get(created.id)).toEqual(restored));
       expect(attachment.getSnapshot()).toEqual(restored);
+    },
+  );
+
+  it.each([false, true])(
+    "verifies a watched deletion after an acknowledged workspace was restored (first read fails %s)",
+    async (failFirstRead) => {
+      const backend = new FakeKvBackend();
+      const kv = backend.client();
+      const original = createDefaultStoredWorkspaceSession({ id: id(1) });
+      const key = `${WORKSPACE_SESSION_KEY_PREFIX}${original.id}`;
+      backend.setRaw(key, document(original));
+      const store = new WorkspaceSessionStore(kv);
+      await store.start();
+      const attachment = await store.attach(original.id);
+
+      // The delete reaches the mirror, but a peer restores the same ID
+      // before reconciliation. Its restore notification is still in flight.
+      const [watch] = backend.watches;
+      backend.deleteRaw(key);
+      backend.watches.delete(watch);
+      const restored = { ...original, name: "Restored" };
+      backend.setRaw(key, document(restored));
+      if (failFirstRead) {
+        vi.spyOn(kv, "kvFetch").mockRejectedValueOnce(new Error("offline"));
+        await settle();
+        expect(store.getPresence(original.id)).toBe("quarantined");
+        expect(attachment.getSnapshot()).toEqual(original);
+        watch.options.onUpdate?.(watch.mirror);
+      }
+      await settle();
+      expect(attachment.detached).toBe(false);
+      expect(attachment.getSnapshot()).toEqual(restored);
+      expect(store.getPresence(original.id)).toBe("available");
+
+      backend.watches.add(watch);
+      backend.setRaw(key, document({ ...restored, name: "Renamed" }));
+      await settle();
+      expect(attachment.getSnapshot()?.name).toBe("Renamed");
     },
   );
 

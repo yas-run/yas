@@ -1801,14 +1801,10 @@ export class WorkspaceSessionStore {
     }
     for (const id of unseen) {
       let pending = this.pending.get(id);
-      if (
-        pending === undefined &&
-        (this.entries.has(id) || !this.attachments.has(id))
-      )
-        continue;
-      // Even an acknowledged document can be evicted. Keep its subscription
-      // under verification until we confirm deletion or readmit it. A full
-      // warning list cannot represent the result of the direct lookup.
+      if (pending === undefined && !this.attachments.has(id)) continue;
+      // A watched delete can trail a restore, even for an acknowledged
+      // workspace. Verify before detaching and keep the marker if neither
+      // the document nor its warning fits in the catalogue.
       if (pending === undefined) this.pending.set(id, null);
       const key = workspaceSessionKey(id);
       try {
@@ -1828,7 +1824,10 @@ export class WorkspaceSessionStore {
         // As with an older inline entry, one failed verification leaves
         // this write pending and the watch available for the next update.
         quarantine(quarantined, key, asError(error).message);
-        if (!pending) continue;
+        if (!pending) {
+          preserveLastGood(id);
+          continue;
+        }
       }
       if (
         next.size >= WORKSPACE_SESSION_MAX_CATALOG_ENTRIES ||
