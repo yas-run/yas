@@ -536,3 +536,67 @@ it("keeps a legacy main editor in the dock when a peer parks it", async () => {
   ).toHaveLength(1);
   expect(put).not.toHaveBeenCalled();
 });
+
+it.each(["layout", "registry"])(
+  "drops a peer-closed editor from the dock (%s first)",
+  async (first) => {
+    const watch = vi.spyOn(state.workspace, "watchKv");
+    const bare = "editor:/src/example.ts";
+    const id = tabId(bare);
+    const { current, publish, patch } = await mountWatchedPane(
+      tabWorkspaceRef("dev", id),
+    );
+    const update = watch.mock.calls.find(
+      ([, prefix]) => prefix === "tabs/",
+    )![2]!.onUpdate!;
+    const value = new TextEncoder().encode(bare);
+    const live = new Map([
+      [
+        `tabs/${id}`,
+        { value, size: value.length, hash: new Uint8Array(32), mtimeNs: 1n },
+      ],
+    ]);
+    update({ snapshotDone: true, live });
+    flush();
+    const closePane = () => {
+      publish({
+        ...current(),
+        workspace: {
+          ...current().workspace,
+          assignments: { "0": terminalWorkspaceRef("dev", 1n) },
+        },
+      });
+      flush();
+    };
+    const closeTab = () => {
+      live.clear();
+      update({ snapshotDone: true, live });
+      flush();
+    };
+    if (first === "layout") {
+      closePane();
+      // A watch reset alone does not close a tab.
+      update({ snapshotDone: false, live: new Map() });
+      flush();
+      expect(
+        document.querySelector(
+          '[data-yas-preview-assignment="editor:dev:/src/example.ts"]',
+        ),
+      ).toBeTruthy();
+      closeTab();
+    } else {
+      closeTab();
+      closePane();
+    }
+    await vi.advanceTimersByTimeAsync(100);
+    expect(
+      document.querySelector("[data-yas-pane-id] [data-terminal]"),
+    ).toBeTruthy();
+    expect(
+      document.querySelector(
+        '[data-yas-preview-assignment="editor:dev:/src/example.ts"]',
+      ),
+    ).toBeNull();
+    expect(patch).not.toHaveBeenCalled();
+  },
+);

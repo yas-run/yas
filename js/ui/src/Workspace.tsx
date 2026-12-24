@@ -185,6 +185,7 @@ import {
   MAIN_PANE_SOURCE,
 } from "./ide/tileDrag";
 import {
+  TAB_PREFIX,
   tabId,
   stripConn,
   registerTab,
@@ -2176,7 +2177,23 @@ function WorkspaceScreen(props: {
   }
   // The host-wide open-tab list, mirrored from every connected server's `tabs/`
   // prefix (docs/design/kv.md, ./ide/openTabs.ts).
-  const openTabs = createOpenTabs(workspace, () => wsState().connections);
+  const openTabs = createOpenTabs(
+    workspace,
+    () => wsState().connections,
+    (connectionId, removed) => {
+      // A peer's close must retire the local fallback too. Its pane
+      // removal can arrive either before or after the registry deletion.
+      setLocalTabs((tabs) =>
+        tabs.filter((assignment) => {
+          const tab = stripConn(assignment);
+          return (
+            tab?.connectionId !== connectionId ||
+            !removed.has(TAB_PREFIX + tabId(tab.bare))
+          );
+        }),
+      );
+    },
+  );
   /**
    * The dock: every open tab, on every connected host, that this client is not
    * currently displaying. DERIVED, not stored — which is the whole point:

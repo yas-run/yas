@@ -24,6 +24,7 @@ import { createMemo, createSignal, onCleanup, createEffect } from "solid-js";
 import type {
   YasWorkspace,
   ConnectionId,
+  WorkspaceSessionKvMirror,
   WorkspaceSessionKvWatch,
 } from "@yas-run/core";
 import { TAB_PREFIX, withConn } from "./tabRegistry";
@@ -58,6 +59,7 @@ interface Watch {
 export function createOpenTabs(
   workspace: YasWorkspace,
   connections: () => readonly ConnectionInfo[],
+  onRemoved?: (connectionId: string, keys: ReadonlySet<string>) => void,
 ): () => OpenTab[] {
   // KvMirror.live is a plain Map mutated outside Solid's graph, so the memo
   // below is driven by this counter rather than by the map itself.
@@ -78,12 +80,22 @@ export function createOpenTabs(
         if (watches.has(c.id)) continue;
         const watch: Watch = { handle: null, live: new Map() };
         watches.set(c.id, watch);
+        // The native mirror mutates in place. Compare complete snapshots
+        // only, so a reset or a dropped watch never looks like a close.
+        let previousKeys = new Set<string>();
+        const update = (mirror: WorkspaceSessionKvMirror) => {
+          if (watches.get(c.id) !== watch) return;
+          watch.live = mirror.live;
+          if (onRemoved && mirror.snapshotDone) {
+            for (const key of mirror.live.keys()) previousKeys.delete(key);
+            if (previousKeys.size) onRemoved(c.id, previousKeys);
+            previousKeys = new Set(mirror.live.keys());
+          }
+          bump();
+        };
         void workspace
           .watchKv(c.id as ConnectionId, TAB_PREFIX, {
-            onUpdate: (mirror) => {
-              watch.live = mirror.live;
-              bump();
-            },
+            onUpdate: update,
             onClosed: () => {
               if (watches.get(c.id) !== watch) return;
               watches.delete(c.id);
@@ -102,9 +114,8 @@ export function createOpenTabs(
               return;
             }
             watch.handle = handle;
-            watch.live = handle.mirror.live;
             reopenAttempts.delete(c.id);
-            bump();
+            update(handle.mirror);
           })
           .catch(() => {
             // No kv on this server, or the transport refused: contribute

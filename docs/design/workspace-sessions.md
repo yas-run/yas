@@ -162,6 +162,8 @@ own catalogue or registry. The receiving browser reserves that pane while
 allowing other panes to open and close. A missing tab keeps its pane until
 the registry entry arrives or the pane is reassigned or removed. Resolving
 a tab from the registry leaves its recency and other open views unchanged.
+Opening a reserved tab locally fills its existing pane. A peer closing the
+tab removes its fallback dock entry once the registry reports the deletion.
 For each compositor boot, a peer's placement or parking decision takes
 precedence over an automatic placement that the browser has yet to publish.
 
