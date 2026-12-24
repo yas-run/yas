@@ -3936,7 +3936,13 @@ function WorkspaceScene(props: {
       if (!Number.isInteger(index) || !child) return;
       const ids = floatingPaneIds(child.node, [...props.path, index]);
       if (ctx.soloedPaneId && ids.includes(ctx.soloedPaneId)) return;
-      const paneId = ctx.preferredPane(ids);
+      // This capture handler bypasses LeafPane's ordinary focus request.
+      // Use frame history only for drags outside a pane, such as the title.
+      const clicked =
+        event.target.closest<HTMLElement>("[data-yas-pane-id]")?.dataset
+          .yasPaneId;
+      const paneId =
+        clicked && ids.includes(clicked) ? clicked : ctx.preferredPane(ids);
       if (paneId) ctx.onFocusPane(paneId);
       event.stopPropagation();
       if (event.button === 0) {

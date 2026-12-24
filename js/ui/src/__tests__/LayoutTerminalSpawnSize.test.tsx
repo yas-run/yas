@@ -1453,3 +1453,35 @@ it.each(["pending", "q", "x"])(
     expect(result).toBe("removed");
   },
 );
+
+it.each([0, 2])(
+  "focuses the pane under an Alt-drag in a watched floating split (button %s)",
+  async (button) => {
+    const { mounted, refs } = mountWatchedFrame("horizontal");
+    mounted.arrive(2n);
+    await Promise.resolve();
+    mounted.open(surfaceAssignment("dev", 2n), "0");
+    flush();
+    mounted.open(surfaceAssignment("dev", 1n), "0");
+    flush();
+    // A peer moves the frame's last focused view to its second pane.
+    mounted.restore({ ...refs, "1.0": refs["1.1"], "1.1": refs["1.0"] });
+    const clicked = document.querySelector('[data-yas-pane-id="1.0"]')!;
+    const layer = clicked.closest(
+      "[data-yas-floating-frame-index]",
+    )!.parentElement!;
+    layer.setPointerCapture = vi.fn();
+    clicked.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        pointerId: 7,
+        altKey: true,
+        button,
+      }),
+    );
+    flush();
+    document.dispatchEvent(new PointerEvent("pointerup", { pointerId: 7 }));
+    expect(layer.setPointerCapture).toHaveBeenCalledWith(7);
+    expect(clicked.hasAttribute("data-yas-pane-focused")).toBe(true);
+  },
+);
