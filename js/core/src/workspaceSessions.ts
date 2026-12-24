@@ -712,11 +712,21 @@ export function rebaseWorkspacePatch(
   // window, which has the very same pane path ("0").
   if (
     base.layout === null &&
-    current.layout &&
     workspace.layout &&
     sameLayoutTree(workspace.layout.root, { type: "leaf" })
   ) {
-    delete workspace.layout;
+    if (current.layout) delete workspace.layout;
+    // The launcher can also auto-fill pane 0 with a running terminal.
+    // Keep an already chosen occupant or a peer's explicit park when
+    // both browsers initialize the same empty record.
+    const first = workspace.assignments?.["0"];
+    if (
+      first &&
+      base.assignments &&
+      Object.keys(base.assignments).length === 0 &&
+      (current.assignments["0"] || current.parkedPlacements?.[first])
+    )
+      delete workspace.assignments;
   }
   if (
     base.layout &&

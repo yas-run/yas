@@ -685,3 +685,54 @@ it.each([
   ).toBeNull();
   expect(patch).not.toHaveBeenCalled();
 });
+
+it.each([true, false])(
+  "does not replace a peer's first editor with an auto-filled terminal (layout present %s)",
+  async (withLayout) => {
+    const { current, publish, patch } = mountPane(null);
+    flush();
+    expect(
+      document.querySelector("[data-yas-pane-id] [data-terminal]"),
+    ).toBeTruthy();
+    publish({
+      ...current(),
+      workspace: {
+        ...current().workspace,
+        layout: withLayout ? { name: "Single", root: { type: "leaf" } } : null,
+        assignments: {
+          "0": tabWorkspaceRef("dev", tabId("editor:/src/example.ts")),
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(
+      document.querySelector("[data-yas-pane-id] [data-editor]"),
+    ).toBeTruthy();
+    for (const [edit] of patch.mock.calls) {
+      expect(edit.workspace).not.toHaveProperty("assignments");
+    }
+  },
+);
+
+it("keeps an auto-filled terminal parked if a peer parks it during attach", async () => {
+  const { current, publish, patch } = mountPane(null);
+  flush();
+  const pane = "[data-yas-pane-id] [data-terminal]";
+  expect(document.querySelector(pane)).toBeTruthy();
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      layout: { name: "Single", root: { type: "leaf" } },
+      parkedPlacements: {
+        [terminalWorkspaceRef("dev", 1n)]: { mode: "tiled" },
+      },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(document.querySelector(pane)).toBeNull();
+  for (const [edit] of patch.mock.calls) {
+    expect(edit.workspace).not.toHaveProperty("assignments");
+    expect(edit.workspace).not.toHaveProperty("parkedPlacements");
+  }
+});

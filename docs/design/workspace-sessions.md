@@ -137,7 +137,9 @@ Attached browsers apply layout changes from the catalogue watch in place.
 They match surviving panes by stable resource reference, so moving a pane
 preserves its content and local focus. Reordering an unfocused tab or stack
 group keeps the same child visible, even before the group first receives
-focus.
+focus. When two browsers initialize an empty workspace, a terminal chosen
+automatically by one browser cannot replace a pane the other has filled
+or reopen a terminal it has parked.
 
 The browser updates its saved baseline when changes arrive and keeps any
 pending local edits. When a split or collapse changes pane paths, the browser
