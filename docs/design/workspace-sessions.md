@@ -154,7 +154,9 @@ such as a resize applies only while its original pane paths still exist.
 The store checks this on every CAS attempt so unrelated edits such as
 panel toggles can still commit. Resizes of separate splits and moves of
 different floating frames merge independently. Tiling a floating window
-preserves concurrent moves of frames that kept their paths.
+preserves concurrent moves of frames that kept their paths. When two
+clients tile different windows, matching frame positions alone cannot
+confirm a move. The assignments must also match.
 
 In a single row or column, two divider drags merge when they affect
 separate pairs of panes. If the pairs overlap, the local drag wins on

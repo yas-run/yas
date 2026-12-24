@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import type { WorkspaceSessionWorkspace } from "@yas-run/core";
+import {
+  rebaseWorkspacePatch,
+  type WorkspaceSessionWorkspace,
+} from "@yas-run/core";
 import {
   WorkspaceSessionPatchSequencer,
+  type WorkspaceSessionPatchTarget,
   workspaceSessionPatch,
 } from "../workspaceSessionPersistence";
 
@@ -343,27 +347,70 @@ describe("workspace semantic persistence", () => {
     expect(sequencer.receiveLayout(peer, local)).toBeNull();
   });
 
-  it("keeps a third frame move while two clients tile different windows", () => {
-    const frames = (
-      ...positions: (number | null)[]
-    ): WorkspaceSessionWorkspace => ({
-      ...state(),
-      assignments: { ...state().assignments, "2": "pty:dev:3" },
-      layout: {
-        name: "Floating",
-        root: {
-          type: "split",
-          direction: "workspace",
-          children: positions.map((x) => ({
-            node: { type: "leaf" },
-            weight: 1,
-            ...(x === null
-              ? {}
-              : { rect: { x, y: 10, width: 30, height: 40 } }),
-          })),
-        },
+  const frames = (
+    ...positions: (number | null)[]
+  ): WorkspaceSessionWorkspace => ({
+    ...state(),
+    assignments: { ...state().assignments, "2": "pty:dev:3" },
+    layout: {
+      name: "Floating",
+      root: {
+        type: "split",
+        direction: "workspace",
+        children: positions.map((x) => ({
+          node: { type: "leaf" },
+          weight: 1,
+          ...(x === null ? {} : { rect: { x, y: 10, width: 30, height: 40 } }),
+        })),
       },
-    });
+    },
+  });
+
+  it.each([
+    {
+      scenario: "the peer moved B before the first update",
+      baseline: frames(10, 30, 50),
+      // Tiling C shifts A and B one slot to the right. The peer tiles A
+      // and moves B in the slot that now belongs to A on this client.
+      assignments: { "0": "pty:dev:3", "1": "pty:dev:1", "2": "pty:dev:2" },
+      local: frames(null, 10, 30),
+      first: frames(null, 35, 50),
+      latest: { ...frames(null, 35, 50), soloedPaneId: "0" },
+      expected: { ...frames(null, 10, 30), soloedPaneId: "0" },
+    },
+    {
+      scenario: "the frames initially coincide",
+      baseline: frames(10, 10, 50),
+      // We tile B while a peer tiles A. The geometry is identical until
+      // the peer drags B and C. Only C still occupies the same slot.
+      assignments: { "0": "pty:dev:2", "1": "pty:dev:1", "2": "pty:dev:3" },
+      local: frames(null, 10, 50),
+      first: frames(null, 10, 50),
+      latest: frames(null, 25, 60),
+      expected: frames(null, 10, 60),
+    },
+  ])(
+    "keeps the winning frames through a watch or save when $scenario",
+    ({ baseline, assignments, local, first, latest, expected }) => {
+      const current = { ...local, assignments };
+      const target = {
+        patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
+      };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      expect(sequencer.receiveLayout(first, current)).toBeNull();
+      sequencer.submit(target, current);
+      const [{ workspace }, base] = target.patch.mock.calls[0];
+      const saved = {
+        ...latest,
+        ...rebaseWorkspacePatch(base!, workspace!, latest),
+      };
+      expect(saved).toEqual({ ...expected, assignments });
+      expect(sequencer.receiveLayout(latest, current)).toEqual(saved);
+    },
+  );
+
+  it("keeps a third frame move while two clients tile different windows", () => {
     const target = { patch: vi.fn(async () => {}) };
     const sequencer = new WorkspaceSessionPatchSequencer();
     const baseline = frames(10, 30, 50);

@@ -61,6 +61,12 @@ function layoutPatch(stored: LayoutState, current: LayoutState): LayoutPatch {
   return workspace;
 }
 
+function frameLayer(layout: LayoutPatch["layout"]) {
+  const root = layout?.root;
+  if (root?.type === "split" && root.direction === "workspace")
+    return { root, tiled: root.children.findIndex((child) => !child.rect) };
+}
+
 /** A structural edit replaces all paths together. Other edits carry just
  * the starting values needed to reapply them to the latest workspace. */
 function prepareLayoutPatch(
@@ -82,6 +88,15 @@ function prepareLayoutPatch(
     "assignments" in edit ||
     "soloedPaneId" in edit
   ) {
+    // A competing switch to tiling can match every rectangle before the
+    // occupants match. Keep the pending mode change with its assignments.
+    if (
+      edit.assignments &&
+      assignmentBase &&
+      resizeBase &&
+      frameLayer(resizeBase)?.tiled !== frameLayer(desired.layout)?.tiled
+    )
+      edit.layout = desired.layout;
     base.layout =
       resizeBase &&
       edit.layout &&
@@ -171,7 +186,38 @@ function rebaseLayoutEdit(
     nextBase.autoFill = rebased.assignments?.["0"];
   const before: LayoutPatch = {};
   const merged: LayoutPatch = {};
+  const initial = frameLayer(original.layout);
+  const local = frameLayer(edits.layout);
+  const peer = frameLayer(remote.layout);
   if (
+    initial &&
+    local &&
+    peer &&
+    rebased.layout &&
+    initial.tiled !== local.tiled &&
+    local.tiled === peer.tiled
+  ) {
+    // When two clients tile different windows, reversing the whole edit
+    // would associate moved rectangles with the wrong occupants.
+    // Keep only the original mode until the assignments match. Other
+    // frames are already relative to the latest watched geometry.
+    if (
+      rebased.assignments &&
+      !sameAssignments(rebased.assignments, remote.assignments)
+    ) {
+      nextBase.layout = {
+        ...rebased.layout,
+        root: {
+          ...peer.root,
+          children: peer.root.children.map((child, i) =>
+            i === initial.tiled || i === local.tiled
+              ? { ...child, rect: initial.root.children[i].rect }
+              : child,
+          ),
+        },
+      };
+    }
+  } else if (
     original.layout &&
     edits.layout &&
     remote.layout &&
@@ -403,7 +449,13 @@ export class WorkspaceSessionPatchSequencer {
       if (this.unsentBase.autoFill !== edit.assignments?.["0"])
         delete this.unsentBase.autoFill;
       if (!edit.assignments) delete this.unsentBase.assignments;
-      if (!edit.layout) delete this.unsentBase.layout;
+      if (
+        !edit.layout &&
+        (!this.unsentBase.assignments ||
+          frameLayer(this.unsentBase.layout)?.tiled ===
+            frameLayer(workspace.layout)?.tiled)
+      )
+        delete this.unsentBase.layout;
     }
     this.desired = workspace;
     this.queuedBase = this.unsentBase;
