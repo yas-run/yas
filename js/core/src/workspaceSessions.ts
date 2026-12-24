@@ -1196,7 +1196,6 @@ export class WorkspaceSessionStore {
   private resolveInitial: (() => void) | null = null;
   private rejectInitial: ((error: Error) => void) | null = null;
   private openGeneration = 0;
-  private openInFlight = false;
   private retryAttempt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   /** Serializes catalogue reconciliation with every local state mutation. */
@@ -1287,19 +1286,19 @@ export class WorkspaceSessionStore {
       return Promise.reject(new Error("Workspace store is closed"));
     if (this.snapshot.status === "ready") return Promise.resolve();
     if (this.startPromise) return this.startPromise;
-    this.startPromise = new Promise<void>((resolve, reject) => {
+    const ready = new Promise<void>((resolve, reject) => {
       this.resolveInitial = resolve;
       this.rejectInitial = reject;
     });
+    this.startPromise = ready;
+    // Once started, the retry timer owns reconnection. A save that arrives
+    // while the new watch is loading its snapshot waits for that watch.
     if (!this.started) {
       this.started = true;
       this.setStatus("loading", null);
-      this.openWatch();
-    } else if (!this.openInFlight && this.retryTimer === null) {
-      this.setStatus("loading", this.snapshot.error);
-      this.openWatch();
+      void this.openWatch();
     }
-    return this.startPromise;
+    return ready;
   }
 
   close(): void {
@@ -1579,46 +1578,36 @@ export class WorkspaceSessionStore {
     });
   }
 
-  private openWatch(): void {
-    if (!this.started || this.openInFlight || this.retryTimer !== null) return;
-    this.openInFlight = true;
+  private async openWatch(): Promise<void> {
+    if (!this.started) return;
     const generation = ++this.openGeneration;
-    let kv: WorkspaceSessionKv;
     try {
       if (this.yasConnection) {
         this.ownedKv?.dispose();
         this.ownedKv = this.yasKvFactory(this.yasConnection);
         this.kv = this.ownedKv;
       }
-      if (!this.kv) throw new Error("Workspace KV is unavailable");
-      kv = this.kv;
-    } catch (error) {
-      this.openInFlight = false;
-      this.watchFailed(generation, asError(error));
-      return;
-    }
-    void kv
-      .watchKv(WORKSPACE_SESSION_KEY_PREFIX, {
+      const kv = this.kv;
+      if (!kv) throw new Error("Workspace KV is unavailable");
+      const watch = await kv.watchKv(WORKSPACE_SESSION_KEY_PREFIX, {
         inlineMax: WATCH_INLINE_MAX,
         onUpdate: (mirror) => this.enqueueReconcile(generation, kv, mirror),
         onClosed: (error) => this.watchFailed(generation, error),
-      })
-      .then((watch) => {
-        if (!this.started || generation !== this.openGeneration) {
-          watch.close();
-          return;
-        }
-        this.openInFlight = false;
-        this.watch = watch;
-        this.enqueueReconcile(generation, kv, watch.mirror);
-      })
-      .catch((error: unknown) => this.watchFailed(generation, asError(error)));
+      });
+      if (!this.started || generation !== this.openGeneration) {
+        watch.close();
+        return;
+      }
+      this.watch = watch;
+      this.enqueueReconcile(generation, kv, watch.mirror);
+    } catch (error) {
+      this.watchFailed(generation, asError(error));
+    }
   }
 
   private watchFailed(generation: number, error: Error): void {
     if (!this.started || generation !== this.openGeneration) return;
     this.openGeneration++;
-    this.openInFlight = false;
     this.watch?.close();
     this.watch = null;
     this.rejectStart(error);
@@ -1634,7 +1623,7 @@ export class WorkspaceSessionStore {
     const delay = Math.min(5_000, 100 * 2 ** Math.min(this.retryAttempt++, 6));
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      this.openWatch();
+      void this.openWatch();
     }, delay);
   }
 
@@ -1679,10 +1668,11 @@ export class WorkspaceSessionStore {
       snapshotDone: boolean;
     },
   ): Promise<void> {
-    if (!this.started || generation !== this.openGeneration) return;
-    // Native YAS snapshot construction is transactional.
-    // Never replace the last good catalogue with a partial recovery snapshot.
-    if (!mirror.snapshotDone) return;
+    // A watch can reset while a large record is being fetched, and a
+    // subscriber can close the store while the catalogue is published.
+    const active = () =>
+      this.started && generation === this.openGeneration && mirror.snapshotDone;
+    if (!active()) return;
     const records = [...mirror.live.entries()]
       .filter(([key]) => key.startsWith(WORKSPACE_SESSION_KEY_PREFIX))
       .sort(([a], [b]) => a.localeCompare(b));
@@ -1859,7 +1849,7 @@ export class WorkspaceSessionStore {
       retainedBytes += pending.indexed.retainedBytes;
       next.set(id, pending.indexed);
     }
-    if (!this.started || generation !== this.openGeneration) return;
+    if (!active()) return;
     // A restore can overtake a snapshot or even a lookup that saw a
     // deletion. Keep the subscription until the queued pass verifies that
     // the new entry is a restore, not a delayed write acknowledgement.
@@ -1905,7 +1895,7 @@ export class WorkspaceSessionStore {
       );
     }
     this.commitCatalog(next, quarantined);
-    if (mirror.snapshotDone) {
+    if (active()) {
       this.retryAttempt = 0;
       this.setStatus(
         "ready",

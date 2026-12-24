@@ -1118,34 +1118,43 @@ describe("WorkspaceSessionStore", () => {
     expect(attachment.getSnapshot()).toEqual(latest);
   });
 
-  it("keeps the subscription when a workspace returns during another fetch", async () => {
-    const backend = new FakeKvBackend();
-    const kv = backend.client();
-    const store = new WorkspaceSessionStore(kv);
-    await store.start();
-    const created = await store.create({ id: id(1) });
-    const attachment = await store.attach(created.id);
-    const key = `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`;
-    const restored = { ...created, name: "Restored" };
-    const other = createDefaultStoredWorkspaceSession({
-      id: id(2),
-      workspace: workspace({ name: "Large", root: largeTree() }),
-    });
-    // The first pass sees the deletion, but a restore reaches the mirror
-    // before that pass can publish the other, metadata-only workspace.
-    const fetch = kv.kvFetch;
-    vi.spyOn(kv, "kvFetch").mockImplementationOnce((otherKey) => {
-      backend.setRaw(key, document(restored));
-      return fetch(otherKey);
-    });
-    backend.deleteRaw(key);
-    backend.setRaw(
-      `${WORKSPACE_SESSION_KEY_PREFIX}${other.id}`,
-      document(other),
-    );
-    await vi.waitFor(() => expect(store.get(created.id)).toEqual(restored));
-    expect(attachment.getSnapshot()).toEqual(restored);
-  });
+  it.each(["update", "reset"])(
+    "keeps the subscription when a watch %s overtakes a catalogue fetch",
+    async (event) => {
+      const backend = new FakeKvBackend();
+      const kv = backend.client();
+      const store = new WorkspaceSessionStore(kv);
+      await store.start();
+      const created = await store.create({ id: id(1) });
+      const attachment = await store.attach(created.id);
+      const key = `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`;
+      const restored = { ...created, name: "Restored" };
+      const other = createDefaultStoredWorkspaceSession({
+        id: id(2),
+        workspace: workspace({ name: "Large", root: largeTree() }),
+      });
+      // A restore or the start of a recovery snapshot reaches the mirror
+      // before the deletion can be published alongside the large record.
+      const fetch = kv.kvFetch;
+      vi.spyOn(kv, "kvFetch").mockImplementationOnce((otherKey) => {
+        if (event === "reset") backend.partialSnapshot([]);
+        else backend.setRaw(key, document(restored));
+        return fetch(otherKey);
+      });
+      backend.deleteRaw(key);
+      backend.setRaw(
+        `${WORKSPACE_SESSION_KEY_PREFIX}${other.id}`,
+        document(other),
+      );
+      if (event === "reset") {
+        await settle();
+        expect(attachment.getSnapshot()).toEqual(created);
+        backend.setRaw(key, document(restored));
+      }
+      await vi.waitFor(() => expect(store.get(created.id)).toEqual(restored));
+      expect(attachment.getSnapshot()).toEqual(restored);
+    },
+  );
 
   it.each(["watch", "attach", "update"])(
     "keeps the subscription when a restore overtakes a missing %s result",
@@ -2445,33 +2454,93 @@ describe("WorkspaceSessionStore", () => {
     expect(backend.puts.length + backend.deletes.length).toBe(mutations);
   });
 
-  it("rejects an unavailable raw-YAS first open, then recovers with a fresh adapter", async () => {
+  it("stays closed when a listener disposes the store during a catalogue update", async () => {
+    const backend = new FakeKvBackend();
+    const store = new WorkspaceSessionStore(backend.client());
+    await store.start();
+    const unsubscribe = store.subscribe(() => {
+      unsubscribe();
+      store.close();
+    });
+    const peer = createDefaultStoredWorkspaceSession({ id: id(1) });
+    backend.setRaw(`${WORKSPACE_SESSION_KEY_PREFIX}${peer.id}`, document(peer));
+    await settle();
+    expect(store.getSnapshot().status).toBe("closed");
+    await expect(store.start()).rejects.toThrow("closed");
+  });
+
+  it("keeps the recovering watch when a layout save arrives during its first snapshot", async () => {
     vi.useFakeTimers();
     const backend = new FakeKvBackend();
-    const good = backend.client();
-    let factories = 0;
+    const kv = backend.client();
+    const yasKvFactory = vi.fn(() => ({ ...kv, dispose: vi.fn() }));
     const store = new WorkspaceSessionStore({} as YasConnection, {
-      yasKvFactory: () => {
-        factories++;
-        return {
-          ...good,
-          watchKv:
-            factories === 1
-              ? async () => {
-                  throw new Error("KV family unavailable");
-                }
-              : good.watchKv,
-          dispose: () => undefined,
-        };
-      },
+      yasKvFactory,
     });
+    await store.start();
+    const created = await store.create({ id: id(1) });
+    const attachment = await store.attach(created.id);
 
-    await expect(store.start()).rejects.toThrow("KV family unavailable");
-    expect(store.getSnapshot().status).toBe("loading");
-    const retry = store.start();
+    backend.closeWatches(new Error("disconnected"));
+    // The replacement watch has opened but its large record still needs a
+    // separate fetch. A new edit should wait for this read to finish.
+    const key = `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`;
+    const layout = { name: "Large", root: largeTree() };
+    backend.setRaw(key, document({ ...created, workspace: workspace(layout) }));
+    const gate = deferred();
+    const fetch = kv.kvFetch;
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce(async (key) => {
+      await gate.promise;
+      return fetch(key);
+    });
     await vi.advanceTimersByTimeAsync(100);
-    await retry;
-    expect(factories).toBe(2);
-    expect(store.getSnapshot().status).toBe("ready");
+    expect(store.getSnapshot().status).toBe("loading");
+
+    const assignments = { "0": "terminal:dev:1" };
+    const saving = attachment.update({ workspace: { assignments } });
+    gate.resolve();
+    await saving;
+    expect(attachment.getSnapshot()?.workspace).toMatchObject({
+      layout,
+      assignments,
+    });
+    expect(yasKvFactory).toHaveBeenCalledTimes(2);
+    expect(backend.watches.size).toBe(1);
+    store.close();
   });
+
+  it.each(["adapter", "watch"])(
+    "rejects an unavailable initial YAS %s, then recovers with a fresh adapter",
+    async (failure) => {
+      vi.useFakeTimers();
+      const backend = new FakeKvBackend();
+      const good = backend.client();
+      let factories = 0;
+      const store = new WorkspaceSessionStore({} as YasConnection, {
+        yasKvFactory: () => {
+          factories++;
+          if (factories === 1 && failure === "adapter")
+            throw new Error("KV family unavailable");
+          return {
+            ...good,
+            watchKv:
+              factories === 1
+                ? async () => {
+                    throw new Error("KV family unavailable");
+                  }
+                : good.watchKv,
+            dispose: () => undefined,
+          };
+        },
+      });
+
+      await expect(store.start()).rejects.toThrow("KV family unavailable");
+      expect(store.getSnapshot().status).toBe("loading");
+      const retry = store.start();
+      await vi.advanceTimersByTimeAsync(100);
+      await retry;
+      expect(factories).toBe(2);
+      expect(store.getSnapshot().status).toBe("ready");
+    },
+  );
 });
