@@ -98,6 +98,7 @@ function mountLayout(occupied: boolean) {
   const create = vi.fn();
   let reserve: ReserveTerminalPane | undefined;
   let open!: (value: string, paneId: string) => boolean;
+  let split!: (value: string, paneId: string) => void;
   let addFloating!: (value: string) => boolean;
   let addManaged!: (value: string) => boolean;
   let park!: (paneId: string) => void;
@@ -131,6 +132,9 @@ function mountLayout(occupied: boolean) {
         onOpenInContainer={(fn) => {
           open = fn;
         }}
+        onSplitPane={(fn) => {
+          split = fn;
+        }}
         onAddFloatingWindow={(fn) => {
           addFloating = fn;
         }}
@@ -157,6 +161,7 @@ function mountLayout(occupied: boolean) {
     },
     create,
     open,
+    split,
     addFloating,
     addManaged,
     park,
@@ -216,6 +221,54 @@ it("keeps a measured split through a watched update while CREATE is pending", as
   const reservation = await mounted.reserve()("0", "split");
   mounted.restore({ "0": terminalWorkspaceRef("dev", 1n) });
 
+  expect(reservation?.commit("new")).toBe(true);
+  flush();
+  expect(mounted.assignments()).toEqual({ "0": "old", "1": "new" });
+});
+
+it("splits beside the survivor when a peer removes the CREATE target", async () => {
+  const mounted = mountLayout(true);
+  await Promise.resolve();
+  mounted.arrive(2n);
+  mounted.open(surfaceAssignment("dev", 2n), "0");
+  flush();
+  const reservation = await mounted.reserve()("1", "split");
+  const terminal = terminalWorkspaceRef("dev", 1n);
+  mounted.restore(
+    { "0": terminal },
+    {
+      name: "Survivor",
+      root: { type: "leaf" },
+    },
+  );
+
+  expect(reservation?.commit("new")).toBe(false);
+  mounted.split("new", "1");
+  flush();
+  expect(mounted.assignments()).toEqual({ "0": "old", "1": "new" });
+  expect(mounted.refs()).toEqual({ "0": terminal });
+});
+
+it("keeps a pending command launch through a watched resize", async () => {
+  const mounted = mountLayout(true);
+  const layout = (weight: number): WorkspaceLayout => ({
+    name: "Command",
+    root: {
+      type: "split",
+      direction: "horizontal",
+      children: [
+        { node: { type: "leaf" }, weight: 1 },
+        { node: { type: "leaf", command: "top" }, weight },
+      ],
+    },
+  });
+  const refs = { "0": terminalWorkspaceRef("dev", 1n) };
+  mounted.restore(refs, layout(1));
+  expect(mounted.create).toHaveBeenCalledExactlyOnceWith("1", "top");
+  const reservation = await mounted.reserve()("1");
+
+  mounted.restore(refs, layout(2));
+  expect(mounted.create).toHaveBeenCalledTimes(1);
   expect(reservation?.commit("new")).toBe(true);
   flush();
   expect(mounted.assignments()).toEqual({ "0": "old", "1": "new" });

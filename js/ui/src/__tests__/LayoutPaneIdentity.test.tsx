@@ -337,3 +337,69 @@ it.each(["stale", "missing"] as const)(
     });
   },
 );
+
+it.each(["tabs", "stacking"] as const)(
+  "keeps the active child of unfocused %s when a peer reorders it",
+  async (direction) => {
+    const layout: WorkspaceLayout = {
+      name: "Tabs and sibling",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: [
+          { node: { type: "leaf" }, weight: 1 },
+          {
+            node: {
+              type: "split",
+              direction,
+              children: [
+                { node: { type: "leaf" }, weight: 1 },
+                { node: { type: "leaf" }, weight: 1 },
+              ],
+            },
+            weight: 1,
+          },
+        ],
+      },
+    };
+    const [reordered, reorder] = createSignal(false);
+    let focus!: (paneId: string) => void;
+    dispose = render(
+      () => (
+        <LayoutContainer
+          layout={layout}
+          restoreKey={String(reordered())}
+          storedAssignments={{
+            "0": terminalWorkspaceRef("dev", 1n),
+            "1.0": terminalWorkspaceRef("dev", reordered() ? 3n : 2n),
+            "1.1": terminalWorkspaceRef("dev", reordered() ? 2n : 3n),
+          }}
+          storedFocusedPaneId="1.1"
+          onLayoutChange={() => {}}
+          connectionId="dev"
+          palette={PALETTES[0]}
+          fontFamily="monospace"
+          fontSize={14}
+          focusedSessionId={null}
+          lruSessionIds={[]}
+          onFocusSession={() => {}}
+          onFocusPane={(fn) => {
+            focus = fn;
+          }}
+        />
+      ),
+      document.body,
+    );
+    await Promise.resolve();
+    focus("0");
+    await Promise.resolve();
+    const active = document.querySelector(
+      'canvas[data-resource="terminal:3"]',
+    )!;
+    expect(active.closest('[style*="display: none"]')).toBeNull();
+    reorder(true);
+    await Promise.resolve();
+    expect(active.closest('[data-yas-pane-id="1.0"]')).toBeTruthy();
+    expect(active.closest('[style*="display: none"]')).toBeNull();
+  },
+);

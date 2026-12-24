@@ -826,7 +826,7 @@ export function LayoutContainer(props: {
     }),
   );
   let layoutElement!: HTMLDivElement;
-  let recentPaneIds: string[] = [];
+  const [recentPaneIds, setRecentPaneIds] = createSignal<string[]>([]);
   /** Sway-style layout intent, consumed by the next populated open. */
   const [nextSplitDirection, setNextSplitDirection] =
     createSignal<TiledLayout | null>(null);
@@ -888,10 +888,10 @@ export function LayoutContainer(props: {
 
   createEffect(focusedPaneId, (paneId) => {
     if (!paneId) return;
-    recentPaneIds = [
+    setRecentPaneIds((ids) => [
       paneId,
-      ...recentPaneIds.filter((candidate) => candidate !== paneId),
-    ];
+      ...ids.filter((candidate) => candidate !== paneId),
+    ]);
   });
 
   // Both keyboard navigation and floating stacking order are local. When
@@ -900,7 +900,7 @@ export function LayoutContainer(props: {
     paths: ReadonlyMap<string, string>,
     nextRoot: LayoutNode,
   ) {
-    recentPaneIds = recentPaneIds.flatMap((id) => paths.get(id) ?? []);
+    setRecentPaneIds((ids) => ids.flatMap((id) => paths.get(id) ?? []));
     setRaiseOrder((order) => {
       if (!order.length) return order;
       // A frame containing tabs is raised as a unit. Follow its first
@@ -1065,13 +1065,15 @@ export function LayoutContainer(props: {
       if (
         awaitingCatalogue.has(ref) ||
         !parsed ||
+        // Tab registration can follow even the initial workspace snapshot
+        // and a completed point lookup on a ready connection.
+        parsed.kind === "tab" ||
         !snapshots.some((c) => c.id === parsed.connectionId && c.ready)
       ) {
         retained.add(leaf);
-      } else if (parsed.kind !== "tab" && !leaf.command) {
+      } else if (!leaf.command) {
         // The last window leaves a launcher, so pruning may keep the tree
-        // intact. Release its dead native ref even in that case. A missing
-        // tab record can still arrive independently of connection readiness.
+        // intact. Release its dead native ref even in that case.
         forgetPendingRef(id);
       }
     }
@@ -1166,20 +1168,23 @@ export function LayoutContainer(props: {
     },
   );
 
+  // A peer can remove a target during a drag or terminal CREATE. Resolve
+  // its replacement before splitting so a stale path cannot turn a split
+  // into an assignment that evicts the remaining occupant.
+  function currentPaneId(requested: string): string {
+    const ids = paneIds();
+    if (ids.includes(requested)) return requested;
+    const focused = focusedPaneId();
+    return focused && ids.includes(focused) ? focused : (ids[0] ?? requested);
+  }
+
   function moveToPane(
     value: string,
     targetPaneId: string,
     fromPaneId?: string,
   ) {
-    // Guard against a stale pane id (e.g. a caller still holding a pane path
-    // from a previous layout): writing the tile to a non-existent pane would
-    // silently render nothing. Fall back to the focused pane, then the first.
     const valid = paneIds();
-    let pane = targetPaneId;
-    if (!valid.includes(pane)) {
-      const fp = focusedPaneId();
-      pane = fp && valid.includes(fp) ? fp : (valid[0] ?? targetPaneId);
-    }
+    const pane = currentPaneId(targetPaneId);
     const previous = layoutState().assignments;
     // The watch can rekey a pane during a drag. Use the same live owner for
     // grouping, swapping and moving stable refs, even if the browser dropped
@@ -1295,11 +1300,7 @@ export function LayoutContainer(props: {
    * an explicit tabbed container or an explicit center-drop grouping action. */
   function openInContainer(value: string, targetPaneId: string): boolean {
     const ids = paneIds();
-    // A peer may have changed the pane paths during terminal creation.
-    if (!ids.includes(targetPaneId)) {
-      targetPaneId = focusedPaneId() ?? ids[0];
-      if (!ids.includes(targetPaneId)) return false;
-    }
+    targetPaneId = currentPaneId(targetPaneId);
     const shown = ids.find(
       (paneId) => layoutState().assignments[paneId] === value,
     );
@@ -1366,6 +1367,7 @@ export function LayoutContainer(props: {
     targetPaneId: string,
     requestedDirection?: "horizontal" | "vertical",
   ) {
+    targetPaneId = currentPaneId(targetPaneId);
     const targetElement = layoutElement?.querySelector<HTMLElement>(
       `[data-yas-pane-id="${targetPaneId}"]`,
     );
@@ -1896,7 +1898,7 @@ export function LayoutContainer(props: {
       visiblePaneRects(),
       paneId,
       direction,
-      recentPaneIds,
+      recentPaneIds(),
     );
   }
 
@@ -2049,7 +2051,7 @@ export function LayoutContainer(props: {
       : modes.floating;
     if (targets.length === 0) return;
     const target =
-      recentPaneIds.find((paneId) => targets.includes(paneId)) ??
+      recentPaneIds().find((paneId) => targets.includes(paneId)) ??
       targets[targets.length - 1];
     focusPane(target);
     if (paneIsFloating(root(), target)) raisePane(target.split(".")[0]);
@@ -2215,8 +2217,20 @@ export function LayoutContainer(props: {
     (register) => register?.(restoreParkedWindow),
   );
 
-  // Remember last active tab per tabs container so switching away doesn't reset.
-  const tabMemory: Record<string, number> = {};
+  // Each tab group shows its most recently focused child, even when a
+  // peer reorders an unfocused group. Use current paths from local history.
+  const tabMemory = createMemo(() => {
+    const active: Record<string, number> = {};
+    for (const id of [focusedPaneId(), ...recentPaneIds()]) {
+      if (!id) continue;
+      let parent = "";
+      for (const index of id.split(".")) {
+        active[parent] ??= Number(index);
+        parent = parent ? `${parent}.${index}` : index;
+      }
+    }
+    return active;
+  });
 
   // Stack keys are registered only while a layout is mounted. This keeps the
   // action map honest: spatial commands do not appear without a tree to walk.
@@ -2607,7 +2621,9 @@ export function LayoutContainer(props: {
     get surfaceTouchMode() {
       return props.surfaceTouchMode ?? "direct";
     },
-    tabMemory,
+    get tabMemory() {
+      return tabMemory();
+    },
     get onRender() {
       return props.onRender;
     },
@@ -2877,32 +2893,12 @@ function PaneNode(props: {
           {(() => {
             const theme = () => themeFor(ctx.palette);
             const scale = () => uiScale(ctx.fontSize);
-            const tabKey = () => path().join(".") || "root";
             let tabContainer!: HTMLDivElement;
-
-            const activeTab = () => {
-              const focusedPrefix = props.focusedPaneId ?? "";
-              const s = split();
-              let active = -1;
-              for (let i = 0; i < s.children.length; i++) {
-                const childPrefix = [...path(), i].join(".");
-                if (
-                  focusedPrefix === childPrefix ||
-                  focusedPrefix.startsWith(childPrefix + ".")
-                ) {
-                  active = i;
-                  break;
-                }
-              }
-              if (active >= 0) {
-                ctx.tabMemory[tabKey()] = active;
-                return active;
-              }
-              return Math.min(
-                ctx.tabMemory[tabKey()] ?? 0,
-                s.children.length - 1,
+            const activeTab = () =>
+              Math.min(
+                ctx.tabMemory[path().join(".")] ?? 0,
+                split().children.length - 1,
               );
-            };
 
             const childPaneIds = (
               child: LayoutChild,

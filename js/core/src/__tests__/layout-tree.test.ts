@@ -284,6 +284,29 @@ describe("carryAssignmentsToPanes", () => {
     });
   });
 
+  it("reserves only one slot for duplicate unresolved references", () => {
+    const currentPanes = enumeratePanes({
+      type: "split",
+      direction: "horizontal",
+      children: [
+        { node: { type: "leaf" }, weight: 1 },
+        { node: { type: "leaf" }, weight: 1 },
+        { node: { type: "leaf" }, weight: 1 },
+      ],
+    });
+    const ref = "terminal:offline:7";
+    const result = carryAssignmentsToPanes({
+      currentPanes,
+      nextPanes: currentPanes.slice(0, 2),
+      previous: { assignments: { "0": null, "1": null, "2": "session-1" } },
+      stableRefs: { "0": ref, "1": ref, "2": "terminal:local:1" },
+      liveSessionIds: ["session-1"],
+    });
+
+    expect(result.stableRefs).toEqual({ "0": ref, "1": "terminal:local:1" });
+    expect(result.assignments).toEqual({ "0": null, "1": "session-1" });
+  });
+
   it("collapses duplicate restored windows to one owner", () => {
     const currentPanes = enumeratePanes({
       type: "split",

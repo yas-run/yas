@@ -349,6 +349,7 @@ export function carryAssignmentsToPanes({
 }): LayoutAssignments & { stableRefs?: Record<string, string> } {
   const live = new Set(liveSessionIds);
   const seen = new Set<string>();
+  const seenRefs = new Set<string>();
   const targets = nextPanes.filter(({ leaf }) => !leaf.command);
   const next = assignSessionsToPanes(nextPanes, []);
   const nextRefs: Record<string, string> = {};
@@ -356,13 +357,18 @@ export function carryAssignmentsToPanes({
   for (const { id } of currentPanes) {
     const value = previous.assignments[id];
     const ref = stableRefs?.[id];
-    if (value != null && seen.has(value)) continue;
+    if (ref && seenRefs.has(ref)) continue;
     const available =
-      value != null && (isContentAssignment(value) || live.has(value));
+      value != null &&
+      !seen.has(value) &&
+      (isContentAssignment(value) || live.has(value));
     if (!ref && !available) continue;
     const target = targets[index++];
     if (!target) break;
-    if (ref) nextRefs[target.id] = ref;
+    if (ref) {
+      seenRefs.add(ref);
+      nextRefs[target.id] = ref;
+    }
     if (available) {
       seen.add(value);
       next.assignments[target.id] = value;

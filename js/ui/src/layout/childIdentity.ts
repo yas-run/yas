@@ -15,11 +15,13 @@ export function retainAssignedLeaves(
   nextRefs: Readonly<Record<string, string>>,
 ): LayoutNode {
   const available = new Map<string, LayoutLeaf>();
+  const unassignedCommands = new Map<string, LayoutLeaf>();
   const oldLeaves = new Map<LayoutLeaf, string | undefined>();
   for (const { id, leaf } of enumeratePanes(previous)) {
     if (oldLeaves.has(leaf)) continue;
     const ref = previousRefs[id];
     if (ref && !available.has(ref)) available.set(ref, leaf);
+    if (!ref && leaf.command) unassignedCommands.set(id, leaf);
     oldLeaves.set(leaf, ref);
   }
 
@@ -34,13 +36,22 @@ export function retainAssignedLeaves(
   indexGroups(previous);
 
   const panes = enumeratePanes(next);
+  // A command has no stable ref until CREATE returns. A resize at the same
+  // path must preserve its reservation and the mounted pane's launch flag.
+  // Leave an existing leaf alone if the tree already moved it elsewhere.
+  if (unassignedCommands.size) {
+    const incomingLeaves = new Set(panes.map(({ leaf }) => leaf));
+    for (const [id, leaf] of unassignedCommands)
+      if (incomingLeaves.has(leaf)) unassignedCommands.delete(id);
+  }
   let index = 0;
   function visit(node: LayoutNode): LayoutNode {
     if (node.type === "leaf") {
-      const ref = nextRefs[panes[index++].id];
-      const retained = available.get(ref);
+      const id = panes[index++].id;
+      const ref = nextRefs[id];
+      const retained = ref ? available.get(ref) : unassignedCommands.get(id);
       if (retained && sameLayoutTree(retained, node)) {
-        available.delete(ref);
+        if (ref) available.delete(ref);
         return retained;
       }
       // An unchanged empty leaf can be reserved by an in-flight terminal
