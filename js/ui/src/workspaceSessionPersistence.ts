@@ -102,7 +102,7 @@ function prepareLayoutPatch(
   return base;
 }
 
-function hasDisplacedAssignment(
+function hasLinkedAssignments(
   before: Assignments,
   edit: Assignments,
   remote: Assignments,
@@ -110,9 +110,18 @@ function hasDisplacedAssignment(
 ): boolean {
   const displaced = (id: string) =>
     before[id] === edit[id] && remote[id] !== merged[id];
-  return (
-    Object.keys(remote).some(displaced) || Object.keys(merged).some(displaced)
-  );
+  if (
+    Object.keys(remote).some(displaced) ||
+    Object.keys(merged).some(displaced)
+  )
+    return true;
+  // A local move links the source and destination even if a watch already
+  // matches one of them. Retain the original owners until the whole move lands.
+  const removed = new Set<string>();
+  for (const id of Object.keys(before)) {
+    if (before[id] !== edit[id]) removed.add(before[id]);
+  }
+  return Object.values(edit).some((ref) => removed.has(ref));
 }
 
 function rebaseLayout(
@@ -171,7 +180,7 @@ function rebaseLayoutEdit(
     original.assignments &&
     edits.assignments &&
     rebased.assignments &&
-    hasDisplacedAssignment(
+    hasLinkedAssignments(
       original.assignments,
       edits.assignments,
       remote.assignments,
@@ -280,6 +289,10 @@ export class WorkspaceSessionPatchSequencer {
   private disposed = false;
   private finishing = false;
 
+  constructor(
+    private readonly onWrite?: (sent: WorkspaceSessionWorkspace) => void,
+  ) {}
+
   reset(
     target: WorkspaceSessionPatchTarget | null,
     baseline: WorkspaceSessionWorkspace,
@@ -300,6 +313,9 @@ export class WorkspaceSessionPatchSequencer {
   receiveLayout(
     stored: WorkspaceSessionWorkspace,
     current: WorkspaceSessionWorkspace,
+    prepareQueued?: (
+      queued: WorkspaceSessionWorkspace,
+    ) => WorkspaceSessionWorkspace,
   ): WorkspaceSessionWorkspace | null {
     if (!this.committed || !this.desired) return null;
     const incoming = layoutPatch(this.committed, stored);
@@ -329,11 +345,17 @@ export class WorkspaceSessionPatchSequencer {
       };
     }
     const next = pending?.expected ?? this.committed;
-    const queued = rebaseLayout(base, this.desired, next, this.queuedBase);
-    this.desired = queued.workspace;
-    this.queuedBase = queued.displaced;
     const merged = rebaseLayout(base, current, next, this.unsentBase);
     this.unsentBase = merged.displaced;
+    // Automatic placements are reapplied by the UI only when it installs
+    // a new layout. An echo of an earlier save must leave them queued.
+    const desired =
+      merged.workspace === current
+        ? this.desired
+        : (prepareQueued?.(this.desired) ?? this.desired);
+    const queued = rebaseLayout(base, desired, next, this.queuedBase);
+    this.desired = queued.workspace;
+    this.queuedBase = queued.displaced;
     return merged.workspace === current ? null : merged.workspace;
   }
 
@@ -431,6 +453,7 @@ export class WorkspaceSessionPatchSequencer {
     }
     const pending = { expected: desired, intent: { base, edit } };
     this.inFlight = pending;
+    this.onWrite?.(desired);
     const write = Object.keys(base).length
       ? target.patch(patch, base)
       : target.patch(patch);

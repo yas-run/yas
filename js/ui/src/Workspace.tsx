@@ -4211,90 +4211,107 @@ function WorkspaceScreen(props: {
     return placed;
   }
 
-  // Automatic splits can precede a peer's explicit placement by one turn.
-  // Remove those insertions before merging, otherwise a speculative tree
-  // change takes precedence over the peer's entire layout.
-  function beforeSurfacePlacements(
+  // An automatic split can be both on screen and queued behind an earlier
+  // save. Remove it from both trees before merging the peer's layout.
+  function pendingSurfacePlacements(
     current: WorkspaceSessionWorkspace,
     stored: WorkspaceSessionWorkspace,
     previous?: WorkspaceSessionWorkspace,
-  ): WorkspaceSessionWorkspace {
-    if (!unpublishedSurfaceArrivals.size || !current.layout) return current;
+  ) {
+    if (!unpublishedSurfaceArrivals.size || !current.layout) return;
     const placed = changedPlacements(stored, previous);
-    const assignments = { ...current.assignments };
-    const panes = new Map(
-      Object.entries(assignments).map(([pane, ref]) => [ref, pane]),
-    );
+    const ownersOf = (snapshot: WorkspaceSessionWorkspace) =>
+      new Map(
+        Object.entries(snapshot.assignments).map(([pane, ref]) => [ref, pane]),
+      );
+    const panes = ownersOf(current);
     const live = layoutAssignments()?.assignments ?? {};
     const arrivals = [...unpublishedSurfaceArrivals].flatMap(([ref, prior]) => {
       const pane = panes.get(ref);
       const assignment = pane && live[pane];
-      return pane && assignment ? [{ ref, prior, pane, assignment }] : [];
+      return assignment ? [{ ref, prior, assignment }] : [];
     });
-    if (!arrivals.length) return current;
+    if (!arrivals.length) return;
     // A peer may split for a different surface or park an existing window.
     // Reapply our automatic insertions to that layout too.
     if (!arrivals.some(({ ref }) => placed.has(ref))) {
       const changed =
         previous && workspaceSessionPatch(previous, stored)?.workspace;
-      if (!changed || (!("layout" in changed) && !changed.assignments))
-        return current;
+      if (!changed || (!("layout" in changed) && !changed.assignments)) return;
     }
-    const parked = { ...current.parkedPlacements };
-    const initialFocus = current.focusedPaneId && live[current.focusedPaneId];
-    let focus = initialFocus;
-    let previousSolo: string | null = null;
-    // A single watch can cover several consecutive launches. Unwind the
-    // automatic focus changes in reverse arrival order, independent of how
-    // the panes are ordered in the tree.
-    for (const { ref, prior, pane, assignment } of [...arrivals].reverse()) {
-      previousSolo ??= prior.soloedPaneId;
-      if (assignment === focus) focus = prior.focus;
-      delete assignments[pane];
-      // Automatic placement also consumes any frame from an earlier boot.
-      // Undo that removal so it cannot override a peer's newly parked frame.
-      const frame = previous?.parkedPlacements?.[ref];
-      if (frame) parked[ref] = frame;
-      if (placed.has(ref)) unpublishedSurfaceArrivals.delete(ref);
+    function reapply(next: WorkspaceSessionWorkspace) {
+      const initialFocus = current.focusedPaneId && live[current.focusedPaneId];
+      let focus = initialFocus;
+      // Unwind automatic focus changes in reverse arrival order, independent
+      // of how the panes are ordered in the tree.
+      for (const { ref, prior, assignment } of [...arrivals].reverse()) {
+        if (assignment === focus) focus = prior.focus;
+        if (placed.has(ref)) unpublishedSurfaceArrivals.delete(ref);
+      }
+      if (focus && focus !== initialFocus) {
+        const previousPane = Object.entries(live).find(
+          ([, occupant]) => occupant === focus,
+        )?.[0];
+        if (previousPane) focusPaneFn?.(previousPane);
+      }
+      // A locally inserted sibling is also a tree change. Reapply it to the
+      // peer's tree instead of letting it override the incoming placement.
+      for (const { ref, prior, assignment } of arrivals) {
+        if (placed.has(ref)) continue;
+        prior.soloedPaneId = next.soloedPaneId ?? null;
+        prior.focus = focus;
+        pendingManagedWindowPlacements.add(assignment);
+      }
     }
-    if (focus && focus !== initialFocus) {
-      const previousPane = Object.entries(live).find(
-        ([, occupant]) => occupant === focus,
-      )?.[0];
-      if (previousPane) focusPaneFn?.(previousPane);
+    function before(
+      snapshot: WorkspaceSessionWorkspace,
+    ): WorkspaceSessionWorkspace {
+      if (!snapshot.layout) return snapshot;
+      // The queue may have different paths, or only some of the arrivals.
+      const owners = snapshot === current ? panes : ownersOf(snapshot);
+      const assignments = { ...snapshot.assignments };
+      const parked = { ...snapshot.parkedPlacements };
+      let removed = false;
+      let previousSolo: string | null = null;
+      for (const { ref, prior } of arrivals) {
+        const pane = owners.get(ref);
+        if (!pane) continue;
+        removed = true;
+        previousSolo ??= prior.soloedPaneId;
+        delete assignments[pane];
+        // Restore any frame consumed by automatic placement on a new boot.
+        const frame = previous?.parkedPlacements?.[ref];
+        if (frame) parked[ref] = frame;
+      }
+      if (!removed) return snapshot;
+      // A terminal CREATE may already own another empty leaf.
+      const retained = new Set(
+        enumeratePanes(snapshot.layout.root)
+          .filter(({ id }) => !snapshot.assignments[id])
+          .map(({ leaf }) => leaf),
+      );
+      const pruned = pruneUnassignedPanes(
+        snapshot.layout.root,
+        assignments,
+        retained,
+      );
+      if (!pruned)
+        return { ...snapshot, assignments, parkedPlacements: parked };
+      const remaining: Record<string, string> = {};
+      for (const [from, to] of pruned.paneIdMap) {
+        if (assignments[from]) remaining[to] = assignments[from];
+      }
+      return {
+        ...snapshot,
+        layout: { ...snapshot.layout, root: pruned.root },
+        assignments: remaining,
+        parkedPlacements: parked,
+        soloedPaneId: snapshot.soloedPaneId
+          ? (pruned.paneIdMap.get(snapshot.soloedPaneId) ?? null)
+          : previousSolo,
+      };
     }
-    // A locally inserted sibling is also a tree change. Reapply it to the
-    // peer's tree instead of letting it override the incoming placement.
-    for (const { ref, prior, assignment } of arrivals) {
-      if (placed.has(ref)) continue;
-      prior.focus = focus;
-      pendingManagedWindowPlacements.add(assignment);
-    }
-    // A terminal CREATE may already own another empty leaf.
-    const retained = new Set(
-      enumeratePanes(current.layout.root)
-        .filter(({ id }) => !current.assignments[id])
-        .map(({ leaf }) => leaf),
-    );
-    const pruned = pruneUnassignedPanes(
-      current.layout.root,
-      assignments,
-      retained,
-    );
-    if (!pruned) return { ...current, assignments, parkedPlacements: parked };
-    const remaining: Record<string, string> = {};
-    for (const [from, to] of pruned.paneIdMap) {
-      if (assignments[from]) remaining[to] = assignments[from];
-    }
-    return {
-      ...current,
-      layout: { ...current.layout, root: pruned.root },
-      assignments: remaining,
-      parkedPlacements: parked,
-      soloedPaneId: current.soloedPaneId
-        ? (pruned.paneIdMap.get(current.soloedPaneId) ?? null)
-        : previousSolo,
-    };
+    return { before, reapply };
   }
 
   // The workspace watch can beat the surface catalogue. The peer already
@@ -5306,7 +5323,11 @@ function WorkspaceScreen(props: {
   // Name and activeRemotes are deliberately absent, so concurrent CRUD and
   // remote management are not overwritten by a layout/panel update.
   let workspacePatchTimer: ReturnType<typeof setTimeout> | undefined;
-  const workspacePatchSequencer = new WorkspaceSessionPatchSequencer();
+  const workspacePatchSequencer = new WorkspaceSessionPatchSequencer((sent) => {
+    if (!unpublishedSurfaceArrivals.size) return;
+    for (const ref of Object.values(sent.assignments))
+      unpublishedSurfaceArrivals.delete(ref);
+  });
   let latestWorkspacePatchTarget: WorkspaceSessionBinding | null = null;
   let latestUiWorkspace = untrack(currentStoredWorkspace);
   // Hydration may complete before the persistence effect's first run. Seed
@@ -5321,17 +5342,17 @@ function WorkspaceScreen(props: {
     (stored, previous) => {
       if (!stored) return;
       const current = untrack(currentStoredWorkspace);
-      const local = untrack(() =>
-        beforeSurfacePlacements(current, stored, previous),
+      const placements = untrack(() =>
+        pendingSurfacePlacements(current, stored, previous),
       );
-      const next = workspacePatchSequencer.receiveLayout(stored, local);
+      const local = placements?.before(current) ?? current;
+      const next = workspacePatchSequencer.receiveLayout(
+        stored,
+        local,
+        placements?.before,
+      );
       if (!next) return;
-      if (local !== current) {
-        // Unplaced arrivals will split the merged layout again. If another
-        // watch parks them, undo that split against the merged solo choice.
-        for (const prior of unpublishedSurfaceArrivals.values())
-          prior.soloedPaneId = next.soloedPaneId ?? null;
-      }
+      placements?.reapply(next);
       // Use the same baseline as the merge, so undoing an automatic
       // placement cannot make an earlier boot's frame look newly parked.
       for (const ref of changedPlacements(next, local))
@@ -5418,7 +5439,13 @@ function WorkspaceScreen(props: {
     clearTimeout(workspacePatchTimer);
     workspacePatchTimer = undefined;
     if (latestWorkspacePatchTarget) {
-      unpublishedSurfaceArrivals.clear();
+      // A surface may close or be parked locally before its first save.
+      // Keep visible arrivals pending until the queue actually writes them.
+      if (unpublishedSurfaceArrivals.size) {
+        const visible = new Set(Object.values(latestUiWorkspace.assignments));
+        for (const ref of unpublishedSurfaceArrivals.keys())
+          if (!visible.has(ref)) unpublishedSurfaceArrivals.delete(ref);
+      }
       workspacePatchSequencer.submit(
         latestWorkspacePatchTarget,
         latestUiWorkspace,

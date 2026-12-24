@@ -8,6 +8,7 @@ import {
   type YasWorkspaceConnection,
 } from "@yas-run/core";
 import { Workspace } from "../Workspace";
+import { handlePrefixKey } from "../keyPrefix";
 import { PANE_SOURCE_DND_MIME, TILE_DND_MIME } from "../ide/tileDrag";
 import { surfaceAssignment, surfaceWorkspaceRef } from "../layout/store";
 import type { WorkspaceSessionBinding } from "../workspaceSession";
@@ -676,5 +677,83 @@ it.each(["1", "0", null])(
         soloedPaneId === "1" ? 9n : 7n,
       ]);
     expect(session.patch).not.toHaveBeenCalled();
+  },
+);
+
+async function queueSurfaceBehindResize() {
+  const { arrive, session, current, publish } = await mountSurfacePair();
+  const patch = vi.mocked(session.patch);
+  let finish!: () => void;
+  patch.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (finish = resolve)),
+  );
+  handlePrefixKey(new KeyboardEvent("keydown", { key: "b", ctrlKey: true }));
+  handlePrefixKey(
+    new KeyboardEvent("keydown", { key: "ArrowRight", altKey: true }),
+  );
+  await vi.advanceTimersByTimeAsync(100);
+  expect(patch).toHaveBeenCalledOnce();
+  const layout = patch.mock.calls[0][0].workspace!.layout!;
+  expect(layout).toBeTruthy();
+
+  arrive(11n);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 11n, 9n]);
+  expect(patch).toHaveBeenCalledOnce();
+
+  return {
+    patch,
+    arrive,
+    async echo(parked = false) {
+      publish({
+        ...current(),
+        workspace: {
+          ...current().workspace,
+          layout: structuredClone(layout),
+          parkedPlacements: parked
+            ? { [surfaceWorkspaceRef("dev", 11n)]: { mode: "tiled" } }
+            : {},
+        },
+      });
+      // The store publishes before its promise resolves. A queued write
+      // can drain before the next timer picks up the updated layout.
+      flush();
+      finish();
+      await vi.advanceTimersByTimeAsync(100);
+    },
+  };
+}
+
+it("keeps a queued surface focused when the watch echoes our own resize", async () => {
+  const { echo, patch } = await queueSurfaceBehindResize();
+  await echo();
+  expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 11n, 9n]);
+  expect(windowIds("[data-yas-pane-focused]")).toEqual([11n]);
+  expect(patch).toHaveBeenCalledTimes(2);
+  expect(patch.mock.calls[1][0].workspace?.assignments?.["1"]).toBe(
+    surfaceWorkspaceRef("dev", 11n),
+  );
+});
+
+it.each([false, true])(
+  "honors a peer parking a queued surface (another arrival pending: %s)",
+  async (another) => {
+    const { echo, patch, arrive } = await queueSurfaceBehindResize();
+    if (another) {
+      arrive(13n);
+      flush();
+    }
+    await echo(true);
+    expect(windowIds("[data-yas-pane-id]")).toEqual(
+      another ? [7n, 13n, 9n] : [7n, 9n],
+    );
+    expect(windowIds("[data-yas-preview-assignment]")).toEqual([11n]);
+    expect(patch).toHaveBeenCalledTimes(another ? 2 : 1);
+    if (another)
+      expect(patch.mock.calls[1][0].workspace?.assignments).toEqual({
+        "0": surfaceWorkspaceRef("dev", 7n),
+        "1": surfaceWorkspaceRef("dev", 13n),
+        "2": surfaceWorkspaceRef("dev", 9n),
+      });
   },
 );

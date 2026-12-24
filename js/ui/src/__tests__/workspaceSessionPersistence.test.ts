@@ -509,6 +509,40 @@ describe("workspace semantic persistence", () => {
     },
   );
 
+  it("keeps both sides of a pending swap when a peer matches just one side", () => {
+    const baseline = {
+      ...row(1, 1, 1),
+      assignments: { "0": "a", "1": "b", "2": "c" },
+    };
+    const local = {
+      ...baseline,
+      assignments: { "0": "b", "1": "a", "2": "c" },
+    };
+    const target = { patch: vi.fn(async () => {}) };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+
+    // The peer also moved b into pane 0, but replaced a with x.
+    const partial = {
+      ...baseline,
+      assignments: { "0": "b", "1": "x", "2": "c" },
+    };
+    expect(sequencer.receiveLayout(partial, local)).toBeNull();
+
+    // Changing that pane again cannot split the swap. Pane 2 is independent.
+    const peer = { ...baseline, assignments: { "0": "y", "1": "x", "2": "z" } };
+    const merged = sequencer.receiveLayout(peer, local)!;
+    expect(merged.assignments).toEqual({ "0": "b", "1": "a", "2": "z" });
+    sequencer.submit(target, merged);
+    expect(target.patch).toHaveBeenCalledExactlyOnceWith(
+      { workspace: { assignments: merged.assignments } },
+      {
+        layout: baseline.layout,
+        assignments: { ...baseline.assignments, "2": "z" },
+      },
+    );
+  });
+
   it("releases a matched assignment while a peer swap still conflicts elsewhere", () => {
     const baseline = {
       ...row(1, 1, 1),

@@ -151,13 +151,16 @@ sends the tree, assignments and solo selection together. A partial edit
 such as a resize applies only while its original pane paths still exist.
 The store checks this on every CAS attempt so unrelated edits such as
 panel toggles can still commit. Resizes of separate splits and moves of
-different floating frames merge independently. In a single row or column,
-two divider drags merge when they affect separate pairs of panes. If the
-pairs overlap, the local drag wins on both sides of the divider. When
-several adjacent dividers move together, the group stays intact even if
-a middle pane keeps its original width. A temporary conflict does not
-turn a neighboring pane into a local edit. Changing a split to tabs discards
-a pending resize of that split while preserving resizes inside its children.
+different floating frames merge independently. Tiling a floating window
+preserves concurrent moves of frames that kept their paths.
+
+In a single row or column, two divider drags merge when they affect
+separate pairs of panes. If the pairs overlap, the local drag wins on
+both sides of the divider. When several adjacent dividers move together,
+the group stays intact even if a middle pane keeps its original width.
+A temporary conflict does not turn a neighboring pane into a local edit.
+Changing a split to tabs discards a pending resize of that split while
+preserving resizes inside its children.
 
 When pane paths are unchanged, the browser and the store merge independent
 assignment edits against the same starting assignments. A conflicting move
@@ -166,10 +169,11 @@ owner. The browser tracks which panes were edited locally, including while
 an edit waits for the save timer or an earlier write. This keeps a temporary
 peer swap from expanding the set of panes being edited. Once the peer
 matches an independent assignment or divider position, later peer changes
-to it take effect even if another edit is still pending. If a save fails,
-the next write still includes only the original edits and any later local
-changes. Parked placements merge by resource reference, so restoring one
-window keeps the saved frame of a window parked by a peer.
+to it take effect even if another edit is still pending. A swap stays
+pending until both panes match. If a save fails, the next write still
+includes only the original edits and any later local changes. Parked
+placements merge by resource reference, so restoring one window keeps the
+saved frame of a window parked by a peer.
 
 The store reuses cached documents when the watch reports the same content
 hash and size. It checks an unexpected or missing watch entry against the server
@@ -190,7 +194,9 @@ Opening a reserved tab locally fills its existing pane. A peer closing the
 tab removes its fallback dock entry once a complete registry snapshot shows
 the tab is gone, even if a pending lookup returns the old entry later.
 For each compositor boot, a peer's placement or parking decision takes
-precedence over an automatic placement that the browser has yet to publish.
+precedence over an automatic placement that the browser has yet to publish,
+including one queued behind an earlier save. An acknowledgement of that
+earlier save leaves the new window focused and queued.
 
 Discrete edits publish after the current UI turn. During a resize, the
 browser sends the latest geometry at most once per 50 ms. Initial hydration
@@ -200,7 +206,9 @@ destinations while launching. If a peer removes the destination, the
 remaining layout can be saved immediately. If the peer has already placed
 the new terminal, its placement survives the delayed creation response.
 Dragging a view into another pane or onto the dock follows that view when
-a peer moves it during the drag.
+a peer moves it during the drag. If the peer parks the dragged view, a
+center drop still groups it with the target, even while the target is
+waiting for its resource.
 
 ## Bootstrap
 
