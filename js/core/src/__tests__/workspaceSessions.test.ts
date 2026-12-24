@@ -818,6 +818,36 @@ describe("WorkspaceSessionStore", () => {
     expect(store.getPresence(created.id)).toBe("available");
   });
 
+  it("reuses unchanged large workspaces when other layouts change", async () => {
+    const backend = new FakeKvBackend();
+    const large = createDefaultStoredWorkspaceSession({
+      id: id(1),
+      workspace: workspace({ name: "Large", root: largeTree() }),
+    });
+    const key = `${WORKSPACE_SESSION_KEY_PREFIX}${large.id}`;
+    backend.setRaw(key, document(large));
+    const store = new WorkspaceSessionStore(backend.client());
+    await store.start();
+    const previous = store.get(large.id);
+    expect(previous).toEqual(large);
+    backend.fetches = 0;
+    const other = createDefaultStoredWorkspaceSession({ id: id(2) });
+    backend.setRaw(
+      `${WORKSPACE_SESSION_KEY_PREFIX}${other.id}`,
+      document(other),
+    );
+    await settle();
+    expect(store.get(other.id)).toEqual(other);
+    expect(store.get(large.id)).toBe(previous);
+    expect(backend.fetches).toBe(0);
+
+    const changed = { ...large, name: "Renamed" };
+    backend.setRaw(key, document(changed));
+    await settle();
+    expect(store.get(large.id)).toEqual(changed);
+    expect(backend.fetches).toBe(1);
+  });
+
   it("keeps an attachment when the watch catches up during another workspace fetch", async () => {
     const backend = new FakeKvBackend();
     const kv = backend.client();
@@ -835,7 +865,14 @@ describe("WorkspaceSessionStore", () => {
 
     // A metadata-only entry yields to the next watch update mid-pass.
     const key = `${WORKSPACE_SESSION_KEY_PREFIX}${other.id}`;
-    watch.mirror.live.get(key)!.value = null;
+    backend.setRaw(key, document({ ...other, name: "Renamed" }));
+    const { hash, value, mtimeNs } = backend.entries.get(key)!;
+    watch.mirror.live.set(key, {
+      hash,
+      mtimeNs,
+      size: value.length,
+      value: null,
+    });
     const fetchEntry = kv.kvFetch;
     vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
       backend.finishSnapshot();
@@ -844,6 +881,7 @@ describe("WorkspaceSessionStore", () => {
     backend.watches.add(watch);
     watch.options.onUpdate?.(watch.mirror);
     const barrier = await store.attach(other.id);
+    expect(barrier.getSnapshot()?.name).toBe("Renamed");
     barrier.detach();
     expect(attachment.getSnapshot()).toEqual(latest);
   });
@@ -877,6 +915,40 @@ describe("WorkspaceSessionStore", () => {
     await settle();
     expect(store.get(created.id)).toEqual(replacement);
   });
+
+  it.each(["attach", "delete", "update"] as const)(
+    "ignores delayed creates after %s confirms an unseen workspace is gone",
+    async (operation) => {
+      const backend = new FakeKvBackend();
+      const store = new WorkspaceSessionStore(backend.client());
+      await store.start();
+      const [watch] = backend.watches;
+      backend.watches.delete(watch);
+      const sessionId = id(1);
+      const key = `${WORKSPACE_SESSION_KEY_PREFIX}${sessionId}`;
+      const old = createDefaultStoredWorkspaceSession({ id: sessionId });
+      backend.setRaw(key, document(old));
+      const { hash, value, mtimeNs } = backend.entries.get(key)!;
+      backend.deleteRaw(key);
+
+      if (operation === "delete") await store.delete(sessionId);
+      else {
+        const request =
+          operation === "attach"
+            ? store.attach(sessionId)
+            : store.rename(sessionId, "Too late");
+        await expect(request).rejects.toBeInstanceOf(
+          WorkspaceSessionNotFoundError,
+        );
+      }
+
+      watch.mirror.live.set(key, { hash, value, mtimeNs, size: value.length });
+      watch.options.onUpdate?.(watch.mirror);
+      await settle();
+      expect(store.get(sessionId)).toBeNull();
+      expect(store.getPresence(sessionId)).toBe("absent");
+    },
+  );
 
   it.each(["local", "peer"])(
     "ignores a delayed create after a %s deletion overtakes the watch",

@@ -936,7 +936,10 @@ export class WorkspaceSessionStore {
   >();
   private entries = new Map<string, IndexedSession>();
   private pending = new Map<string, PendingSession>();
-  private readonly recentDeletes = new Map<string, WorkspaceSessionHash>();
+  private readonly recentDeletes = new Map<
+    string,
+    WorkspaceSessionHash | null
+  >();
   private invalidRecords = new Map<string, WorkspaceSessionInvalidRecord>();
   private watch: WorkspaceSessionKvWatch | null = null;
   private started = false;
@@ -1186,7 +1189,10 @@ export class WorkspaceSessionStore {
       let lastConflict: WorkspaceSessionKvConflictError | null = null;
       for (let attempt = 0; attempt <= this.casRetries; attempt++) {
         const current = await this.fetchIndexed(kv, id);
-        if (!current) throw new WorkspaceSessionNotFoundError(id);
+        if (!current) {
+          this.removeLocal(id);
+          throw new WorkspaceSessionNotFoundError(id);
+        }
         const next = mutate(current.record);
         if (sameRecord(current.record, next)) {
           // A stale pane edit can become a no-op against a newer tree. Publish
@@ -1478,13 +1484,17 @@ export class WorkspaceSessionStore {
         continue;
       }
       const pending = this.pending.get(id);
+      // Every layout edit reconciles the entire prefix. Unchanged documents
+      // above the inline limit would otherwise need a round trip per edit.
+      const cached = pending?.indexed ?? this.entries.get(id);
       if (
-        pending &&
-        workspaceSessionHashesEqual(entry.hash, pending.indexed.hash)
+        cached &&
+        entry.size === cached.byteLength &&
+        workspaceSessionHashesEqual(entry.hash, cached.hash)
       ) {
         this.pending.delete(id);
         if (
-          retainedBytes + pending.indexed.retainedBytes >
+          retainedBytes + cached.retainedBytes >
           WORKSPACE_SESSION_MAX_RETAINED_BYTES
         ) {
           quarantine(
@@ -1494,8 +1504,8 @@ export class WorkspaceSessionStore {
           );
           continue;
         }
-        retainedBytes += pending.indexed.retainedBytes;
-        next.set(id, pending.indexed);
+        retainedBytes += cached.retainedBytes;
+        next.set(id, cached);
         continue;
       }
       try {
@@ -1698,11 +1708,11 @@ export class WorkspaceSessionStore {
     this.updateReadyQuarantineError();
   }
 
-  private rememberDelete(id: string, hash: WorkspaceSessionHash): void {
+  private rememberDelete(id: string, hash?: WorkspaceSessionHash): void {
     // An absent watch entry can still predate both CREATE and DELETE. Keep
-    // a bounded history until we verify a recreation against the server.
+    // a bounded history even when neither version has reached us yet.
     this.recentDeletes.delete(id);
-    this.recentDeletes.set(id, copyWorkspaceSessionHash(hash));
+    this.recentDeletes.set(id, hash ? copyWorkspaceSessionHash(hash) : null);
     if (this.recentDeletes.size > WORKSPACE_SESSION_MAX_CATALOG_ENTRIES) {
       const oldest = this.recentDeletes.keys().next().value;
       if (oldest !== undefined) this.recentDeletes.delete(oldest);
@@ -1711,8 +1721,8 @@ export class WorkspaceSessionStore {
 
   private removeLocal(id: string, hash = this.entries.get(id)?.hash): void {
     this.pending.delete(id);
-    if (hash) this.rememberDelete(id, hash);
     const key = workspaceSessionKey(id);
+    this.rememberDelete(id, this.watch?.mirror.live.get(key)?.hash ?? hash);
     if (!this.entries.has(id) && !this.invalidRecords.has(key)) return;
     const next = new Map(this.entries);
     next.delete(id);
