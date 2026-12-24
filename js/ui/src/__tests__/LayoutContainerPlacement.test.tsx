@@ -12,6 +12,7 @@ import type {
 import { createMemo, flush, createSignal } from "solid-js";
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { handlePrefixKey } from "../keyPrefix";
 import type { PaneToolActions } from "../PaneTools";
 import { LayoutContainer } from "../layout/LayoutContainer";
 import { workspaceSessionPatch } from "../workspaceSessionPersistence";
@@ -390,5 +391,69 @@ it.each([
           children: [{ weight: 1 }, { weight: 2 }],
         });
     }
+  },
+);
+
+it.each([
+  { key: "ArrowLeft", shiftKey: false, target: "0" },
+  { key: "ArrowRight", shiftKey: false, target: "3" },
+  { key: "Tab", shiftKey: true, target: "0" },
+  { key: "Tab", shiftKey: false, target: "3" },
+])(
+  "navigates from a reserved pane to the nearest live view ($key, shift: $shiftKey)",
+  async ({ key, shiftKey, target }) => {
+    const live = [1n, 2n, 3n, 4n, 5n];
+    const [ids, replace] = createSignal(live);
+    const layout: WorkspaceLayout = {
+      name: "Row",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: live.map(() => ({
+          node: { type: "leaf" },
+          weight: 1,
+        })),
+      },
+    };
+    dispose = render(
+      () => (
+        <LayoutContainer
+          layout={layout}
+          restoreKey={ids().join(",")}
+          onLayoutChange={() => {}}
+          connectionId="dev"
+          palette={PALETTES[0]}
+          fontFamily="monospace"
+          fontSize={14}
+          focusedSessionId={null}
+          lruSessionIds={[]}
+          liveSurfaceKeys={live.map((id) => `dev:${id}`)}
+          storedAssignments={Object.fromEntries(
+            ids().map((id, i) => [i, surfaceWorkspaceRef("dev", id)]),
+          )}
+          storedFocusedPaneId="1"
+          onFocusSession={() => {}}
+        />
+      ),
+      document.body,
+    );
+    await Promise.resolve();
+    // A peer replaces the focused pane and its right neighbor before
+    // either surface appears in the local catalogue.
+    replace([1n, 6n, 7n, 4n, 5n]);
+    flush();
+    for (const pane of document.querySelectorAll<HTMLElement>(
+      "[data-yas-pane-id]",
+    ))
+      pane.getBoundingClientRect = () =>
+        new DOMRect(Number(pane.dataset.yasPaneId) * 100, 0, 100, 100);
+    const focused = () =>
+      document.querySelector<HTMLElement>("[data-yas-pane-focused]")?.dataset
+        .yasPaneId;
+    expect(focused()).toBe("1");
+    handlePrefixKey(new KeyboardEvent("keydown", { key: "b", ctrlKey: true }));
+    handlePrefixKey(new KeyboardEvent("keydown", { key, shiftKey }));
+    flush();
+    expect(focused()).toBe(target);
   },
 );

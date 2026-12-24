@@ -228,10 +228,12 @@ layout after detach.
 
 A terminal, surface or editor tab can reach the workspace watch before its
 own catalogue or registry. The receiving browser reserves that pane while
-allowing other panes to open and close. A center drop on a reserved pane
-groups the new view with the pending one. A missing tab keeps its pane until
-the registry entry arrives or the pane is reassigned or removed. A pending
-lookup follows the tab as it moves. Replacing a connection starts a fresh
+allowing other panes to open and close. Arrow keys and Tab shortcuts can
+move focus out of a reserved pane and skip other unresolved panes.
+A center drop on a reserved pane groups the new view with the pending one.
+A missing tab keeps its pane until the registry entry arrives or the pane is
+reassigned or removed. A pending lookup follows the tab as it moves.
+Replacing a connection starts a fresh
 lookup even if the remote name and generation match. If the registry watch
 fails to open or closes, the browser retries up to five times. A complete
 snapshot or a new connection resets the retry count. Once the watch supplies

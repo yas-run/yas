@@ -2036,14 +2036,17 @@ export function LayoutContainer(props: {
     setFocusedPaneId(paneId);
   }
 
-  function visiblePaneRects(): SpatialPaneRect[] {
+  function visiblePaneRects(origin: string): SpatialPaneRect[] {
     if (!layoutElement) return [];
     const assignments = layoutState().assignments;
     return Array.from(
       layoutElement.querySelectorAll<HTMLElement>("[data-yas-pane-id]"),
     ).flatMap((element) => {
       const paneId = element.dataset.yasPaneId;
-      if (!paneId || assignments[paneId] == null) return [];
+      // A peer may replace the focused view before its surface arrives.
+      // Keep that pane as the origin but skip unresolved destinations.
+      if (!paneId || (paneId !== origin && assignments[paneId] == null))
+        return [];
       const rect = element.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return [];
       return [
@@ -2062,7 +2065,7 @@ export function LayoutContainer(props: {
     const paneId = focusedPaneId();
     if (!paneId) return null;
     return spatialNeighbor(
-      visiblePaneRects(),
+      visiblePaneRects(paneId),
       paneId,
       direction,
       recentPaneIds(),
@@ -2401,14 +2404,19 @@ export function LayoutContainer(props: {
   // Stack keys are registered only while a layout is mounted. This keeps the
   // action map honest: spatial commands do not appear without a tree to walk.
   createTrackedEffect(() => {
-    const ids = paneIds().filter(
-      (paneId) => layoutState().assignments[paneId] != null,
-    );
+    const order = paneIds();
+    const assignments = layoutState().assignments;
+    const ids = order.filter((id) => assignments[id] != null);
     const fpId = focusedPaneId();
     const cyclePane = (delta: 1 | -1) => {
-      if (ids.length === 0) return;
-      const index = fpId ? ids.indexOf(fpId) : -1;
-      focusPane(ids[(index + delta + ids.length) % ids.length]);
+      // The focused pane can be waiting on its catalogue. Count from
+      // its actual position, even though it has no number shortcut yet.
+      let index = fpId ? order.indexOf(fpId) : -1;
+      if (index < 0 && delta === -1) index = 0;
+      for (let i = 0; i < order.length; i++) {
+        index = (index + delta + order.length) % order.length;
+        if (assignments[order[index]] != null) return focusPane(order[index]);
+      }
     };
     const directionMenu = {
       token: "← ↑ ↓ →",
