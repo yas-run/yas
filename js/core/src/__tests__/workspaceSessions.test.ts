@@ -1294,23 +1294,24 @@ describe("WorkspaceSessionStore", () => {
     expect(backendRecord(backend, created.id)).toEqual(updated);
   });
 
+  const frames = (...positions: (number | null)[]) => ({
+    name: "Floating",
+    root: {
+      type: "split" as const,
+      direction: "workspace" as const,
+      children: positions.map((x) => ({
+        node: { type: "leaf" as const },
+        weight: 1,
+        ...(x === null ? {} : { rect: { x, y: 10, width: 30, height: 40 } }),
+      })),
+    },
+  });
+
   it("keeps a peer's other floating frame when moving a window across a CAS retry", async () => {
     const backend = new FakeKvBackend();
     const local = new WorkspaceSessionStore(backend.client());
     const peer = new WorkspaceSessionStore(backend.client());
     await Promise.all([local.start(), peer.start()]);
-    const frames = (firstX: number, secondX: number) => ({
-      name: "Floating",
-      root: {
-        type: "split" as const,
-        direction: "workspace" as const,
-        children: [firstX, secondX].map((x) => ({
-          node: { type: "leaf" as const },
-          weight: 1,
-          rect: { x, y: 10, width: 30, height: 40 },
-        })),
-      },
-    });
     const initial = workspace(frames(10, 50));
     initial.assignments = { "0": "terminal:dev:1", "1": "terminal:dev:2" };
     const created = await local.create({ id: id(1), workspace: initial });
@@ -1326,6 +1327,43 @@ describe("WorkspaceSessionStore", () => {
     expect(updated.workspace.layout).toEqual(frames(20, 60));
     expect(backendRecord(backend, created.id)).toEqual(updated);
   });
+
+  it.each(["local", "peer"])(
+    "keeps an independent frame move across a %s switch to tiling",
+    async (source) => {
+      const backend = new FakeKvBackend();
+      const store = new WorkspaceSessionStore(backend.client());
+      await store.start();
+      const initial = workspace(frames(10, 30, 50));
+      initial.assignments = {
+        "0": "terminal:dev:1",
+        "1": "terminal:dev:2",
+        "2": "terminal:dev:3",
+      };
+      const created = await store.create({ id: id(1), workspace: initial });
+      // Tiling the second window moves it to the front of the workspace.
+      // Only the third frame still occupies its original slot.
+      const tiled = {
+        layout: frames(null, 10, 50),
+        assignments: {
+          "0": "terminal:dev:2",
+          "1": "terminal:dev:1",
+          "2": "terminal:dev:3",
+        },
+      };
+      const moved = { layout: frames(15, 35, 55) };
+      await store.update(created.id, {
+        workspace: source === "local" ? moved : tiled,
+      });
+      const updated = await store.update(
+        created.id,
+        { workspace: source === "local" ? tiled : moved },
+        initial,
+      );
+      expect(updated.workspace.assignments).toEqual(tiled.assignments);
+      expect(updated.workspace.layout).toEqual(frames(null, 10, 55));
+    },
+  );
 
   function split(direction: "horizontal" | "tabs" | "vertical", weight = 1) {
     return {

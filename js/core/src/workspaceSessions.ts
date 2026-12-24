@@ -609,10 +609,19 @@ function rebaseLayoutNode(
   const compatible = (node: LayoutNode): node is LayoutSplit =>
     node.type === "split" &&
     (node.direction === "workspace") === (base.direction === "workspace") &&
-    node.children.length === base.children.length &&
-    node.children.every((child, i) => !!child.rect === !!base.children[i].rect);
+    node.children.length === base.children.length;
   if (!compatible(local)) return local;
   if (!compatible(remote)) return remote;
+
+  // Switching a window to tiled mode can move several frames to new
+  // indices. Keep that placement together without discarding changes to
+  // independent frames. Two competing switches must leave one tiled base.
+  const changedMode = (split: LayoutSplit) =>
+    split.children.some((child, i) => !!child.rect !== !!base.children[i].rect);
+  const localMode = changedMode(local);
+  const remoteMode = changedMode(remote);
+  if (localMode && remoteMode) return local;
+  const placement = localMode ? local : remoteMode ? remote : null;
 
   // Changing a tiled container's direction invalidates a resize of that
   // split only. Its children can still have independent edits.
@@ -623,6 +632,8 @@ function rebaseLayoutNode(
     direction: changedDirection ? local.direction : remote.direction,
     children: remote.children.map((child, i) => {
       const before = base.children[i];
+      const placed = placement?.children[i];
+      if (placed && !sameLayoutRect(before.rect, placed.rect)) return placed;
       const edited = local.children[i];
       const next = {
         ...child,
