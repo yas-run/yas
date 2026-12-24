@@ -8,7 +8,7 @@
 
 A workspace is the durable browser state around the processes that
 YAS already keeps alive. It records the selected remotes, pane layout and
-assignments, focused content, and persistent panel state. The browser attaches
+assignments, solo selection, and persistent panel state. The browser attaches
 to one record and detaches without deleting it; another authenticated browser
 can attach to the same record later.
 
@@ -53,7 +53,9 @@ One record contains:
 - version, ID, name, and creation/update times;
 - an ordered set of active Relay route names (the local home route is
   implicit);
-- layout name and structured tree, pane assignments, focused pane, and main focused content;
+- layout name, structured tree, and pane assignments. Older records may also
+  contain `focusedPaneId` and a standalone `main` reference. The browser
+  imports `main` into an otherwise unassigned workspace and keeps focus local.
 - optional `soloedPaneId`, restoring the pane filling the workspace after reload
   or reattachment; null or absent shows all panes. A tree change clears solo
   state because pane IDs are positional paths;
@@ -133,22 +135,28 @@ is absent and aborts conservatively if the device record races.
 
 Attached browsers apply layout changes from the catalogue watch in place.
 They match surviving panes by stable resource reference, so moving a pane
-preserves its content and local focus. The browser advances its persistence
-baseline for incoming changes while keeping pending local edits. When a split
-or collapse changes pane paths, the browser sends the tree, assignments and
-solo selection together. A partial edit such as a resize applies only while
-its original pane paths still exist. The store checks this on every CAS
-attempt so unrelated edits such as panel toggles can still commit. Resizes
+preserves its content and local focus. Reordering an unfocused tab or stack
+group keeps the same child visible, even before the group first receives
+focus.
+
+The browser updates its saved baseline when changes arrive and keeps any
+pending local edits. When a split or collapse changes pane paths, the browser
+sends the tree, assignments and solo selection together. A partial edit
+such as a resize applies only while its original pane paths still exist.
+The store checks this on every CAS attempt so unrelated edits such as
+panel toggles can still commit. Resizes
 of separate splits and moves of different floating frames merge independently.
-Changing a split to tabs discards a pending resize of that split.
+Changing a split to tabs discards a pending resize of that split while
+preserving resizes inside its children.
 
 When pane paths are unchanged, the browser and the store merge independent
 assignment edits against the same starting assignments. A conflicting move
 or swap keeps the local edit across all affected panes so each view has one
-owner. Until the watch reflects a pending write, the browser reapplies its
-original edits to each update. This keeps a temporary swap from expanding
-the set of panes being edited. Parked placements merge by resource reference,
-so restoring one window keeps the saved frame of a window parked by a peer.
+owner. The browser tracks which panes were edited locally, including while
+an edit waits for the save timer or an earlier write. This keeps a temporary
+peer swap from expanding the set of panes being edited. Parked placements
+merge by resource reference, so restoring one window keeps the saved frame
+of a window parked by a peer.
 
 The store reuses cached documents when the watch reports the same content
 hash and size. It checks an unexpected or missing watch entry against the server
@@ -163,7 +171,8 @@ allowing other panes to open and close. A missing tab keeps its pane until
 the registry entry arrives or the pane is reassigned or removed. Resolving
 a tab from the registry leaves its recency and other open views unchanged.
 Opening a reserved tab locally fills its existing pane. A peer closing the
-tab removes its fallback dock entry once the registry reports the deletion.
+tab removes its fallback dock entry once the registry reports the deletion,
+including on the first complete snapshot after a reconnect.
 For each compositor boot, a peer's placement or parking decision takes
 precedence over an automatic placement that the browser has yet to publish.
 
