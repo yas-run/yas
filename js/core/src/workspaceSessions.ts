@@ -7,6 +7,7 @@ import {
   type LayoutRect,
   type WorkspaceLayout,
 } from "./layout/model.js";
+import { samePanePaths } from "./layout/tree.js";
 import type {
   WorkspaceSessionHash,
   WorkspaceSessionKv,
@@ -1015,12 +1016,29 @@ export class WorkspaceSessionStore {
   async update(
     id: string,
     patchValue: WorkspaceSessionPatch,
+    /** Require these pane paths for edits relative to an existing tree. */
+    baseLayout?: WorkspaceSessionLayout | null,
   ): Promise<StoredWorkspaceSession> {
     assertSessionId(id);
     const patch = parseWorkspaceSessionPatch(patchValue);
-    return this.mutateSession(id, (current) =>
-      applyPatch(current, patch, this.now),
-    );
+    const expected = baseLayout === undefined ? undefined : layout(baseLayout);
+    return this.mutateSession(id, (current) => {
+      // Recheck on every CAS attempt. A concurrent split can invalidate a
+      // resize, assignment or solo path while unrelated edits remain valid.
+      if (
+        expected !== undefined &&
+        patch.workspace &&
+        !samePanePaths(expected, current.workspace.layout)
+      ) {
+        const workspace = { ...patch.workspace };
+        if ("assignments" in workspace) delete workspace.parkedPlacements;
+        delete workspace.layout;
+        delete workspace.assignments;
+        delete workspace.soloedPaneId;
+        return applyPatch(current, { ...patch, workspace }, this.now);
+      }
+      return applyPatch(current, patch, this.now);
+    });
   }
 
   async setRemoteActive(

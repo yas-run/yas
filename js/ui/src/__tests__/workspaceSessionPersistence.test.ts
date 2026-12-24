@@ -169,9 +169,13 @@ describe("workspace semantic persistence", () => {
     sequencer.submit(target, baseline);
     gate.resolve();
     await gate.promise;
-    expect(target.patch).toHaveBeenNthCalledWith(2, {
-      workspace: { soloedPaneId: null },
-    });
+    expect(target.patch).toHaveBeenNthCalledWith(
+      2,
+      {
+        workspace: { soloedPaneId: null },
+      },
+      baseline.layout,
+    );
   });
 
   it("keeps an unsent local change while applying unrelated watched fields", () => {
@@ -191,8 +195,97 @@ describe("workspace semantic persistence", () => {
       parkedPlacements: peer.parkedPlacements,
     });
     sequencer.submit(target, merged!);
+    expect(target.patch).toHaveBeenCalledExactlyOnceWith(
+      {
+        workspace: { assignments: local.assignments },
+      },
+      baseline.layout,
+    );
+  });
+
+  it.each(["unsent", "queued", "in flight"])(
+    "adopts a peer split as a whole during a stale %s resize",
+    async (timing) => {
+      const split = (weight: number): WorkspaceSessionWorkspace => ({
+        ...state(),
+        layout: {
+          name: "Working",
+          root: {
+            type: "split",
+            direction: "horizontal",
+            children: [
+              { node: { type: "leaf" }, weight },
+              { node: { type: "leaf" }, weight: 1 },
+            ],
+          },
+        },
+      });
+      const baseline = split(1);
+      const local = split(2);
+      const peer = split(1);
+      if (peer.layout?.root.type !== "split") throw new Error("expected split");
+      peer.layout.root.children[0].node = {
+        type: "split",
+        direction: "vertical",
+        children: [
+          { node: { type: "leaf" }, weight: 1 },
+          { node: { type: "leaf" }, weight: 1 },
+        ],
+      };
+      peer.assignments = {
+        "0.0": "pty:dev:1",
+        "0.1": "pty:dev:3",
+        "1": "pty:dev:2",
+      };
+      const gate = deferred();
+      const target = { patch: vi.fn(() => gate.promise) };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      if (timing === "queued") sequencer.submit(target, split(1.5));
+      if (timing !== "unsent") sequencer.submit(target, local);
+      const merged = sequencer.receiveLayout(peer, local);
+      expect(merged).toEqual(peer);
+      gate.resolve();
+      await gate.promise;
+      sequencer.submit(target, merged!);
+      expect(target.patch).toHaveBeenCalledTimes(timing === "unsent" ? 0 : 1);
+    },
+  );
+
+  it("keeps a local collapse together when a peer changes the old pane assignments", () => {
+    const baseline = state();
+    baseline.layout = {
+      name: "Split",
+      root: {
+        type: "split",
+        direction: "vertical",
+        children: [
+          { node: { type: "leaf" }, weight: 1 },
+          { node: { type: "leaf" }, weight: 1 },
+        ],
+      },
+    };
+    const local: WorkspaceSessionWorkspace = {
+      ...baseline,
+      layout: { name: "Single", root: { type: "leaf" } },
+      assignments: { "0": "pty:dev:1" },
+    };
+    const peer = {
+      ...baseline,
+      soloedPaneId: "1",
+      assignments: { "0": "pty:dev:2", "1": "pty:dev:1" },
+    };
+    const target = { patch: vi.fn(async () => {}) };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+    expect(sequencer.receiveLayout(peer, local)).toBeNull();
+    sequencer.submit(target, local);
     expect(target.patch).toHaveBeenCalledExactlyOnceWith({
-      workspace: { assignments: local.assignments },
+      workspace: {
+        layout: local.layout,
+        assignments: local.assignments,
+        soloedPaneId: null,
+      },
     });
   });
 

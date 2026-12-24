@@ -19,7 +19,10 @@ export interface WorkspaceSessionBinding {
   readonly id: string;
   readonly current: Accessor<StoredWorkspaceSession>;
   readonly restoring: Accessor<boolean>;
-  patch(patch: WorkspaceSessionPatch): Promise<void>;
+  patch(
+    patch: WorkspaceSessionPatch,
+    baseLayout?: WorkspaceSessionWorkspace["layout"],
+  ): Promise<void>;
   setRemoteActive(name: string, active: boolean): Promise<void>;
   /** Workspace calls after its first stable-reference resolution pass. */
   finishRestoring(): void;
@@ -61,6 +64,7 @@ export interface WorkspaceSessionStoreLike {
   update(
     id: string,
     patch: WorkspaceSessionPatch,
+    baseLayout?: WorkspaceSessionWorkspace["layout"],
   ): Promise<StoredWorkspaceSession>;
   setRemoteActive(
     id: string,
@@ -404,16 +408,20 @@ export function createWorkspaceSessionController(
     });
   };
 
-  const patchSession = async (id: string, value: WorkspaceSessionPatch) => {
+  const patchSession = async (
+    id: string,
+    value: WorkspaceSessionPatch,
+    baseLayout?: WorkspaceSessionWorkspace["layout"],
+  ) => {
     setActionError(null);
     try {
-      const updated = await options.store.update(id, value);
+      const updated = await options.store.update(id, value, baseLayout);
       failedAction = null;
       syncStore();
       if (attachment?.id === id) setCurrent(updated);
     } catch (cause) {
       setActionError(message(cause));
-      failedAction = () => patchSession(id, value);
+      failedAction = () => patchSession(id, value, baseLayout);
       throw cause;
     }
   };
@@ -548,7 +556,8 @@ export function createWorkspaceSessionController(
           return lastValue;
         },
         restoring: () => attachment === next && restoring(),
-        patch: (patchValue) => patchSession(id, patchValue),
+        patch: (patchValue, baseLayout) =>
+          patchSession(id, patchValue, baseLayout),
         setRemoteActive: (name, active) =>
           enqueueRemoteActiveFor(id, name, active),
         finishRestoring: () => {

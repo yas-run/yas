@@ -28,6 +28,7 @@ const state = vi.hoisted(() => {
   return {
     layoutProps: null as {
       layout: WorkspaceLayout;
+      onAssignmentsResolved: (resolved: boolean) => void;
       onLayoutChange: (
         layout: WorkspaceLayout,
         options?: { debounceHistory?: boolean },
@@ -60,11 +61,7 @@ vi.mock("@yas-run/core", async (original) => ({
 // Exercise Workspace's actual hydration and persistence effects. Rendering
 // and server transport are the boundaries, rather than the persistence queue.
 vi.mock("../layout/LayoutContainer", () => ({
-  LayoutContainer: (
-    props: NonNullable<typeof state.layoutProps> & {
-      onAssignmentsResolved: (resolved: boolean) => void;
-    },
-  ) => {
+  LayoutContainer: (props: NonNullable<typeof state.layoutProps>) => {
     state.layoutProps = props;
     onSettled(() => {
       props.onAssignmentsResolved(true);
@@ -196,15 +193,30 @@ it.each([
   },
 );
 
-it("publishes the latest resize while edits keep arriving", async () => {
-  const record = createDefaultStoredWorkspaceSession({
+function mountSplit(restoring: boolean) {
+  const resize = (weight: number): WorkspaceLayout => ({
+    name: "Split",
+    root: {
+      type: "split",
+      direction: "horizontal",
+      children: [
+        { node: { type: "leaf" }, weight },
+        { node: { type: "leaf" }, weight: 1 },
+      ],
+    },
+  });
+  const initial = createDefaultStoredWorkspaceSession({
     id: "00000000-0000-4000-8000-000000000001",
   });
+  const record = {
+    ...initial,
+    workspace: { ...initial.workspace, layout: resize(1) },
+  };
   const patch = vi.fn(async (_patch: WorkspaceSessionPatch) => {});
   const binding: WorkspaceSessionBinding = {
     id: record.id,
     current: () => record,
-    restoring: () => false,
+    restoring: () => restoring,
     finishRestoring: () => {},
     patch,
     setRemoteActive: async () => {},
@@ -220,26 +232,36 @@ it("publishes the latest resize while edits keep arriving", async () => {
     ),
     document.body,
   );
+  return { resize, record, patch };
+}
+
+it("does not drain a partial layout on detach during restoration", async () => {
+  const { patch } = mountSplit(true);
+  state.layoutProps!.onAssignmentsResolved(false);
+  state.layoutProps!.onLayoutChange({
+    name: "Partial",
+    root: { type: "leaf" },
+  });
+  await vi.advanceTimersByTimeAsync(1);
+  dispose!();
+  dispose = undefined;
+  expect(patch).not.toHaveBeenCalled();
+});
+
+it("publishes the latest resize while edits keep arriving", async () => {
+  const { resize, record, patch } = mountSplit(false);
   await vi.advanceTimersByTimeAsync(300);
   patch.mockClear();
-  const resize = (weight: number): WorkspaceLayout => ({
-    name: "Split",
-    root: {
-      type: "split",
-      direction: "horizontal",
-      children: [
-        { node: { type: "leaf" }, weight },
-        { node: { type: "leaf" }, weight: 1 },
-      ],
-    },
-  });
-  for (const weight of [1, 2, 3, 4, 5]) {
+  for (const weight of [2, 3, 4, 5, 6]) {
     state.layoutProps!.onLayoutChange(resize(weight), {
       debounceHistory: true,
     });
     await vi.advanceTimersByTimeAsync(10);
   }
-  expect(patch).toHaveBeenCalledExactlyOnceWith({
-    workspace: { layout: resize(5) },
-  });
+  expect(patch).toHaveBeenCalledExactlyOnceWith(
+    {
+      workspace: { layout: resize(6) },
+    },
+    record.workspace.layout,
+  );
 });

@@ -5,6 +5,7 @@ import type {
   LayoutChild,
   LayoutLeaf,
   LayoutRect,
+  WorkspaceLayout,
 } from "./model.js";
 
 export type { WorkspaceLayout } from "./model.js";
@@ -297,6 +298,18 @@ export function enumeratePanes(
   return node.children.flatMap((child, index) =>
     enumeratePanes(child.node, [...path, index]),
   );
+}
+
+/** Pane assignments and solo selections use paths, independent of geometry.
+ * An unconfigured workspace also starts with a single pane at "0". */
+export function samePanePaths(
+  left: WorkspaceLayout | null,
+  right: WorkspaceLayout | null,
+): boolean {
+  if (left?.root === right?.root) return true;
+  const a = enumeratePanes(left?.root ?? { type: "leaf" });
+  const b = enumeratePanes(right?.root ?? { type: "leaf" });
+  return a.length === b.length && a.every(({ id }, i) => id === b[i].id);
 }
 
 export function assignSessionsToPanes(

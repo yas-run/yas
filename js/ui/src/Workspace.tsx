@@ -5256,7 +5256,13 @@ function WorkspaceScreen(props: {
         return;
       }
       if (previous) {
-        workspacePatchSequencer.stage(binding, previous, next);
+        // Cleanup drains staged writes even if the workspace is detached
+        // before its initial reference lookup or terminal CREATE completes.
+        workspacePatchSequencer.stage(
+          binding,
+          previous,
+          resolved ? next : previous,
+        );
         return;
       }
       if (!resolved) return;

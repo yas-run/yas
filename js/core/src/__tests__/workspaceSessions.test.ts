@@ -750,6 +750,51 @@ describe("WorkspaceSessionStore", () => {
     ).toEqual({});
   });
 
+  it("does not apply a stale resize to a peer's new pane paths on CAS retry", async () => {
+    const backend = new FakeKvBackend();
+    const local = new WorkspaceSessionStore(backend.client());
+    const peer = new WorkspaceSessionStore(backend.client());
+    await Promise.all([local.start(), peer.start()]);
+    const initial = workspace({
+      name: "Split",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: [
+          { node: { type: "leaf" }, weight: 1 },
+          { node: { type: "leaf" }, weight: 1 },
+        ],
+      },
+    });
+    initial.assignments = { "0": "terminal:dev:1", "1": "terminal:dev:2" };
+    const created = await local.create({ id: id(1), workspace: initial });
+    const collapsed = workspace({ name: "Single", root: { type: "leaf" } });
+    collapsed.assignments = { "0": "terminal:dev:2" };
+    backend.beforeCasPut = async () => {
+      await peer.update(created.id, {
+        workspace: {
+          layout: collapsed.layout,
+          assignments: collapsed.assignments,
+        },
+      });
+    };
+    const resized = structuredClone(initial.layout);
+    if (resized?.root.type !== "split") throw new Error("expected split");
+    resized.root.children[0].weight = 2;
+    const updated = await local.update(
+      created.id,
+      { workspace: { layout: resized, panels: { debugOpen: true } } },
+      initial.layout,
+    );
+    expect(backend.conflicts).toBe(1);
+    expect(updated.workspace).toMatchObject({
+      layout: collapsed.layout,
+      assignments: collapsed.assignments,
+      panels: { debugOpen: true },
+    });
+    expect(backendRecord(backend, created.id)).toEqual(updated);
+  });
+
   it("rebases individual remote membership changes across CAS conflicts", async () => {
     const backend = new FakeKvBackend();
     let clock = 100;

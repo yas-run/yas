@@ -17,6 +17,7 @@ export type {
 
 export {
   enumeratePanes,
+  samePanePaths,
   cascadeRect,
   clampRect,
   withChild,

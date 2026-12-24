@@ -2,7 +2,7 @@ import type {
   WorkspaceSessionPatch,
   WorkspaceSessionWorkspace,
 } from "@yas-run/core";
-import { sameLayoutTree } from "@yas-run/core/layout";
+import { sameLayoutTree, samePanePaths } from "@yas-run/core/layout";
 
 function json(value: unknown): string {
   return JSON.stringify(value);
@@ -44,12 +44,16 @@ function layoutPatch(
   ) {
     workspace.layout = current.layout;
   }
-  if (recordJson(stored.assignments) !== recordJson(current.assignments)) {
+  if (
+    stored.assignments !== current.assignments &&
+    recordJson(stored.assignments) !== recordJson(current.assignments)
+  ) {
     workspace.assignments = current.assignments;
   }
   if (
+    stored.parkedPlacements !== current.parkedPlacements &&
     recordJson(stored.parkedPlacements ?? {}) !==
-    recordJson(current.parkedPlacements ?? {})
+      recordJson(current.parkedPlacements ?? {})
   ) {
     workspace.parkedPlacements = current.parkedPlacements ?? {};
   }
@@ -57,6 +61,46 @@ function layoutPatch(
     workspace.soloedPaneId = current.soloedPaneId ?? null;
   }
   return workspace;
+}
+
+/** Rebase a local edit onto a watched snapshot. Paths only have meaning in
+ * their own tree. A split or collapse takes precedence over a stale resize,
+ * assignment or solo change, whichever client made the structural edit. */
+function rebaseLayout(
+  base: WorkspaceSessionWorkspace,
+  local: WorkspaceSessionWorkspace,
+  remote: WorkspaceSessionWorkspace,
+): WorkspaceSessionWorkspace {
+  if (base === remote) return local;
+  const incoming = layoutPatch(base, remote);
+  if (!Object.keys(incoming).length) return local;
+  const edits = layoutPatch(base, local);
+  if ("layout" in edits && !samePanePaths(base.layout, local.layout)) {
+    delete incoming.layout;
+    delete incoming.assignments;
+    delete incoming.soloedPaneId;
+  } else if (
+    "layout" in incoming &&
+    !samePanePaths(base.layout, remote.layout)
+  ) {
+    // Include unchanged fields too. A concurrent local edit may have
+    // changed exactly the assignment or solo path the peer left alone.
+    return {
+      ...local,
+      ...incoming,
+      layout: remote.layout,
+      assignments: remote.assignments,
+      soloedPaneId: remote.soloedPaneId,
+      // Discard the placement that accompanied an invalidated park.
+      ...("assignments" in edits
+        ? { parkedPlacements: remote.parkedPlacements }
+        : {}),
+    };
+  }
+  for (const key of Object.keys(edits) as (keyof LayoutPatch)[]) {
+    delete incoming[key];
+  }
+  return Object.keys(incoming).length ? { ...local, ...incoming } : local;
 }
 
 /**
@@ -104,7 +148,10 @@ export function workspaceSessionPatch(
 }
 
 export interface WorkspaceSessionPatchTarget {
-  patch(patch: WorkspaceSessionPatch): Promise<void>;
+  patch(
+    patch: WorkspaceSessionPatch,
+    baseLayout?: WorkspaceSessionWorkspace["layout"],
+  ): Promise<void>;
 }
 
 /**
@@ -148,23 +195,17 @@ export class WorkspaceSessionPatchSequencer {
     const incoming = layoutPatch(this.committed, stored);
     if (Object.keys(incoming).length === 0) return null;
 
-    const base = this.inFlight ?? this.committed;
-    const sending = layoutPatch(this.committed, base);
-    this.committed = { ...this.committed, ...incoming };
-    for (const key of Object.keys(sending) as (keyof LayoutPatch)[]) {
-      // The store notifies attachments before the write promise settles.
-      // Its acknowledgement must never undo a subsequent local edit.
-      delete incoming[key];
-    }
-    if (Object.keys(incoming).length === 0) return null;
-    const local = layoutPatch(base, current);
-    const queued = layoutPatch(base, this.desired);
-    if (this.inFlight) this.inFlight = { ...this.inFlight, ...incoming };
-    this.desired = { ...this.desired, ...incoming, ...queued };
-    for (const key of Object.keys(local) as (keyof LayoutPatch)[]) {
-      delete incoming[key];
-    }
-    return Object.keys(incoming).length ? { ...current, ...incoming } : null;
+    const previous = this.committed;
+    const base = this.inFlight ?? previous;
+    this.committed = { ...previous, ...incoming };
+    // The store notifies attachments before a write settles. Rebase that
+    // write first so its own echo cannot undo subsequent UI changes.
+    if (this.inFlight)
+      this.inFlight = rebaseLayout(previous, this.inFlight, this.committed);
+    const next = this.inFlight ?? this.committed;
+    this.desired = rebaseLayout(base, this.desired, next);
+    const merged = rebaseLayout(base, current, next);
+    return merged === current ? null : merged;
   }
 
   /** Hold UI changes behind hydration while retaining the stored baseline. */
@@ -233,7 +274,20 @@ export class WorkspaceSessionPatchSequencer {
 
     const generation = this.generation;
     this.inFlight = desired;
-    void target.patch(patch).then(
+    const edit = patch.workspace!;
+    const replacesTree =
+      "layout" in edit && !samePanePaths(committed.layout, desired.layout);
+    if (replacesTree) {
+      edit.assignments = desired.assignments;
+      edit.soloedPaneId = desired.soloedPaneId ?? null;
+    }
+    const relative =
+      !replacesTree &&
+      ("layout" in edit || "assignments" in edit || "soloedPaneId" in edit);
+    const write = relative
+      ? target.patch(patch, committed.layout)
+      : target.patch(patch);
+    void write.then(
       () => {
         if (this.disposed || generation !== this.generation) return;
         this.committed = this.inFlight;
