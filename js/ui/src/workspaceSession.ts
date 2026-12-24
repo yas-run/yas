@@ -408,6 +408,18 @@ export function createWorkspaceSessionController(
     });
   };
 
+  // A watch can publish a later write before this promise settles. The store
+  // advances updatedAtUnixMs on every change. A no-op can also return a newer
+  // fetched record before the watch has delivered it.
+  const applyMutationResult = (updated: StoredWorkspaceSession) => {
+    if (attachment?.id !== updated.id) return;
+    setCurrent((previous) =>
+      previous && previous.updatedAtUnixMs < updated.updatedAtUnixMs
+        ? updated
+        : previous,
+    );
+  };
+
   const patchSession = async (
     id: string,
     value: WorkspaceSessionPatch,
@@ -418,7 +430,7 @@ export function createWorkspaceSessionController(
       const updated = await options.store.update(id, value, baseLayout);
       failedAction = null;
       syncStore();
-      if (attachment?.id === id) setCurrent(updated);
+      applyMutationResult(updated);
     } catch (cause) {
       setActionError(message(cause));
       failedAction = () => patchSession(id, value, baseLayout);
@@ -437,7 +449,7 @@ export function createWorkspaceSessionController(
       const updated = await options.store.setRemoteActive(id, name, active);
       failedAction = null;
       syncStore();
-      if (attachment?.id === id) setCurrent(updated);
+      applyMutationResult(updated);
     } catch (cause) {
       setActionError(message(cause));
       failedAction = () => enqueueRemoteActiveFor(id, name, active);
@@ -910,7 +922,7 @@ export function createWorkspaceSessionController(
           attachment?.id === id
             ? await attachment.rename(trimmed)
             : await options.store.rename(id, trimmed);
-        if (attachment?.id === id) setCurrent(updated);
+        applyMutationResult(updated);
         syncStore();
       } catch (cause) {
         setActionError(message(cause));

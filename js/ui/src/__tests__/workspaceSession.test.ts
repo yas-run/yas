@@ -472,6 +472,53 @@ describe("workspace controller", () => {
     dispose();
   });
 
+  it.each(["patch", "rename", "remote"])(
+    "keeps a newer watched layout when a %s response arrives late",
+    async (operation) => {
+      const store = new FakeStore([record(A, "Backend", 10)]);
+      const { controller, dispose } = setup(store, `#session=${A}`);
+      await controller.start();
+      const binding = controller.binding()!;
+      binding.finishRestoring();
+
+      const update = store.update.bind(store);
+      const peer = { "0": "terminal:dev:2" };
+      vi.spyOn(store, "update").mockImplementationOnce(async (id, patch) => {
+        const saved = await update(id, patch);
+        await update(id, { workspace: { assignments: peer } });
+        return saved;
+      });
+      if (operation === "patch") {
+        await binding.patch({
+          workspace: { assignments: { "0": "terminal:dev:1" } },
+        });
+      } else if (operation === "rename") {
+        await controller.rename(A, "Renamed");
+      } else {
+        await controller.setRemoteActive("lab", true);
+      }
+
+      expect(binding.current().workspace.assignments).toEqual(peer);
+      dispose();
+    },
+  );
+
+  it("accepts a newer no-op patch result before the watch catches up", async () => {
+    const store = new FakeStore([record(A, "Backend", 10)]);
+    const { controller, dispose } = setup(store, `#session=${A}`);
+    await controller.start();
+    const binding = controller.binding()!;
+    const fetched = record(A, "Backend", 11);
+    fetched.workspace.assignments = { "0": "terminal:dev:2" };
+    vi.spyOn(store, "update").mockResolvedValueOnce(fetched);
+
+    await binding.patch({
+      workspace: { assignments: fetched.workspace.assignments },
+    });
+    expect(binding.current()).toEqual(fetched);
+    dispose();
+  });
+
   it("retains and retries a failed current-tab device reattach", async () => {
     const store = new FakeStore([record(A, "Backend", 10)]);
     const backend = new FakeDeviceBackend(device([A]));
