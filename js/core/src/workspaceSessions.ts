@@ -1279,6 +1279,8 @@ export class WorkspaceSessionStore {
   private snapshotGeneration = 0;
   private retryAttempt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Keeps caller order while a reset lets reconciliation run first. */
+  private kvOperationTail: Promise<void> = Promise.resolve();
   /** Serializes catalogue reconciliation with every local state mutation. */
   private stateOperationTail: Promise<void> = Promise.resolve();
   private pendingReconcile: SessionReconcileRequest | null = null;
@@ -1411,10 +1413,7 @@ export class WorkspaceSessionStore {
   async create(
     input: CreateWorkspaceSessionInput = {},
   ): Promise<StoredWorkspaceSession> {
-    // Readiness must be established before taking the state-operation tail:
-    // initial readiness itself is published by a reconciliation on that tail.
-    const kv = await this.operationalKv();
-    return this.enqueueStateOperation(async () => {
+    return this.enqueueKvOperation(async (kv) => {
       const explicitId = input.id !== undefined;
       for (let attempt = 0; attempt <= this.casRetries; attempt++) {
         this.assertOpen();
@@ -1517,8 +1516,7 @@ export class WorkspaceSessionStore {
     mutate: (current: StoredWorkspaceSession) => StoredWorkspaceSession,
   ): Promise<StoredWorkspaceSession> {
     assertSessionId(id);
-    const kv = await this.operationalKv();
-    return this.enqueueStateOperation(async () => {
+    return this.enqueueKvOperation(async (kv) => {
       let lastConflict: WorkspaceSessionKvConflictError | null = null;
       for (let attempt = 0; attempt <= this.casRetries; attempt++) {
         this.assertOpen();
@@ -1557,8 +1555,7 @@ export class WorkspaceSessionStore {
 
   async delete(id: string): Promise<void> {
     assertSessionId(id);
-    const kv = await this.operationalKv();
-    return this.enqueueStateOperation(async () => {
+    return this.enqueueKvOperation(async (kv) => {
       let lastConflict: WorkspaceSessionKvConflictError | null = null;
       for (let attempt = 0; attempt <= this.casRetries; attempt++) {
         this.assertOpen();
@@ -1586,8 +1583,7 @@ export class WorkspaceSessionStore {
 
   async attach(id: string): Promise<WorkspaceSessionAttachment> {
     assertSessionId(id);
-    const kv = await this.operationalKv();
-    return this.enqueueStateOperation(async () => {
+    return this.enqueueKvOperation(async (kv) => {
       this.assertOpen();
       const previous = this.entries.get(id) ?? null;
       const key = workspaceSessionKey(id);
@@ -1637,11 +1633,27 @@ export class WorkspaceSessionStore {
       throw new Error("Workspace store is closed");
   }
 
-  private async operationalKv(): Promise<WorkspaceSessionKv> {
-    await this.start();
-    if (this.snapshot.status !== "ready") await this.waitUntilReady();
-    if (!this.kv) throw new Error("Workspace KV is unavailable");
-    return this.kv;
+  private enqueueKvOperation<T>(
+    operation: (kv: WorkspaceSessionKv) => Promise<T>,
+  ): Promise<T> {
+    const result = this.kvOperationTail.then(async () => {
+      for (;;) {
+        // Recovery itself needs the state queue. Wait outside it and
+        // recheck at dispatch in case a reset interrupted reconciliation.
+        await this.start();
+        const completed = await this.enqueueStateOperation(async () => {
+          if (this.snapshot.status !== "ready") return null;
+          if (!this.kv) throw new Error("Workspace KV is unavailable");
+          return { value: await operation(this.kv) };
+        });
+        if (completed) return completed.value;
+      }
+    });
+    this.kvOperationTail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
   }
 
   private enqueueStateOperation<T>(operation: () => Promise<T>): Promise<T> {
@@ -1651,28 +1663,6 @@ export class WorkspaceSessionStore {
       () => undefined,
     );
     return result;
-  }
-
-  private waitUntilReady(): Promise<void> {
-    if (this.snapshot.status === "ready") return Promise.resolve();
-    if (this.snapshot.status === "error" || this.snapshot.status === "closed")
-      return Promise.reject(
-        this.snapshot.error ?? new Error("Workspace store is closed"),
-      );
-    return new Promise((resolve, reject) => {
-      const unsubscribe = this.subscribe(() => {
-        if (this.snapshot.status === "ready") {
-          unsubscribe();
-          resolve();
-        } else if (
-          this.snapshot.status === "error" ||
-          this.snapshot.status === "closed"
-        ) {
-          unsubscribe();
-          reject(this.snapshot.error ?? new Error("Workspace store is closed"));
-        }
-      });
-    });
   }
 
   private async openWatch(): Promise<void> {

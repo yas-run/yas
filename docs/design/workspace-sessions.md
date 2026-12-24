@@ -124,7 +124,9 @@ subsequent deletion. When an attach or update reads a repaired record directly,
 the store checks late watch updates against the server even if the repair
 restored the exact contents of the last good record.
 
-During reconnect or a watch reset, new saves wait for the complete snapshot.
+During reconnect or a watch reset, queued operations wait for the complete
+snapshot. They resume in order on the current connection, so a queued create
+chooses its name from the recovered catalogue.
 Closing the store stops queued writes and prevents new requests after a
 pending read. A write already sent can still commit on the server.
 If the watch resets while the store fetches a large record, the store keeps

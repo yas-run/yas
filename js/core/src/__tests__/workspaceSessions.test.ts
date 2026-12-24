@@ -2231,8 +2231,10 @@ describe("WorkspaceSessionStore", () => {
     );
 
     const fetch = kv.kvFetch;
-    vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+    const release = deferred();
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce(async (key) => {
       const delayed = fetch(key);
+      await release.promise;
       backend.partialSnapshot([]);
       backend.setRaw(key, document({ ...created, name: "Recovered" }));
       return delayed;
@@ -2245,9 +2247,13 @@ describe("WorkspaceSessionStore", () => {
         workspace: workspace({ name: "large", root: largeTree() }),
       }),
     );
-    await vi.waitFor(() =>
-      expect(attachment.getSnapshot()?.name).toBe("Recovered"),
-    );
+    // A create waiting behind this read must yield to recovery, where
+    // the peer's rename makes the first numbered name available again.
+    const queued = store.create({ id: id(2) });
+    await settle();
+    release.resolve();
+    expect((await queued).name).toBe("1");
+    expect(attachment.getSnapshot()?.name).toBe("Recovered");
     expect(names).toEqual(["Recovered"]);
   });
 
@@ -2816,6 +2822,64 @@ describe("WorkspaceSessionStore", () => {
     expect((await creating).name).toBe("2");
     expect(store.get(peer.id)).toEqual(peer);
   });
+
+  it.each(["reset", "reconnect"])(
+    "keeps queued creates in submission order across a watch %s",
+    async (recovery) => {
+      vi.useFakeTimers();
+      const backend = new FakeKvBackend();
+      const firstKv = backend.client();
+      const put = firstKv.kvPut;
+      const applied = deferred();
+      const release = deferred();
+      const firstPuts = vi
+        .spyOn(firstKv, "kvPut")
+        .mockImplementationOnce(async (...args) => {
+          const result = await put(...args);
+          applied.resolve();
+          await release.promise;
+          return result;
+        });
+      const store = new WorkspaceSessionStore({} as YasConnection, {
+        yasKvFactory: vi
+          .fn(() => ({ ...backend.client(), dispose: vi.fn() }))
+          .mockReturnValueOnce({ ...firstKv, dispose: vi.fn() }),
+      });
+      await store.start();
+      const initial = store.create({ id: id(1), name: "Initial" });
+      await applied.promise;
+      const queued = store.create({ id: id(2) });
+      await settle();
+
+      const [watch] = backend.watches;
+      if (recovery === "reset") {
+        backend.partialSnapshot([]);
+        backend.watches.delete(watch);
+      } else backend.closeWatches(new Error("disconnected"));
+      const peer = createDefaultStoredWorkspaceSession({
+        id: id(3),
+        name: "1",
+      });
+      backend.setRaw(
+        `${WORKSPACE_SESSION_KEY_PREFIX}${peer.id}`,
+        document(peer),
+      );
+      const later = store.create({ id: id(4) });
+      release.resolve();
+      await initial;
+      await settle();
+      expect(backend.puts).toHaveLength(1);
+
+      if (recovery === "reset") {
+        backend.watches.add(watch);
+        backend.finishSnapshot();
+      } else await vi.advanceTimersByTimeAsync(100);
+      expect((await queued).name).toBe("2");
+      expect((await later).name).toBe("3");
+      expect(firstPuts).toHaveBeenCalledTimes(recovery === "reset" ? 3 : 1);
+      store.close();
+    },
+  );
 
   it("keeps the recovering watch when a layout save arrives during its first snapshot", async () => {
     vi.useFakeTimers();
