@@ -43,6 +43,7 @@ interface ConnectionInfo {
   readonly id: string;
   readonly ready: boolean;
   readonly supportsKv: boolean;
+  readonly generation?: number;
 }
 
 /** A native KV watch close (for example a resource limit) is worth
@@ -51,6 +52,8 @@ interface ConnectionInfo {
 const MAX_REOPEN_ATTEMPTS = 5;
 
 interface Watch {
+  generation?: number;
+  retry?: ReturnType<typeof setTimeout>;
   handle: WorkspaceSessionKvWatch | null;
   mirror: WorkspaceSessionKvMirror;
 }
@@ -64,72 +67,82 @@ export function createOpenTabs(
   const [version, setVersion] = createSignal(0);
   const bump = () => setVersion((n) => n + 1);
   const watches = new Map<string, Watch>();
-  const reopenAttempts = new Map<string, number>();
-  const [reopenTick, setReopenTick] = createSignal(0);
-  let disposed = false;
 
-  createEffect(
-    () => [connections(), reopenTick()] as const,
-    ([current]) => {
-      const wanted = new Set<string>();
-      for (const c of current) {
-        if (!c.ready || !c.supportsKv) continue;
-        wanted.add(c.id);
-        if (watches.has(c.id)) continue;
-        const watch: Watch = {
-          handle: null,
-          mirror: { live: new Map(), snapshotDone: false },
-        };
-        watches.set(c.id, watch);
-        const update = (mirror: WorkspaceSessionKvMirror) => {
-          if (watches.get(c.id) !== watch) return;
-          watch.mirror = mirror;
-          bump();
-        };
-        void workspace
-          .watchKv(c.id as ConnectionId, TAB_PREFIX, {
-            onUpdate: update,
-            onClosed: () => {
-              if (watches.get(c.id) !== watch) return;
-              watches.delete(c.id);
-              bump();
-              const attempts = (reopenAttempts.get(c.id) ?? 0) + 1;
-              reopenAttempts.set(c.id, attempts);
-              if (disposed || attempts > MAX_REOPEN_ATTEMPTS) return;
-              setTimeout(() => setReopenTick((n) => n + 1), 250 * attempts);
-            },
-          })
-          .then((handle) => {
-            // Disposed, or superseded by a re-open, while the open was in
-            // flight: the handle is ours to close, not to install.
-            if (disposed || watches.get(c.id) !== watch) {
-              handle.close();
-              return;
-            }
-            watch.handle = handle;
-            reopenAttempts.delete(c.id);
-            update(handle.mirror);
-          })
-          .catch(() => {
-            // No kv on this server, or the transport refused: contribute
-            // nothing. The effect retries when the connection list changes.
-            if (watches.get(c.id) === watch) watches.delete(c.id);
-          });
+  function open(id: string, generation?: number, attempts = 0) {
+    const watch: Watch = {
+      generation,
+      handle: null,
+      mirror: { live: new Map(), snapshotDone: false },
+    };
+    watches.set(id, watch);
+    let closed = false;
+    const active = () => !closed && watches.get(id) === watch;
+    const update = (mirror: WorkspaceSessionKvMirror) => {
+      if (!active()) return;
+      watch.mirror = mirror;
+      if (mirror.snapshotDone) attempts = 0;
+      bump();
+    };
+    // A point lookup can miss a newly assigned tab. Retry failed opens
+    // and dropped watches, keeping the slot through backoff so connection
+    // updates cannot trigger extra attempts or bypass the retry limit.
+    const retry = () => {
+      if (!active()) return;
+      closed = true;
+      watch.handle = null;
+      watch.mirror = { live: new Map(), snapshotDone: false };
+      if (++attempts <= MAX_REOPEN_ATTEMPTS) {
+        watch.retry = setTimeout(
+          () => open(id, generation, attempts),
+          250 * attempts,
+        );
       }
-      for (const [id, watch] of [...watches]) {
-        if (wanted.has(id)) continue;
-        watch.handle?.close();
-        watches.delete(id);
-        reopenAttempts.delete(id);
+      bump();
+    };
+    void workspace
+      .watchKv(id as ConnectionId, TAB_PREFIX, {
+        onUpdate: update,
+        onClosed: retry,
+      })
+      .then((handle) => {
+        if (!active()) {
+          handle.close();
+          return;
+        }
+        watch.handle = handle;
+        update(handle.mirror);
+      })
+      .catch(retry);
+  }
+
+  function close(id: string, watch: Watch) {
+    watches.delete(id);
+    clearTimeout(watch.retry);
+    watch.handle?.close();
+  }
+
+  createEffect(connections, (current) => {
+    const wanted = new Set<string>();
+    for (const c of current) {
+      if (!c.ready || !c.supportsKv) continue;
+      wanted.add(c.id);
+      const watch = watches.get(c.id);
+      if (watch) {
+        if (watch.generation === c.generation) continue;
+        close(c.id, watch);
         bump();
       }
-    },
-  );
+      open(c.id, c.generation);
+    }
+    for (const [id, watch] of watches) {
+      if (wanted.has(id)) continue;
+      close(id, watch);
+      bump();
+    }
+  });
 
   onCleanup(() => {
-    disposed = true;
-    for (const watch of watches.values()) watch.handle?.close();
-    watches.clear();
+    for (const [id, watch] of watches) close(id, watch);
   });
 
   const tabs = createMemo<OpenTab[]>(() => {

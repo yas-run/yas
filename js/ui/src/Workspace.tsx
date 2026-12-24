@@ -2209,11 +2209,13 @@ function WorkspaceScreen(props: {
   // A watch replaces pane paths before LayoutContainer publishes the new
   // live aliases. During that handoff, use the incoming stable references
   // to keep parked previews mounted and displayed views out of the dock.
-  const dockAssignments = createMemo(() => {
+  const dockAssignments = createMemo((previous?: { ready: boolean }) => {
     const current = layoutAssignments();
     const resolved = current != null && assignmentsResolved();
+    // A local terminal CREATE also suspends saves. After initial hydration
+    // we still know which previews belong in the dock during that wait.
     const refs =
-      !resolved && layoutRevision() > 0
+      !resolved && (previous?.ready || layoutRevision() > 0)
         ? new Set(Object.values(unresolvedLayoutAssignments()))
         : null;
     return {

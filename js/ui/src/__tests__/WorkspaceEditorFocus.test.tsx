@@ -93,6 +93,8 @@ const state = vi.hoisted(() => {
       setSurfaceDiagnosticsEnabled: () => {},
       getConnectionDebugStats: () => null,
       focusSession: vi.fn(),
+      getSession: () => session,
+      createSession: vi.fn(() => new Promise<YasSession>(() => {})),
       search: async () => [],
       sessionCwd: async () => null,
       kvFetch: async (_connectionId: string, key: string) =>
@@ -416,9 +418,19 @@ function editorSplit(
   };
 }
 
-it.each(["miss", "delay"])("restores a split on tab read %s", async (read) => {
+it.each(["miss", "delay", "retry"])("restores a split on %s", async (read) => {
   const put = vi.spyOn(state.workspace, "kvPut");
-  const watch = vi.spyOn(state.workspace, "watchKv");
+  const watchKv = state.workspace.watchKv;
+  let failWatch = read === "retry";
+  const watch = vi
+    .spyOn(state.workspace, "watchKv")
+    .mockImplementation(async (...args) => {
+      if (failWatch && args[1] === "tabs/") {
+        failWatch = false;
+        throw new Error("tab watch temporarily unavailable");
+      }
+      return watchKv(...args);
+    });
   const fetchTab = vi
     .spyOn(state.workspace, "kvFetch")
     .mockImplementation(async (_connectionId, key) =>
@@ -444,9 +456,11 @@ it.each(["miss", "delay"])("restores a split on tab read %s", async (read) => {
   expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(2);
   expect(patch).not.toHaveBeenCalled();
 
-  const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/");
+  if (read === "retry") await vi.advanceTimersByTimeAsync(500);
+  const tabs = watch.mock.calls.filter(([, prefix]) => prefix === "tabs/");
+  expect(tabs).toHaveLength(read === "retry" ? 2 : 1);
   const value = new TextEncoder().encode(bare);
-  tabs![2]!.onUpdate!({
+  tabs.at(-1)![2]!.onUpdate!({
     snapshotDone: true,
     live: new Map([
       [
@@ -470,6 +484,36 @@ it.each(["miss", "delay"])("restores a split on tab read %s", async (read) => {
   expect(patch.mock.calls.map(([edit]) => edit)).toEqual([
     { workspace: { soloedPaneId: "0" } },
   ]);
+});
+
+it("bounds tab watch retries across connection updates and cancels them on detach", async () => {
+  const watchKv = state.workspace.watchKv;
+  const attempts = vi.fn();
+  vi.spyOn(state.workspace, "watchKv").mockImplementation(async (...args) => {
+    if (args[1] !== "tabs/") return watchKv(...args);
+    attempts();
+    throw new Error("tab watch unavailable");
+  });
+  const ref = terminalWorkspaceRef("dev", 1n);
+  mountPane(ref);
+  await vi.advanceTimersByTimeAsync(0);
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    state.publish();
+    await vi.advanceTimersByTimeAsync(250 * attempt - 1);
+    expect(attempts).toHaveBeenCalledTimes(attempt);
+    await vi.advanceTimersByTimeAsync(1);
+  }
+  state.publish();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(attempts).toHaveBeenCalledTimes(6);
+
+  dispose!();
+  await mountWatchedPane(ref);
+  expect(attempts).toHaveBeenCalledTimes(7);
+  dispose!();
+  dispose = undefined;
+  await vi.advanceTimersByTimeAsync(500);
+  expect(attempts).toHaveBeenCalledTimes(7);
 });
 
 it("registers and parks a local editor while another tab is loading", async () => {
@@ -613,6 +657,26 @@ it("keeps a focused editor in place when a peer splits and resizes its pane", as
     expect(patch).not.toHaveBeenCalled();
     expect(put).not.toHaveBeenCalled();
   }
+});
+
+it("keeps a parked terminal mounted during a local terminal launch", async () => {
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+  const editor = tabWorkspaceRef("dev", tabId("editor:/src/example.ts"));
+  const { patch } = await mountWatchedPane(editor);
+  const terminal = () =>
+    document.querySelector(
+      '[data-yas-preview-assignment] [data-terminal="dev:1"]',
+    );
+  const preview = terminal();
+  expect(preview).toBeTruthy();
+  key("b", true);
+  key("Enter");
+  await vi.advanceTimersByTimeAsync(50);
+  expect(state.workspace.createSession).toHaveBeenCalledOnce();
+  expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(2);
+  expect(terminal()).toBe(preview);
+  expect(patch).not.toHaveBeenCalled();
 });
 
 it("keeps a parked terminal mounted while a peer opens a pending tab", async () => {
