@@ -1023,6 +1023,51 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
+  it("keeps an attachment when a reconnect fills the entire warning list", async () => {
+    const backend = new FakeKvBackend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionStore(kv);
+    await store.start();
+    const created = await store.create({ id: id(1) });
+    const attachment = await store.attach(created.id);
+
+    backend.closeWatches(new Error("disconnected"));
+    for (let i = 0; i < WORKSPACE_SESSION_MAX_CATALOG_ENTRIES; i++)
+      backend.setRaw(
+        `${WORKSPACE_SESSION_KEY_PREFIX}!invalid-${i}`,
+        encoder.encode("null"),
+      );
+    // The complete snapshot can arrive before the watch handle itself.
+    const opening = deferred();
+    const watchKv = kv.watchKv;
+    vi.spyOn(kv, "watchKv").mockImplementationOnce(async (...args) => {
+      const watch = await watchKv(...args);
+      await opening.promise;
+      return watch;
+    });
+    const restarting = store.start();
+    await settle();
+    expect(store.getSnapshot().status).toBe("loading");
+    expect(attachment.getSnapshot()).toEqual(created);
+    opening.resolve();
+    await restarting;
+    expect(attachment.detached).toBe(false);
+    expect(attachment.getSnapshot()).toBeNull();
+    expect(store.getPresence(created.id)).toBe("quarantined");
+
+    // A reset clears the live mirror before the replacement snapshot.
+    backend.partialSnapshot([]);
+    expect(store.getPresence(created.id)).toBe("quarantined");
+    backend.entries.clear();
+    const repaired = { ...created, name: "Repaired" };
+    backend.setRaw(
+      `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`,
+      document(repaired),
+    );
+    await settle();
+    expect(attachment.getSnapshot()).toEqual(repaired);
+  });
+
   it("reuses unchanged large workspaces when other layouts change", async () => {
     const backend = new FakeKvBackend();
     const large = createDefaultStoredWorkspaceSession({
@@ -2139,6 +2184,40 @@ describe("WorkspaceSessionStore", () => {
     ).rejects.toBeInstanceOf(WorkspaceSessionNotFoundError);
     expect(backendRecord(backend, created.id)).toBeNull();
     expect(backend.deletes.at(-1)?.options.durable).toBe(true);
+  });
+
+  it("discards a catalogue fetch interrupted by a complete watch reset", async () => {
+    const backend = new FakeKvBackend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionStore(kv);
+    await store.start();
+    const created = await store.create({ id: id(1) });
+    const attachment = await store.attach(created.id);
+    const key = `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`;
+    const names: string[] = [];
+    attachment.subscribe(() =>
+      names.push(attachment.getSnapshot()?.name ?? "deleted"),
+    );
+
+    const fetch = kv.kvFetch;
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+      const delayed = fetch(key);
+      backend.partialSnapshot([]);
+      backend.setRaw(key, document({ ...created, name: "Recovered" }));
+      return delayed;
+    });
+    backend.setRaw(
+      key,
+      document({
+        ...created,
+        name: "Stale",
+        workspace: workspace({ name: "large", root: largeTree() }),
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(attachment.getSnapshot()?.name).toBe("Recovered"),
+    );
+    expect(names).toEqual(["Recovered"]);
   });
 
   it("keeps the last complete catalogue through a partial recovery snapshot", async () => {

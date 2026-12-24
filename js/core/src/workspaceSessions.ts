@@ -1243,6 +1243,7 @@ export class WorkspaceSessionStore {
   private resolveInitial: (() => void) | null = null;
   private rejectInitial: ((error: Error) => void) | null = null;
   private openGeneration = 0;
+  private snapshotGeneration = 0;
   private retryAttempt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   /** Serializes catalogue reconciliation with every local state mutation. */
@@ -1682,7 +1683,11 @@ export class WorkspaceSessionStore {
       snapshotDone: boolean;
     },
   ): void {
-    if (!this.started || generation !== this.openGeneration) return;
+    // A snapshot can arrive before watchKv returns. openWatch queues
+    // the current mirror as soon as the watch has opened successfully.
+    if (!this.started || generation !== this.openGeneration || !this.watch)
+      return;
+    if (!mirror.snapshotDone) this.snapshotGeneration++;
     this.pendingReconcile = { generation, kv, mirror };
     this.scheduleReconcile();
   }
@@ -1715,10 +1720,14 @@ export class WorkspaceSessionStore {
       snapshotDone: boolean;
     },
   ): Promise<void> {
-    // A watch can reset while a large record is being fetched, and a
-    // subscriber can close the store while the catalogue is published.
+    // A reset can begin and finish while a large record is being fetched,
+    // leaving the same mutable mirror marked complete again.
+    const snapshotGeneration = this.snapshotGeneration;
     const active = () =>
-      this.started && generation === this.openGeneration && mirror.snapshotDone;
+      this.started &&
+      generation === this.openGeneration &&
+      snapshotGeneration === this.snapshotGeneration &&
+      mirror.snapshotDone;
     if (!active()) return;
     const records = [...mirror.live.entries()]
       .filter(([key]) => key.startsWith(WORKSPACE_SESSION_KEY_PREFIX))
@@ -1811,6 +1820,7 @@ export class WorkspaceSessionStore {
           entry,
           pending !== undefined || verifyOnReturn,
         );
+        if (!active()) return;
         if (!loaded) {
           confirmedDeletes.set(id, entry);
           continue;
@@ -1842,6 +1852,7 @@ export class WorkspaceSessionStore {
           this.pending.delete(id);
         }
       } catch (error) {
+        if (!active()) return;
         quarantine(quarantined, key, asError(error).message);
         preserveLastGood(id);
       }
@@ -1856,6 +1867,7 @@ export class WorkspaceSessionStore {
       const key = workspaceSessionKey(id);
       try {
         const fetched = await this.fetchIndexed(kv, id);
+        if (!active()) return;
         if (!fetched) {
           confirmedDeletes.set(id, undefined);
           this.pending.delete(id);
@@ -1868,6 +1880,7 @@ export class WorkspaceSessionStore {
           pending = { indexed: fetched, previousHash: null };
         }
       } catch (error) {
+        if (!active()) return;
         // As with an older inline entry, one failed verification leaves
         // this write pending and the watch available for the next update.
         quarantine(quarantined, key, asError(error).message);
@@ -1921,9 +1934,13 @@ export class WorkspaceSessionStore {
           preserveLastGood(id);
       }
     }
-    // The mirror can still predate an evicted write. Verify its next inline
-    // value before readmission, even if the warning list was also full.
-    for (const id of this.pending.keys()) {
+    // Keep an explicit marker for every evicted subscription. A full
+    // warning list and a resetting watch can both omit its exact key.
+    // Evicted writes without a subscriber still need verification on return.
+    for (const id of new Set([
+      ...this.pending.keys(),
+      ...this.attachments.keys(),
+    ])) {
       if (next.has(id)) continue;
       if (this.attachments.has(id) && !confirmedDeletes.has(id)) {
         this.pending.set(id, null);
