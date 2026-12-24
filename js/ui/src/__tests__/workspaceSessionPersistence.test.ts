@@ -318,6 +318,85 @@ describe("workspace semantic persistence", () => {
     expect(sequencer.receiveLayout(peer, local)).toBeNull();
   });
 
+  it("merges nested resizes while a newer local drag position is queued", async () => {
+    const split = (
+      outer: number,
+      inner: number,
+    ): WorkspaceSessionWorkspace => ({
+      ...state(),
+      assignments: { "0.0": "pty:dev:1", "0.1": "pty:dev:2", "1": "pty:dev:3" },
+      layout: {
+        name: "Nested",
+        root: {
+          type: "split",
+          direction: "horizontal",
+          children: [
+            {
+              weight: outer,
+              node: {
+                type: "split",
+                direction: "vertical",
+                children: [
+                  { node: { type: "leaf" }, weight: inner },
+                  { node: { type: "leaf" }, weight: 1 },
+                ],
+              },
+            },
+            { node: { type: "leaf" }, weight: 1 },
+          ],
+        },
+      },
+    });
+    const gate = deferred();
+    const target = { patch: vi.fn(() => gate.promise) };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, split(1, 1));
+    sequencer.submit(target, split(2, 1));
+    const latest = split(3, 1);
+    sequencer.submit(target, latest);
+    const saved = split(2, 4);
+    expect(sequencer.receiveLayout(saved, latest)).toEqual(split(3, 4));
+    gate.resolve();
+    await gate.promise;
+    expect(target.patch).toHaveBeenNthCalledWith(
+      2,
+      { workspace: { layout: split(3, 4).layout } },
+      { layout: saved.layout },
+    );
+  });
+
+  it("does not turn a temporary peer swap into a second local edit", async () => {
+    const baseline = state();
+    const local = {
+      ...baseline,
+      assignments: { "0": "pty:dev:3", "1": "pty:dev:2" },
+    };
+    const gate = deferred();
+    const target = { patch: vi.fn(() => gate.promise) };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+    sequencer.submit(target, local);
+
+    // The local replacement conflicts with the swap, so both panes keep
+    // their local occupants until the store sees the peer's next edit.
+    const swapped = {
+      ...baseline,
+      assignments: { "0": "pty:dev:2", "1": "pty:dev:1" },
+    };
+    expect(sequencer.receiveLayout(swapped, local)).toBeNull();
+    // The peer then replaces both occupants before the CAS. Only pane 0
+    // was edited here, so the committed result includes the peer's pane 1.
+    const saved = {
+      ...baseline,
+      assignments: { "0": "pty:dev:3", "1": "pty:dev:4" },
+    };
+    expect(sequencer.receiveLayout(saved, local)).toEqual(saved);
+    gate.resolve();
+    await gate.promise;
+    sequencer.submit(target, saved);
+    expect(target.patch).toHaveBeenCalledTimes(1);
+  });
+
   it("adopts a later peer assignment after the local echo but before the write resolves", async () => {
     const baseline = state();
     const local = { ...baseline, assignments: { "0": "pty:dev:3" } };

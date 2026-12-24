@@ -138,15 +138,20 @@ baseline for incoming changes while keeping pending local edits. When a split
 or collapse changes pane paths, the browser sends the tree, assignments and
 solo selection together. A partial edit such as a resize applies only while
 its original pane paths still exist. The store checks this on every CAS
-attempt so unrelated edits such as panel toggles can still commit.
+attempt so unrelated edits such as panel toggles can still commit. Resizes
+of separate splits and moves of different floating frames merge independently.
+Changing a split to tabs discards a pending resize of that split.
 
 When pane paths are unchanged, the browser and the store merge independent
 assignment edits against the same starting assignments. A conflicting move
 or swap keeps the local edit across all affected panes so each view has one
-owner. Parked placements merge by resource reference, so restoring one
-window keeps the saved frame of a window parked by a peer.
+owner. Until the watch reflects a pending write, the browser reapplies its
+original edits to each update. This keeps a temporary swap from expanding
+the set of panes being edited. Parked placements merge by resource reference,
+so restoring one window keeps the saved frame of a window parked by a peer.
 
-The store checks an unexpected or missing watch entry against the server
+The store reuses cached documents when the watch reports the same content
+hash and size. It checks an unexpected or missing watch entry against the server
 before replacing a pending write. If verification fails, the pending write
 stays protected on the next watch update. The store remembers up to 4,096
 recently deleted IDs and verifies any that reappear, since a delayed create

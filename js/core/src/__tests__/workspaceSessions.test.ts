@@ -1101,6 +1101,68 @@ describe("WorkspaceSessionStore", () => {
     expect(backendRecord(backend, created.id)).toEqual(updated);
   });
 
+  it("keeps a peer's other floating frame when moving a window across a CAS retry", async () => {
+    const backend = new FakeKvBackend();
+    const local = new WorkspaceSessionStore(backend.client());
+    const peer = new WorkspaceSessionStore(backend.client());
+    await Promise.all([local.start(), peer.start()]);
+    const frames = (firstX: number, secondX: number) => ({
+      name: "Floating",
+      root: {
+        type: "split" as const,
+        direction: "workspace" as const,
+        children: [firstX, secondX].map((x) => ({
+          node: { type: "leaf" as const },
+          weight: 1,
+          rect: { x, y: 10, width: 30, height: 40 },
+        })),
+      },
+    });
+    const initial = workspace(frames(10, 50));
+    initial.assignments = { "0": "terminal:dev:1", "1": "terminal:dev:2" };
+    const created = await local.create({ id: id(1), workspace: initial });
+    backend.beforeCasPut = async () => {
+      await peer.update(created.id, { workspace: { layout: frames(10, 60) } });
+    };
+    const updated = await local.update(
+      created.id,
+      { workspace: { layout: frames(20, 50) } },
+      { layout: initial.layout },
+    );
+    expect(backend.conflicts).toBe(1);
+    expect(updated.workspace.layout).toEqual(frames(20, 60));
+    expect(backendRecord(backend, created.id)).toEqual(updated);
+  });
+
+  it("does not revive a split resized before a peer converted it to tabs", async () => {
+    const backend = new FakeKvBackend();
+    const store = new WorkspaceSessionStore(backend.client());
+    await store.start();
+    const split = (direction: "horizontal" | "tabs", weight = 1) => ({
+      name: "Working",
+      root: {
+        type: "split" as const,
+        direction,
+        children: [weight, 2 - weight].map((weight) => ({
+          node: { type: "leaf" as const },
+          weight,
+        })),
+      },
+    });
+    const initial = workspace(split("horizontal"));
+    const created = await store.create({ id: id(1), workspace: initial });
+    const peer = await store.update(created.id, {
+      workspace: { layout: split("tabs") },
+    });
+    const updated = await store.update(
+      created.id,
+      { workspace: { layout: split("horizontal", 1.5) } },
+      { layout: initial.layout },
+    );
+    expect(updated).toEqual(peer);
+    expect(backend.puts).toHaveLength(2);
+  });
+
   it("merges independent pane assignments and preserves ownership on conflicting moves across CAS retries", async () => {
     const backend = new FakeKvBackend();
     const local = new WorkspaceSessionStore(backend.client());

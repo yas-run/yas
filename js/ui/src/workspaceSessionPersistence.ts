@@ -163,7 +163,10 @@ export class WorkspaceSessionPatchSequencer {
   private target: WorkspaceSessionPatchTarget | null = null;
   private committed: WorkspaceSessionWorkspace | null = null;
   private desired: WorkspaceSessionWorkspace | null = null;
-  private inFlight: WorkspaceSessionWorkspace | null = null;
+  private inFlight: {
+    expected: WorkspaceSessionWorkspace;
+    intent: { base: WorkspaceSessionPatchBase; edit: LayoutPatch } | null;
+  } | null = null;
   private generation = 0;
   private disposed = false;
   private finishing = false;
@@ -192,14 +195,30 @@ export class WorkspaceSessionPatchSequencer {
     const incoming = layoutPatch(this.committed, stored);
     if (Object.keys(incoming).length === 0) return null;
 
-    const previous = this.committed;
-    const base = this.inFlight ?? previous;
-    this.committed = { ...previous, ...incoming };
-    // The store notifies attachments before a write settles. Rebase that
-    // write first so its own echo cannot undo subsequent UI changes.
-    if (this.inFlight)
-      this.inFlight = rebaseLayout(previous, this.inFlight, this.committed);
-    const next = this.inFlight ?? this.committed;
+    const pending = this.inFlight;
+    const base = pending?.expected ?? this.committed;
+    this.committed = { ...this.committed, ...incoming };
+    if (pending) {
+      // Reapply exactly what the store sent. Diffing against an intermediate
+      // peer swap would turn displaced panes into additional local edits.
+      let layout: LayoutState = this.committed;
+      if (pending.intent) {
+        const { base, edit } = pending.intent;
+        layout = {
+          ...layout,
+          ...rebaseWorkspacePatch(base, edit, this.committed),
+        };
+        // The store publishes before its promise resolves. Once the watch
+        // reflects this edit, subsequent changes belong to the peer.
+        if (!Object.keys(layoutPatch(this.committed, layout)).length)
+          pending.intent = null;
+      }
+      pending.expected = {
+        ...pending.expected,
+        ...layoutPatch(pending.expected, layout),
+      };
+    }
+    const next = pending?.expected ?? this.committed;
     this.desired = rebaseLayout(base, this.desired, next);
     const merged = rebaseLayout(base, current, next);
     return merged === current ? null : merged;
@@ -270,30 +289,29 @@ export class WorkspaceSessionPatchSequencer {
     }
 
     const generation = this.generation;
-    this.inFlight = desired;
     const edit = patch.workspace!;
     const base = prepareLayoutPatch(committed, desired, edit);
+    const pending = { expected: desired, intent: { base, edit } };
+    this.inFlight = pending;
     const write = Object.keys(base).length
       ? target.patch(patch, base)
       : target.patch(patch);
     void write.then(
       () => {
         if (this.disposed || generation !== this.generation) return;
-        this.committed = this.inFlight;
+        this.committed = pending.expected;
         this.inFlight = null;
         this.drain();
       },
       () => {
         if (this.disposed || generation !== this.generation) return;
-        const submitted = this.inFlight;
         this.inFlight = null;
         // Avoid an unbounded retry loop for one failed snapshot. If the UI
         // changed while it was pending, however, send one coalesced latest
         // patch from the still-authoritative successful baseline.
         if (
-          submitted &&
           this.desired &&
-          workspaceSessionPatch(submitted, this.desired) !== null
+          workspaceSessionPatch(pending.expected, this.desired) !== null
         ) {
           this.drain();
         } else if (this.finishing) {

@@ -2,9 +2,13 @@
 
 import {
   LAYOUT_MAX_PANES,
+  sameLayoutRect,
+  sameLayoutTree,
   validateLayoutNode,
   validateWorkspaceLayout,
+  type LayoutNode,
   type LayoutRect,
+  type LayoutSplit,
   type WorkspaceLayout,
 } from "./layout/model.js";
 import { samePanePaths } from "./layout/tree.js";
@@ -529,6 +533,45 @@ function assignments(value: unknown): Record<string, string> {
   return out;
 }
 
+/** Resize only the original split or frame. A peer can change a container's
+ * direction or switch a pane to floating without changing any pane paths. */
+function rebaseLayoutNode(
+  base: LayoutNode,
+  local: LayoutNode,
+  remote: LayoutNode,
+): LayoutNode {
+  if (base === local) return remote;
+  if (base.type === "leaf") return sameLayoutTree(base, local) ? remote : local;
+  const compatible = (node: LayoutNode): node is LayoutSplit =>
+    node.type === "split" &&
+    node.direction === base.direction &&
+    node.children.length === base.children.length &&
+    node.children.every((child, i) => !!child.rect === !!base.children[i].rect);
+  if (!compatible(local)) return local;
+  if (!compatible(remote)) return remote;
+
+  // Keep the weights of each split together. Independent floating frames
+  // and nested splits can each have a separate pending resize.
+  const resized = local.children.some(
+    (child, i) => child.weight !== base.children[i].weight,
+  );
+  return {
+    ...remote,
+    children: remote.children.map((child, i) => {
+      const before = base.children[i];
+      const edited = local.children[i];
+      const next = {
+        ...child,
+        node: rebaseLayoutNode(before.node, edited.node, child.node),
+      };
+      if (resized) next.weight = edited.weight;
+      if (before.label !== edited.label) next.label = edited.label;
+      if (!sameLayoutRect(before.rect, edited.rect)) next.rect = edited.rect;
+      return next;
+    }),
+  };
+}
+
 /** Merge independent edits to the same pane paths. A move can displace an
  * entire chain of occupants, so keep the local result for that whole chain. */
 function rebaseWorkspaceAssignments(
@@ -604,7 +647,30 @@ export function rebaseWorkspacePatch(
     delete workspace.layout;
     delete workspace.assignments;
     delete workspace.soloedPaneId;
-  } else if (base.assignments && workspace.assignments) {
+  }
+  if (
+    base.layout &&
+    workspace.layout &&
+    base.layout.name === workspace.layout.name
+  ) {
+    if (current.layout) {
+      workspace.layout = {
+        ...current.layout,
+        root: rebaseLayoutNode(
+          base.layout.root,
+          workspace.layout.root,
+          current.layout.root,
+        ),
+      };
+    } else if (
+      base.layout.root.type === "split" &&
+      workspace.layout.root.type === "split"
+    ) {
+      // A single floating frame and an unconfigured workspace both use "0".
+      delete workspace.layout;
+    }
+  }
+  if (base.assignments && workspace.assignments) {
     workspace.assignments = rebaseWorkspaceAssignments(
       base.assignments,
       workspace.assignments,
