@@ -11,7 +11,10 @@ import {
   surfaceAssignment,
   surfaceWorkspaceRef,
   terminalWorkspaceRef,
+  tabWorkspaceRef,
+  webAssignment,
 } from "../layout/store";
+import { tabId } from "../ide/tabRegistry";
 
 const snapshot = vi.hoisted(() => ({
   sessions: [] as Array<{
@@ -127,6 +130,7 @@ function mountLayout(
         storedAssignments={stored()}
         restoreKey={String(revision())}
         onCreateInPane={create}
+        registerWebPaneHost={() => {}}
         onLayoutChange={(next) => next && setLayout(next)}
         connectionId="dev"
         palette={PALETTES[0]}
@@ -218,7 +222,7 @@ it("measures an existing empty pane before terminal CREATE", async () => {
   const mounted = mountLayout(false);
   const reservation = await mounted.reserve()("0");
 
-  expect(reservation).toMatchObject({ rows: 20, cols: 80 });
+  expect(reservation?.size).toEqual({ rows: 20, cols: 80 });
   reservation?.cancel();
   flush();
   expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(1);
@@ -228,7 +232,7 @@ it("measures the final split and rolls it back when CREATE fails", async () => {
   const mounted = mountLayout(true);
   const reservation = await mounted.reserve()("0", "split");
 
-  expect(reservation).toMatchObject({ rows: 20, cols: 40 });
+  expect(reservation?.size).toEqual({ rows: 20, cols: 40 });
   expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(2);
   expect(Object.values(mounted.assignments())).toEqual(["old", null]);
 
@@ -236,6 +240,64 @@ it("measures the final split and rolls it back when CREATE fails", async () => {
   flush();
   expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(1);
   expect(mounted.assignments()).toEqual({ "0": "old" });
+});
+
+function commandBeside(command: string, floating = false): WorkspaceLayout {
+  return {
+    name: "Command",
+    root: {
+      type: "split",
+      direction: floating ? "workspace" : "horizontal",
+      children: [
+        { node: { type: "leaf" }, weight: 1 },
+        {
+          node: { type: "leaf", command },
+          weight: 1,
+          rect: floating ? { x: 10, y: 10, width: 40, height: 50 } : undefined,
+        },
+      ],
+    },
+  };
+}
+
+it.each(["tiled", "floating"] as const)(
+  "releases a watched %s command pane after CREATE fails",
+  async (mode) => {
+    const mounted = mountLayout(true);
+    await Promise.resolve();
+    mounted.restore(
+      { "0": terminalWorkspaceRef("dev", 1n) },
+      commandBeside("top", mode === "floating"),
+    );
+    expect(mounted.create).toHaveBeenCalledExactlyOnceWith("1", "top");
+    const reservation = await mounted.reserve()("1");
+    expect(reservation).not.toBeNull();
+    reservation!.cancel();
+    flush();
+    expect(mounted.resolved()).toBe(true);
+    expect(mounted.assignments()).toEqual({ "0": "old" });
+    expect(mounted.layout().root).toEqual({ type: "leaf" });
+    expect(mounted.create).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("keeps a command reservation while its pane has no measurable size", async () => {
+  const mounted = mountLayout(true);
+  await Promise.resolve();
+  mounted.restore(
+    { "0": terminalWorkspaceRef("dev", 1n) },
+    commandBeside("top"),
+  );
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(0);
+  const reservation = await mounted.reserve()("1");
+  flush();
+  expect(mounted.resolved()).toBe(false);
+  expect(reservation?.size).toBeNull();
+  expect(reservation?.commit("new")).toBe(true);
+  flush();
+  expect(mounted.resolved()).toBe(true);
+  expect(mounted.assignments()).toEqual({ "0": "old", "1": "new" });
+  expect(mounted.layout()).toEqual(commandBeside("top"));
 });
 
 it("commits the created terminal into the pane that was measured", async () => {
@@ -255,7 +317,7 @@ it("measures a new floating terminal before its assignment arrives", async () =>
   mounted.addFloating(surface);
   flush();
   const reservation = await mounted.reserve()("0");
-  expect(reservation).toMatchObject({ rows: 20, cols: 40 });
+  expect(reservation?.size).toEqual({ rows: 20, cols: 40 });
   expect(reservation?.commit("new")).toBe(true);
   flush();
   expect(mounted.assignments()).toEqual({ "0": surface, "1": "new" });
@@ -627,7 +689,7 @@ it.each(["create", "open", "managed window"])(
       operation === "managed window" ? surfaceAssignment("dev", 3n) : "new";
     if (operation === "create") {
       const reservation = await mounted.reserve()("0");
-      expect(reservation).toMatchObject({ rows: 20, cols: 40 });
+      expect(reservation?.size).toEqual({ rows: 20, cols: 40 });
       expect(reservation?.commit(value)).toBe(true);
     } else if (operation === "open") {
       expect(mounted.open(value, "0")).toBe(true);
@@ -694,6 +756,22 @@ it.each(["live", "reserved"])(
     expect(mounted.assignments()).toEqual({ "0": surface, "1": "old" });
   },
 );
+
+it("releases a duplicate web command when a peer already reserved its URL", async () => {
+  const mounted = mountLayout(false);
+  await Promise.resolve();
+  const url = "localhost:8080";
+  const web = webAssignment("dev", url);
+  mounted.restore(
+    { "0": tabWorkspaceRef("dev", tabId(`web:${url}`)) },
+    commandBeside(url),
+  );
+  expect(mounted.create).toHaveBeenCalledExactlyOnceWith("1", url);
+  if (!mounted.group(web, "1")) mounted.move(web, "1");
+  flush();
+  expect(mounted.assignments()).toEqual({ "0": web });
+  expect(mounted.layout().root).toEqual({ type: "leaf" });
+});
 
 it("groups a dock drop with a command before its reservation begins", () => {
   const mounted = mountLayout(true);
@@ -875,7 +953,7 @@ it.each(["tiled", "floating"])(
     expect(mounted.refs()).toEqual({});
     expect(document.querySelector('[data-yas-pane-id="0"]')).toBeTruthy();
     const reservation = await mounted.reserve()("0");
-    expect(reservation).toMatchObject({ rows: 20, cols: 80 });
+    expect(reservation?.size).toEqual({ rows: 20, cols: 80 });
     reservation?.cancel();
   },
 );

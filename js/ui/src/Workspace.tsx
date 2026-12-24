@@ -4856,7 +4856,7 @@ function WorkspaceScreen(props: {
       previousFocus = null;
       closeOverlay();
       reservation = await reserveTerminalPane(paneId);
-      const size = reservation ?? fallbackTerminalSize();
+      const size = reservation?.size ?? fallbackTerminalSize();
       const session = await workspace.createSession({
         connectionId: connId,
         rows: size.rows,
@@ -4906,7 +4906,7 @@ function WorkspaceScreen(props: {
       const previous = focusedAssignment();
       const paneId = preferredTilePane();
       reservation = await reserveTerminalPane(paneId);
-      const size = reservation ?? fallbackTerminalSize();
+      const size = reservation?.size ?? fallbackTerminalSize();
       const session = await workspace.createSession({
         connectionId,
         rows: size.rows,
@@ -4956,7 +4956,7 @@ function WorkspaceScreen(props: {
       const fid = wsState().focusedSessionId;
       const connId = connectionId ?? activeConnectionId();
       reservation = await reserveTerminalPane(paneId);
-      const size = reservation ?? fallbackTerminalSize();
+      const size = reservation?.size ?? fallbackTerminalSize();
       const session = await workspace.createSession({
         connectionId: connId,
         rows: size.rows,
@@ -4987,7 +4987,7 @@ function WorkspaceScreen(props: {
       previousFocus = null;
       closeOverlay();
       if (paneId) reservation = await reserveTerminalPane(paneId, "split");
-      const size = reservation ?? fallbackTerminalSize();
+      const size = reservation?.size ?? fallbackTerminalSize();
       const session = await workspace.createSession({
         connectionId: connId,
         rows: size.rows,

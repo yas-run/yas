@@ -267,11 +267,13 @@ browser sends the latest geometry at most once per 50 ms. Peer updates
 preserve the resize deadline while panes are remapped. Initial hydration
 and terminal creation hold back incomplete layouts until their pane
 assignments are ready. Tiled and floating command panes reserve their
-destinations while launching. Swapping panes moves the command settings
-and any pending launch with each pane. Moving a running command into an
-empty pane leaves its old slot free without launching the command again.
-A URL command opens in its reserved pane
-without adding an empty tab. If a peer removes the destination, the
+destinations while launching, even when a hidden pane needs fallback
+dimensions. If creation fails, the browser removes the empty command pane.
+Swapping panes moves the command settings and any pending launch with each
+pane. Moving a running command into an empty pane leaves its old slot free
+without launching the command again.
+A URL command uses the pane that already owns or reserves the URL and
+removes any duplicate launcher. If a peer removes the destination, the
 remaining layout can be saved immediately. If the peer has already placed
 the new terminal, focus follows it as the unused reservation collapses.
 The terminal catalogue records the server boot on which each terminal was

@@ -187,12 +187,12 @@ function resolveLeafFontSize(leaf: LayoutLeaf, baseFontSize: number): number {
 }
 
 export interface TerminalPaneReservation {
-  rows: number;
-  cols: number;
-  /** Fill the measured pane or focus an existing placement. Return false
+  /** A hidden pane still owns its launch while the caller uses fallback dimensions. */
+  size: { rows: number; cols: number } | null;
+  /** Fill the reserved pane or focus an existing placement. Return false
    * when the destination is no longer available and the caller must retry. */
   commit: (assignment: string) => boolean;
-  /** Remove a newly inserted pane, or release an existing empty pane. */
+  /** Remove a failed command or inserted pane, or release an empty launcher. */
   cancel: () => void;
 }
 
@@ -1388,10 +1388,18 @@ export function LayoutContainer(props: {
     const web = parseWebAssignment(value);
     if (
       web?.connectionId === props.connectionId &&
-      canCreateTerminal(sourcePaneId) &&
-      panes().find(({ id }) => id === sourcePaneId)?.leaf.command === web.url
-    )
-      return false;
+      canCreateTerminal(sourcePaneId)
+    ) {
+      const leaf = panes().find(({ id }) => id === sourcePaneId)?.leaf;
+      if (leaf?.command === web.url) {
+        if (!focusExistingPane(value)) return false;
+        // A peer already placed this URL. A swap would leave the
+        // command in the old pane, reserving an empty view indefinitely.
+        retiredCommands.add(leaf);
+        touchPendingTerminals();
+        return true;
+      }
+    }
     // A dock drag carries no source path. If a peer has since restored
     // that view, group the existing leaf instead of swapping the panes.
     if (activate) {
@@ -1710,21 +1718,18 @@ export function LayoutContainer(props: {
     };
     const cancel = () => {
       const currentPaneId = release();
+      // A command is already in the watched tree before CREATE. Leaving
+      // it empty would keep its reservation and launch it again on reload.
       if (
-        inserted &&
+        (inserted || leaf.command) &&
         currentPaneId &&
+        !pendingRefs[currentPaneId] &&
         layoutState().assignments[currentPaneId] == null
       )
         removePaneWithPlacement(currentPaneId, false);
     };
-    const size = terminalPaneSize(leaf);
-    if (!size) {
-      cancel();
-      return null;
-    }
-
     return {
-      ...size,
+      size: terminalPaneSize(leaf),
       commit(assignment: string): boolean {
         const currentPaneId = release();
         if (
