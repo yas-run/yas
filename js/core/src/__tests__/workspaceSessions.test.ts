@@ -2220,6 +2220,61 @@ describe("WorkspaceSessionStore", () => {
     expect(names).toEqual(["Recovered"]);
   });
 
+  it("discards pending records fetched before a later lookup interrupts the snapshot", async () => {
+    const backend = new FakeKvBackend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionStore(kv);
+    await store.start();
+    const [watch] = backend.watches;
+    backend.watches.delete(watch);
+    const first = await store.create({ id: id(1) });
+    const attachment = await store.attach(first.id);
+    await store.create({ id: id(2) });
+    const key = `${WORKSPACE_SESSION_KEY_PREFIX}${first.id}`;
+    backend.setRaw(key, document({ ...first, name: "Interrupted" }));
+
+    // Both creates outran the watch. The first lookup sees a new value,
+    // but the second lookup interrupts the whole pass. Verification of
+    // the missing key fails in the replacement snapshot.
+    const fetch = kv.kvFetch;
+    vi.spyOn(kv, "kvFetch")
+      .mockImplementationOnce(fetch)
+      .mockImplementationOnce((key) => {
+        backend.watches.add(watch);
+        backend.partialSnapshot([]);
+        backend.entries.clear();
+        backend.finishSnapshot();
+        return fetch(key);
+      })
+      .mockRejectedValueOnce(new Error("offline"));
+    watch.options.onUpdate?.(watch.mirror);
+    await vi.waitFor(() =>
+      expect(store.getSnapshot().invalidKeys).toEqual([key]),
+    );
+    expect(attachment.getSnapshot()).toEqual(first);
+    expect(store.get(first.id)).toEqual(first);
+  });
+
+  it("keeps an attachment available when a watch reset interrupts a deletion check", async () => {
+    const backend = new FakeKvBackend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionStore(kv);
+    await store.start();
+    const created = await store.create({ id: id(1) });
+    const attachment = await store.attach(created.id);
+    const fetch = kv.kvFetch;
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+      backend.partialSnapshot([]);
+      return fetch(key);
+    });
+    backend.deleteRaw(`${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`);
+    await settle();
+    expect(attachment.getSnapshot()).toEqual(created);
+    expect(store.getPresence(created.id)).toBe("available");
+    backend.finishSnapshot();
+    await vi.waitFor(() => expect(attachment.detached).toBe(true));
+  });
+
   it("keeps the last complete catalogue through a partial recovery snapshot", async () => {
     const backend = new FakeKvBackend();
     const sessionId = id(3);
@@ -2439,6 +2494,45 @@ describe("WorkspaceSessionStore", () => {
     expect(store.getSnapshot().sessions).toHaveLength(0);
     expect(backendRecord(backend, sessionId)?.name).toBe("1");
     expect(backend.puts).toHaveLength(0);
+  });
+
+  it("keeps a no-op update within the catalogue limit while the watch replaces an entry", async () => {
+    const backend = new FakeKvBackend();
+    for (let i = 0; i < WORKSPACE_SESSION_MAX_CATALOG_ENTRIES; i++) {
+      const session = createDefaultStoredWorkspaceSession({ id: id(i) });
+      backend.setRaw(
+        `${WORKSPACE_SESSION_KEY_PREFIX}${session.id}`,
+        document(session),
+      );
+    }
+    const kv = backend.client();
+    const store = new WorkspaceSessionStore(kv);
+    await store.start();
+
+    // While the point read is in flight, a peer replaces one workspace.
+    // The mirror already includes the replacement, but the committed
+    // catalogue cannot admit it until reconciliation drops the old ID.
+    const replacement = createDefaultStoredWorkspaceSession({
+      id: id(WORKSPACE_SESSION_MAX_CATALOG_ENTRIES),
+    });
+    const fetch = kv.kvFetch;
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+      backend.deleteRaw(`${WORKSPACE_SESSION_KEY_PREFIX}${id(0)}`);
+      backend.setRaw(key, document(replacement));
+      return fetch(key);
+    });
+    let maximum = 0;
+    store.subscribe(() => {
+      maximum = Math.max(maximum, store.getSnapshot().sessions.length);
+    });
+    await expect(
+      store.rename(replacement.id, replacement.name),
+    ).rejects.toThrow("catalogue limit");
+    await vi.waitFor(() =>
+      expect(store.get(replacement.id)).toEqual(replacement),
+    );
+    expect(maximum).toBe(WORKSPACE_SESSION_MAX_CATALOG_ENTRIES);
+    expect(store.get(id(0))).toBeNull();
   });
 
   it("does not let direct attach bypass the aggregate retained-byte cap", async () => {

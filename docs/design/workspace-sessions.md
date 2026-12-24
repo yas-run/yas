@@ -127,8 +127,8 @@ restored the exact contents of the last good record.
 During reconnect, saves wait for the recovery watch to finish its snapshot.
 If the watch resets while the store fetches a large record, the store keeps
 the previous catalogue and subscriptions until a complete snapshot arrives.
-It discards the interrupted fetch even if the replacement snapshot finishes
-first.
+It discards all reads and deletion checks from the interrupted snapshot,
+including those that finished before the reset.
 
 ## Concurrency
 

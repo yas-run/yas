@@ -1739,6 +1739,10 @@ export class WorkspaceSessionStore {
       ...this.attachments.keys(),
     ]);
     const next = new Map<string, IndexedSession>();
+    // A reset during any lookup discards the entire pass, including its
+    // pending documents, deletion checks and acknowledgements.
+    const nextPending = new Map(this.pending);
+    const verified = new Set<string>();
     const confirmedDeletes = new Map<
       string,
       WorkspaceSessionKvEntry | undefined
@@ -1782,7 +1786,7 @@ export class WorkspaceSessionStore {
         entry.size === cached.byteLength &&
         workspaceSessionHashesEqual(entry.hash, cached.hash)
       ) {
-        this.pending.delete(id);
+        nextPending.delete(id);
         if (
           retainedBytes + cached.retainedBytes >
           WORKSPACE_SESSION_MAX_RETAINED_BYTES
@@ -1845,11 +1849,11 @@ export class WorkspaceSessionStore {
             ? current
             : loaded.indexed;
         next.set(id, indexed);
-        this.verifyOnReturn.delete(id);
+        if (verifyOnReturn || pending === null) verified.add(id);
         if (loaded.previousHash !== undefined) {
-          this.pending.set(id, { indexed, previousHash: loaded.previousHash });
+          nextPending.set(id, { indexed, previousHash: loaded.previousHash });
         } else {
-          this.pending.delete(id);
+          nextPending.delete(id);
         }
       } catch (error) {
         if (!active()) return;
@@ -1863,14 +1867,14 @@ export class WorkspaceSessionStore {
       // A watched delete can trail a restore, even for an acknowledged
       // workspace. Verify before detaching and keep the marker if neither
       // the document nor its warning fits in the catalogue.
-      if (pending === undefined) this.pending.set(id, null);
+      if (pending === undefined) nextPending.set(id, null);
       const key = workspaceSessionKey(id);
       try {
         const fetched = await this.fetchIndexed(kv, id);
         if (!active()) return;
         if (!fetched) {
           confirmedDeletes.set(id, undefined);
-          this.pending.delete(id);
+          nextPending.delete(id);
           continue;
         }
         if (
@@ -1904,11 +1908,13 @@ export class WorkspaceSessionStore {
         preserveLastGood(id);
         continue;
       }
-      this.pending.set(id, pending);
+      nextPending.set(id, pending);
       retainedBytes += pending.indexed.retainedBytes;
       next.set(id, pending.indexed);
     }
     if (!active()) return;
+    this.pending = nextPending;
+    for (const id of verified) this.verifyOnReturn.delete(id);
     // A restore can overtake a snapshot or even a lookup that saw a
     // deletion. Keep the subscription until the queued pass verifies that
     // the new entry is a restore, not a delayed write acknowledgement.
@@ -1941,7 +1947,9 @@ export class WorkspaceSessionStore {
       ...this.pending.keys(),
       ...this.attachments.keys(),
     ])) {
-      if (next.has(id)) continue;
+      // A subscriber may have detached during a fetch. Its null marker
+      // must then move out of pending even if the last good record fits.
+      if (next.has(id) && this.pending.get(id) !== null) continue;
       if (this.attachments.has(id) && !confirmedDeletes.has(id)) {
         this.pending.set(id, null);
       } else {
@@ -2151,7 +2159,10 @@ export class WorkspaceSessionStore {
         this.invalidRecords.has(key) ||
         this.watch?.mirror.live.has(key) === true;
       const count = this.catalogueKeyCount();
+      // The live mirror can replace a key while the point read is in
+      // flight. The old entry still occupies its slot until reconciliation.
       if (
+        this.entries.size >= WORKSPACE_SESSION_MAX_CATALOG_ENTRIES ||
         count > WORKSPACE_SESSION_MAX_CATALOG_ENTRIES ||
         (!known && count >= WORKSPACE_SESSION_MAX_CATALOG_ENTRIES)
       )
