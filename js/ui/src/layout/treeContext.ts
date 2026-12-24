@@ -59,8 +59,9 @@ export interface LayoutTreeCtx {
   onRaisePane: (paneId: string) => void;
   /** Whether this pane is inside a Sway-style floating frame. */
   isFloatingPane: (paneId: string) => boolean;
-  /** Includes live views and panes reserved while their resources arrive. */
+  /** Includes commands and panes reserved while their resources arrive. */
   isPaneOccupied: (paneId: string) => boolean;
+  canCreateTerminal: (paneId: string) => boolean;
   /** Add a parked assignment as an independent floating window. */
   onAddFloatingWindow: (assignment: string) => void;
   palette: TerminalPalette;

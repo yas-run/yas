@@ -440,23 +440,38 @@ export function LayoutContainer(props: {
     setPendingRefsRevision((revision) => revision + 1);
   }
 
-  // A pane can have an owner before its live assignment arrives. Ordinary
-  // opens must preserve both watched references and pending terminal creates.
-  const reservedPaneIds = createMemo(() => {
+  // Ordinary opens must preserve both watched references and pending
+  // terminal creates. Command leaves also need to mount and keep their slot
+  // before CREATE starts, but must be free to launch their own terminal.
+  const reservations = createMemo(() => {
     pendingRefsRevision();
     pendingTerminalRevision();
-    const ids = new Set(Object.keys(pendingRefs));
-    if (pendingTerminalLeaves.size) {
-      for (const { id, leaf } of panes()) {
-        if (pendingTerminalLeaves.has(leaf)) ids.add(id);
-      }
+    const pending = new Set(Object.keys(pendingRefs));
+    const commands: string[] = [];
+    let creating = false;
+    for (const { id, leaf } of panes()) {
+      if (pendingTerminalLeaves.has(leaf)) {
+        pending.add(id);
+        creating = true;
+      } else if (leaf.command && !pending.has(id)) commands.push(id);
     }
-    return ids;
+    const occupied = commands.length
+      ? new Set([...pending, ...commands])
+      : pending;
+    return { pending, occupied, creating };
   });
+
+  function canCreateTerminal(paneId: string): boolean {
+    return (
+      layoutState().assignments[paneId] == null &&
+      !reservations().pending.has(paneId)
+    );
+  }
 
   function paneOccupied(paneId: string): boolean {
     return (
-      layoutState().assignments[paneId] != null || reservedPaneIds().has(paneId)
+      layoutState().assignments[paneId] != null ||
+      reservations().occupied.has(paneId)
     );
   }
 
@@ -1499,7 +1514,7 @@ export function LayoutContainer(props: {
 
     let leaf = target.leaf;
     let inserted = false;
-    if (paneOccupied(requestedPaneId)) {
+    if (!canCreateTerminal(requestedPaneId)) {
       const marker = `yas-terminal-reservation:${++terminalReservationSequence}`;
       const targetElement = layoutElement?.querySelector<HTMLElement>(
         `[data-yas-pane-id="${requestedPaneId}"]`,
@@ -1631,7 +1646,7 @@ export function LayoutContainer(props: {
       const paneId = reusableFloatingPaneId(
         current,
         layoutState().assignments,
-        reservedPaneIds(),
+        reservations().occupied,
       );
       if (paneId) {
         const index = Number(paneId);
@@ -1663,7 +1678,7 @@ export function LayoutContainer(props: {
       value,
       requestedRect ??
         cascadeRect(panesByFloatingMode(current).floating.length),
-      reservedPaneIds(),
+      reservations().occupied,
     );
     if (!mutation) return false;
     applyLayoutMutation(mutation);
@@ -1790,12 +1805,7 @@ export function LayoutContainer(props: {
     const command = currentPanes.find(({ id }) => id === paneId)?.leaf.command;
     if (paneIsFloating(currentRoot, paneId) && !command) {
       const retained = currentPanes.filter(
-        (pane) =>
-          pane.id !== paneId &&
-          (previous.assignments[pane.id] != null ||
-            !!pane.leaf.command ||
-            pendingRefs[pane.id] != null ||
-            pendingTerminalLeaves.has(pane.leaf)),
+        ({ id }) => id !== paneId && paneOccupied(id),
       );
       if (retained.length === 0) {
         forgetPendingRef(paneId);
@@ -1810,14 +1820,9 @@ export function LayoutContainer(props: {
 
       const focusedBefore = untrack(focusedPaneId);
       const nextFocus =
-        focusedBefore &&
-        focusedBefore !== paneId &&
-        previous.assignments[focusedBefore] != null
-          ? focusedBefore
-          : (retained.find((pane) => previous.assignments[pane.id] != null)
-              ?.id ??
-            retained[0]?.id ??
-            null);
+        retained.find(({ id }) => id === focusedBefore)?.id ??
+        retained.find(({ id }) => previous.assignments[id] != null)?.id ??
+        retained[0].id;
       forgetPendingRef(paneId);
       if (untrack(soloedPaneId) === paneId) setSoloedPaneId(null);
       setRaiseOrder((order) => order.filter((id) => id !== paneId));
@@ -2422,12 +2427,9 @@ export function LayoutContainer(props: {
   });
 
   createEffect(
-    () => {
-      // Do not publish a split reserved for a terminal until CREATE has
-      // supplied its assignment. A peer would compact the empty branch.
-      pendingTerminalRevision();
-      return !resolvingRefs() && pendingTerminalLeaves.size === 0;
-    },
+    // Hold back empty splits until CREATE supplies their assignment.
+    // Once a peer removes the reservation, the surviving tree can be saved.
+    () => !resolvingRefs() && !reservations().creating,
     (value) => {
       props.onAssignmentsResolved?.(value);
     },
@@ -2697,6 +2699,7 @@ export function LayoutContainer(props: {
     onRaisePane: raisePane,
     isFloatingPane: (paneId) => paneIsFloating(root(), paneId),
     isPaneOccupied: paneOccupied,
+    canCreateTerminal,
     onAddFloatingWindow: addFloatingWindow,
   };
   return (
@@ -3215,7 +3218,7 @@ function LeafPane(props: PaneContentProps) {
     if (props.sessionId || !props.leaf.command || autoCreated) return;
     // The workspace watch can report this command's terminal before the
     // local catalogue does. An assigned pane must not launch it again.
-    if (ctx.isPaneOccupied(props.paneId)) return;
+    if (!ctx.canCreateTerminal(props.paneId)) return;
     if (connection()?.status !== "connected") return;
     autoCreated = true;
     ctx.onCreateInPane?.(props.paneId, props.leaf.command);

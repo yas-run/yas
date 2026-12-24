@@ -103,6 +103,7 @@ function mountLayout(
   const [revision, setRevision] = createSignal(0);
   const [surfaces, setSurfaces] = createSignal<string[]>([]);
   const create = vi.fn();
+  let resolved = false;
   let reserve: ReserveTerminalPane | undefined;
   let open!: (value: string, paneId: string) => boolean;
   let split!: (value: string, paneId: string) => void;
@@ -128,6 +129,9 @@ function mountLayout(
         focusedSessionId={occupied ? "old" : null}
         lruSessionIds={occupied ? ["old"] : []}
         onFocusSession={() => {}}
+        onAssignmentsResolved={(value) => {
+          resolved = value;
+        }}
         onAssignmentsChange={(next) => {
           assignments = next.assignments;
         }}
@@ -164,6 +168,7 @@ function mountLayout(
       if (!reserve) throw new Error("reservation callback was not registered");
       return reserve;
     },
+    resolved: () => resolved,
     assignments: () => assignments,
     refs: () => refs,
     parked: () => parked,
@@ -258,6 +263,7 @@ it("splits beside the survivor when a peer removes the CREATE target", async () 
   mounted.open(surfaceAssignment("dev", 2n), "0");
   flush();
   const reservation = await mounted.reserve()("1", "split");
+  expect(mounted.resolved()).toBe(false);
   const terminal = terminalWorkspaceRef("dev", 1n);
   mounted.restore(
     { "0": terminal },
@@ -267,6 +273,9 @@ it("splits beside the survivor when a peer removes the CREATE target", async () 
     },
   );
 
+  // The pending CREATE no longer owns a pane. Edits to the surviving tree
+  // can be saved before its response arrives.
+  expect(mounted.resolved()).toBe(true);
   expect(reservation?.commit("new")).toBe(false);
   mounted.split("new", "1");
   flush();
@@ -334,6 +343,41 @@ it("does not launch a watched pane's command ahead of its assigned terminal", ()
   mounted.restore({}, layout);
   expect(mounted.create).toHaveBeenCalledExactlyOnceWith("0", "top");
 });
+
+it.each(["tiled", "floating"] as const)(
+  "keeps a watched %s command's destination when another window arrives first",
+  async (mode) => {
+    const mounted = mountLayout(false);
+    await Promise.resolve();
+    mounted.arrive(2n);
+    const command = { type: "leaf" as const, command: "top" };
+    const rect = { x: 10, y: 10, width: 40, height: 50 };
+    mounted.restore(
+      {},
+      {
+        name: "Command",
+        root:
+          mode === "tiled"
+            ? command
+            : {
+                type: "split",
+                direction: "workspace",
+                children: [{ node: command, weight: 1, rect }],
+              },
+      },
+    );
+    expect(mounted.create).toHaveBeenCalledExactlyOnceWith("0", "top");
+    const surface = surfaceAssignment("dev", 2n);
+    if (mode === "tiled") mounted.addManaged(surface);
+    else mounted.addFloating(surface);
+    flush();
+    expect(mounted.assignments()).toEqual({ "0": null, "1": surface });
+    const reservation = await mounted.reserve()("0");
+    expect(reservation?.commit("new")).toBe(true);
+    flush();
+    expect(mounted.assignments()).toEqual({ "0": "new", "1": surface });
+  },
+);
 
 it("releases a command pane when its saved terminal is absent on initial restore", async () => {
   const mounted = mountLayout(false, {
@@ -636,6 +680,21 @@ it("focuses a floating group's visible reserved tab before its surface arrives",
   expect(selected.hasAttribute("data-yas-pane-focused")).toBe(true);
   mounted.arrive(2n);
   expect(selected.closest('[style*="display: none"]')).toBeNull();
+});
+
+it("keeps a reserved tab focused when a floating sibling is parked", async () => {
+  const { mounted } = mountWatchedTabs();
+  await Promise.resolve();
+  const selected = document.querySelector('[data-yas-pane-id="1.0"]')!;
+  const frame = selected.closest("[data-yas-floating-frame-index]")!;
+  frame.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  flush();
+  expect(selected.hasAttribute("data-yas-pane-focused")).toBe(true);
+  mounted.park("1.1");
+  flush();
+  expect(selected.hasAttribute("data-yas-pane-focused")).toBe(true);
+  mounted.arrive(2n);
+  expect(selected.hasAttribute("data-yas-pane-focused")).toBe(true);
 });
 
 it("remembers a peer replacement at the focused path when focus leaves the group", () => {
