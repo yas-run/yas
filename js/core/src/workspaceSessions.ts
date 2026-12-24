@@ -1721,6 +1721,23 @@ export class WorkspaceSessionStore {
       retainedBytes += pending.indexed.retainedBytes;
       next.set(id, pending.indexed);
     }
+    // A restore can overtake a snapshot while an unrelated fetch runs.
+    // Keep existing subscriptions until the queued pass reads that record,
+    // unless a direct lookup already confirmed the deletion.
+    if (
+      this.pendingReconcile &&
+      records.length < WORKSPACE_SESSION_MAX_CATALOG_ENTRIES
+    ) {
+      for (const id of this.attachments.keys()) {
+        const key = workspaceSessionKey(id);
+        if (
+          !admittedMirrorKeys.has(key) &&
+          !confirmedDeletes.has(id) &&
+          this.pendingReconcile.mirror.live.has(key)
+        )
+          preserveLastGood(id);
+      }
+    }
     // Optimistic records excluded from the bounded next catalogue must not be
     // retained out-of-band in `pending` after their visible entry is removed.
     for (const id of this.pending.keys()) {
@@ -1813,12 +1830,18 @@ export class WorkspaceSessionStore {
   ): void {
     const id = indexed.record.id;
     this.recentDeletes.delete(id);
-    // Consecutive writes can all precede the same watch update. Keep the
-    // known lagging hash available to getPresence until the mirror advances.
-    const lagging = this.pending.get(id)?.previousHash;
+    // A CAS retry can write on top of a peer edit the watch hasn't seen.
+    // Remember the version still in the mirror across consecutive writes.
     const mirrored = this.watch?.mirror.live.get(workspaceSessionKey(id));
-    if (lagging && workspaceSessionHashesEqual(lagging, mirrored?.hash))
-      previousHash = lagging;
+    if (
+      mirrored &&
+      (workspaceSessionHashesEqual(this.entries.get(id)?.hash, mirrored.hash) ||
+        workspaceSessionHashesEqual(
+          this.pending.get(id)?.previousHash,
+          mirrored.hash,
+        ))
+    )
+      previousHash = copyWorkspaceSessionHash(mirrored.hash);
     this.pending.set(id, { indexed, previousHash });
     const next = new Map(this.entries);
     next.set(id, indexed);

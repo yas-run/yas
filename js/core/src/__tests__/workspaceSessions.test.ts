@@ -789,6 +789,28 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
+  it("keeps a successful CAS retry available when the watch predates both writes", async () => {
+    const backend = new FakeKvBackend();
+    const store = new WorkspaceSessionStore(backend.client());
+    await store.start();
+    const created = await store.create({ id: id(1) });
+    const attachment = await store.attach(created.id);
+    const [watch] = backend.watches;
+    backend.watches.delete(watch);
+    backend.beforeCasPut = async (key) => {
+      backend.setRaw(key, document({ ...created, name: "Peer" }));
+    };
+    const presence: string[] = [];
+    attachment.subscribe(() => presence.push(store.getPresence(created.id)));
+    const updated = await store.update(created.id, {
+      workspace: { assignments: { "0": "terminal:dev:1" } },
+    });
+    expect(backend.conflicts).toBe(1);
+    expect(updated.name).toBe("Peer");
+    expect(presence).toEqual(["available"]);
+    expect(store.getPresence(created.id)).toBe("available");
+  });
+
   it.each(["absent", "older"])(
     "retries a failed check when the watch has an %s record",
     async (snapshot) => {
@@ -959,6 +981,35 @@ describe("WorkspaceSessionStore", () => {
     expect(barrier.getSnapshot()?.name).toBe("Renamed");
     barrier.detach();
     expect(attachment.getSnapshot()).toEqual(latest);
+  });
+
+  it("keeps the subscription when a workspace returns during another fetch", async () => {
+    const backend = new FakeKvBackend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionStore(kv);
+    await store.start();
+    const created = await store.create({ id: id(1) });
+    const attachment = await store.attach(created.id);
+    const key = `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`;
+    const restored = { ...created, name: "Restored" };
+    const other = createDefaultStoredWorkspaceSession({
+      id: id(2),
+      workspace: workspace({ name: "Large", root: largeTree() }),
+    });
+    // The first pass sees the deletion, but a restore reaches the mirror
+    // before that pass can publish the other, metadata-only workspace.
+    const fetch = kv.kvFetch;
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce((otherKey) => {
+      backend.setRaw(key, document(restored));
+      return fetch(otherKey);
+    });
+    backend.deleteRaw(key);
+    backend.setRaw(
+      `${WORKSPACE_SESSION_KEY_PREFIX}${other.id}`,
+      document(other),
+    );
+    await vi.waitFor(() => expect(store.get(created.id)).toEqual(restored));
+    expect(attachment.getSnapshot()).toEqual(restored);
   });
 
   it("reports confirmed absence to the attachment even when a delayed edit arrives during verification", async () => {
