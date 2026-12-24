@@ -174,6 +174,23 @@ function rebaseLayoutEdit(
       ...merged,
     });
   }
+  if (
+    original.assignments &&
+    edits.assignments &&
+    rebased.assignments &&
+    // Keep the original owner even for a single conflicting replacement.
+    // Using the peer's temporary occupant as the base would also undo a
+    // later move of that occupant into an unrelated pane.
+    !sameAssignments(rebased.assignments, remote.assignments)
+  ) {
+    nextBase.assignments =
+      original.assignments === remote.assignments
+        ? original.assignments
+        : recoverBase(
+            { assignments: original.assignments },
+            { assignments: rebased.assignments },
+          ).assignments;
+  }
   const initial = frameLayer(original.layout);
   const local = frameLayer(edits.layout);
   const peer = frameLayer(remote.layout);
@@ -185,22 +202,17 @@ function rebaseLayoutEdit(
     initial.tiled !== local.tiled &&
     local.tiled === peer.tiled
   ) {
-    // When two clients tile different windows, reversing the whole edit
-    // would associate moved rectangles with the wrong occupants.
-    // Keep the original mode and order until the assignments match.
-    // Carry shared windows back to their original slots so a subsequent
-    // peer drag is relative to that window's last watched position.
-    if (
-      rebased.assignments &&
-      !sameAssignments(rebased.assignments, remote.assignments)
-    ) {
+    // Both clients tiled a window. A matched move may have changed the
+    // assignment order while another edit is pending. Use that recovered
+    // order so later drags compare against the same window's position.
+    if (rebased.assignments && nextBase.assignments) {
       const shared = new Map<string, number>();
       for (const [pane, ref] of Object.entries(remote.assignments)) {
         if (rebased.assignments[pane] === ref)
           shared.set(ref, Number.parseInt(pane, 10));
       }
       const children = [...initial.root.children];
-      for (const [pane, ref] of Object.entries(original.assignments ?? {})) {
+      for (const [pane, ref] of Object.entries(nextBase.assignments)) {
         const at = shared.get(ref);
         if (at == null) continue;
         const i = Number.parseInt(pane, 10);
@@ -230,23 +242,6 @@ function rebaseLayoutEdit(
       { layout: original.layout },
       { layout: rebased.layout },
     ).layout;
-  }
-  if (
-    original.assignments &&
-    edits.assignments &&
-    rebased.assignments &&
-    // Keep the original owner even for a single conflicting replacement.
-    // Using the peer's temporary occupant as the base would also undo a
-    // later move of that occupant into an unrelated pane.
-    !sameAssignments(rebased.assignments, remote.assignments)
-  ) {
-    nextBase.assignments =
-      original.assignments === remote.assignments
-        ? original.assignments
-        : recoverBase(
-            { assignments: original.assignments },
-            { assignments: rebased.assignments },
-          ).assignments;
   }
   return {
     rebased,

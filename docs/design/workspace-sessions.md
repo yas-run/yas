@@ -175,7 +175,8 @@ independent resizes within a split that kept its panes.
 When two clients tile different windows, both the frame positions and
 their assignments must match to confirm a move. If both clients shift a
 window into the same slot, the browser compares subsequent drags with
-that window's original position.
+that window's last known position. This also applies when both clients
+tile the same window while another pane replacement is pending.
 
 When a peer moves a tab between floating frames, the browser keeps pointer
 capture and stacking order with the frame that retained the most panes.

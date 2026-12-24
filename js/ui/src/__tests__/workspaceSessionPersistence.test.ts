@@ -414,6 +414,40 @@ describe("workspace semantic persistence", () => {
     },
   );
 
+  it.each([
+    { localX: 10, expectedX: 25 },
+    { localX: 30, expectedX: 30 },
+  ])(
+    "rebases a drag to $localX after both clients tile the same window",
+    ({ localX, expectedX }) => {
+      const baseline = frames(10, 30, 50);
+      const { "0": a, "1": b, "2": c } = baseline.assignments;
+      // Tiling B puts A at index 1. Only this client also replaces C.
+      // A drag to 30 matches B's old frame, not A's starting position.
+      const assignments = { "0": b, "1": a, "2": "x" };
+      const local = { ...frames(null, localX, 50), assignments };
+      const peer = (x: number) => ({
+        ...frames(null, x, 50),
+        assignments: { "0": b, "1": a, "2": c },
+      });
+      const target = {
+        patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
+      };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      expect(sequencer.receiveLayout(peer(10), local)).toBeNull();
+      const latest = peer(25);
+      const expected = { ...frames(null, expectedX, 50), assignments };
+      sequencer.submit(target, local);
+      const [{ workspace }, base] = target.patch.mock.calls[0];
+      expect({
+        ...latest,
+        ...rebaseWorkspacePatch(base!, workspace!, latest),
+      }).toEqual(expected);
+      expect(sequencer.receiveLayout(latest, local) ?? local).toEqual(expected);
+    },
+  );
+
   it("follows repeated moves of a frame shifted by two competing tiling changes", () => {
     const baseline = frames(10, 30, 50);
     const { "0": a, "1": b, "2": c } = baseline.assignments;
