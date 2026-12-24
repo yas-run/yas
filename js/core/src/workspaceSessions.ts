@@ -523,6 +523,43 @@ function assignments(value: unknown): Record<string, string> {
   return out;
 }
 
+/** Merge independent edits to the same pane paths. A move can displace an
+ * entire chain of occupants, so keep the local result for that whole chain. */
+export function rebaseWorkspaceAssignments(
+  base: Record<string, string>,
+  local: Record<string, string>,
+  remote: Record<string, string>,
+): Record<string, string> {
+  const localPanes = new Set(
+    [...Object.keys(base), ...Object.keys(local)].filter(
+      (id) => base[id] !== local[id],
+    ),
+  );
+  const owners = (map: Record<string, string>) =>
+    new Map(Object.entries(map).map(([id, ref]) => [ref, id]));
+  const before = owners(base);
+  const after = owners(remote);
+  // Set iteration also visits any pane added while following a peer swap.
+  for (const id of localPanes) {
+    for (const other of [
+      after.get(local[id]),
+      after.get(base[id]),
+      before.get(remote[id]),
+    ]) {
+      if (other !== undefined) localPanes.add(other);
+    }
+  }
+
+  let merged = local;
+  for (const id of new Set([...Object.keys(base), ...Object.keys(remote)])) {
+    if (localPanes.has(id) || local[id] === remote[id]) continue;
+    if (merged === local) merged = { ...local };
+    if (remote[id] === undefined) delete merged[id];
+    else merged[id] = remote[id];
+  }
+  return merged;
+}
+
 function panels(value: unknown): WorkspaceSessionPanels {
   const input = strictObject(
     value,
@@ -912,6 +949,11 @@ export class WorkspaceSessionStore {
       }
       return "available";
     }
+    if (
+      mirrored &&
+      workspaceSessionHashesEqual(mirrored.hash, this.pendingDeletes.get(id))
+    )
+      return "absent";
     return mirrored ? "quarantined" : "absent";
   }
 
@@ -1018,10 +1060,12 @@ export class WorkspaceSessionStore {
     patchValue: WorkspaceSessionPatch,
     /** Require these pane paths for edits relative to an existing tree. */
     baseLayout?: WorkspaceSessionLayout | null,
+    baseAssignments?: Readonly<Record<string, string>>,
   ): Promise<StoredWorkspaceSession> {
     assertSessionId(id);
     const patch = parseWorkspaceSessionPatch(patchValue);
     const expected = baseLayout === undefined ? undefined : layout(baseLayout);
+    const base = baseAssignments && assignments(baseAssignments);
     return this.mutateSession(id, (current) => {
       // Recheck on every CAS attempt. A concurrent split can invalidate a
       // resize, assignment or solo path while unrelated edits remain valid.
@@ -1036,6 +1080,21 @@ export class WorkspaceSessionStore {
         delete workspace.assignments;
         delete workspace.soloedPaneId;
         return applyPatch(current, { ...patch, workspace }, this.now);
+      }
+      if (expected !== undefined && base && patch.workspace?.assignments) {
+        const merged = rebaseWorkspaceAssignments(
+          base,
+          patch.workspace.assignments,
+          current.workspace.assignments,
+        );
+        return applyPatch(
+          current,
+          {
+            ...patch,
+            workspace: { ...patch.workspace, assignments: merged },
+          },
+          this.now,
+        );
       }
       return applyPatch(current, patch, this.now);
     });
@@ -1077,7 +1136,16 @@ export class WorkspaceSessionStore {
         const current = await this.fetchIndexed(kv, id);
         if (!current) throw new WorkspaceSessionNotFoundError(id);
         const next = mutate(current.record);
-        if (sameRecord(current.record, next)) return current.record;
+        if (sameRecord(current.record, next)) {
+          // A stale pane edit can become a no-op against a newer tree. Publish
+          // that fetched tree to attachments even though there is no local put.
+          const previous = this.entries.get(id);
+          if (!workspaceSessionHashesEqual(previous?.hash, current.hash)) {
+            this.assertInstallCapacity(id, current.byteLength);
+            this.installLocal(current, previous?.hash ?? null);
+          }
+          return current.record;
+        }
         try {
           const bytes = encodeDocument(next);
           this.assertInstallCapacity(id, bytes.length);
@@ -1366,10 +1434,7 @@ export class WorkspaceSessionStore {
         continue;
       }
       const deletedHash = this.pendingDeletes.get(id);
-      if (deletedHash !== undefined) {
-        if (workspaceSessionHashesEqual(entry.hash, deletedHash)) continue;
-        this.pendingDeletes.delete(id);
-      }
+      if (workspaceSessionHashesEqual(entry.hash, deletedHash)) continue;
       const pending = this.pending.get(id);
       if (pending) {
         if (workspaceSessionHashesEqual(entry.hash, pending.indexed.hash)) {
@@ -1423,8 +1488,21 @@ export class WorkspaceSessionStore {
           preserveLastGood(id);
           continue;
         }
-        const loaded = await this.loadMirrorEntry(kv, key, id, entry);
-        if (!loaded) continue;
+        // Several writes can outrun the watch. An unfamiliar hash may be
+        // older than even the preceding write. Confirm it before replacing
+        // a pending record or bringing back a deleted workspace.
+        const loaded = await this.loadMirrorEntry(
+          kv,
+          key,
+          id,
+          entry,
+          pending !== undefined || deletedHash !== undefined,
+        );
+        if (!loaded) {
+          this.pendingDeletes.set(id, copyWorkspaceSessionHash(entry.hash));
+          continue;
+        }
+        this.pendingDeletes.delete(id);
         if (
           retainedBytes + loaded.indexed.retainedBytes >
           WORKSPACE_SESSION_MAX_RETAINED_BYTES
@@ -1458,38 +1536,33 @@ export class WorkspaceSessionStore {
     }
     for (const [id, pendingValue] of [...this.pending]) {
       let pending = pendingValue;
-      if (pending.previousHash !== null || next.has(id)) continue;
       const key = workspaceSessionKey(id);
-      // A complete mirror can legitimately lag a just-completed create, but an
-      // intervening client can also delete that key before either watch update
-      // is reconciled. Confirm mirror absence authoritatively instead of
-      // retaining an optimistic create forever.
-      if (!mirror.live.has(key)) {
-        try {
-          const fetched = await this.fetchIndexed(kv, id);
-          if (!fetched) {
-            this.pending.delete(id);
-            continue;
-          }
-          if (
-            !workspaceSessionHashesEqual(fetched.hash, pending.indexed.hash)
-          ) {
-            pending = { indexed: fetched, previousHash: null };
-            this.pending.set(id, pending);
-          }
-        } catch (error) {
-          if (!(error instanceof WorkspaceSessionValidationError)) throw error;
-          quarantine(quarantined, key, error.message);
-        }
-      }
+      // Check the snapshot we actually processed. The live mirror can advance
+      // while a metadata-only entry for a different workspace is fetched.
+      if (next.has(id) || admittedMirrorKeys.has(key)) continue;
       if (
         next.size >= WORKSPACE_SESSION_MAX_CATALOG_ENTRIES ||
-        (!admittedMirrorKeys.has(key) &&
-          records.length >= WORKSPACE_SESSION_MAX_CATALOG_ENTRIES)
+        records.length >= WORKSPACE_SESSION_MAX_CATALOG_ENTRIES
       ) {
         this.pending.delete(id);
         quarantine(quarantined, key, "workspace catalogue limit exceeded");
         continue;
+      }
+      // The first watch event for a create can lag subsequent edits too.
+      // Confirm a missing pending record before detaching its subscribers.
+      try {
+        const fetched = await this.fetchIndexed(kv, id);
+        if (!fetched) {
+          this.pending.delete(id);
+          continue;
+        }
+        if (!workspaceSessionHashesEqual(fetched.hash, pending.indexed.hash)) {
+          pending = { indexed: fetched, previousHash: null };
+          this.pending.set(id, pending);
+        }
+      } catch (error) {
+        if (!(error instanceof WorkspaceSessionValidationError)) throw error;
+        quarantine(quarantined, key, error.message);
       }
       if (
         retainedBytes + pending.indexed.retainedBytes >
@@ -1535,6 +1608,7 @@ export class WorkspaceSessionStore {
     key: string,
     id: string,
     entry: WorkspaceSessionKvEntry,
+    verifyInline: boolean,
   ): Promise<{
     indexed: IndexedSession;
     previousHash?: WorkspaceSessionHash;
@@ -1544,7 +1618,8 @@ export class WorkspaceSessionStore {
     let bytes: Uint8Array;
     let hash = entry.hash;
     let previousHash: WorkspaceSessionHash | undefined;
-    if (entry.value !== null) bytes = new Uint8Array(entry.value);
+    if (!verifyInline && entry.value !== null)
+      bytes = new Uint8Array(entry.value);
     else {
       const fetched = await kv.kvFetch(key);
       if (!fetched) return null;

@@ -1,6 +1,7 @@
-import type {
-  WorkspaceSessionPatch,
-  WorkspaceSessionWorkspace,
+import {
+  rebaseWorkspaceAssignments,
+  type WorkspaceSessionPatch,
+  type WorkspaceSessionWorkspace,
 } from "@yas-run/core";
 import { sameLayoutTree, samePanePaths } from "@yas-run/core/layout";
 
@@ -96,6 +97,13 @@ function rebaseLayout(
         ? { parkedPlacements: remote.parkedPlacements }
         : {}),
     };
+  } else if (edits.assignments && incoming.assignments) {
+    incoming.assignments = rebaseWorkspaceAssignments(
+      base.assignments,
+      edits.assignments,
+      incoming.assignments,
+    );
+    if (incoming.assignments !== edits.assignments) delete edits.assignments;
   }
   for (const key of Object.keys(edits) as (keyof LayoutPatch)[]) {
     delete incoming[key];
@@ -151,6 +159,7 @@ export interface WorkspaceSessionPatchTarget {
   patch(
     patch: WorkspaceSessionPatch,
     baseLayout?: WorkspaceSessionWorkspace["layout"],
+    baseAssignments?: WorkspaceSessionWorkspace["assignments"],
   ): Promise<void>;
 }
 
@@ -284,9 +293,11 @@ export class WorkspaceSessionPatchSequencer {
     const relative =
       !replacesTree &&
       ("layout" in edit || "assignments" in edit || "soloedPaneId" in edit);
-    const write = relative
-      ? target.patch(patch, committed.layout)
-      : target.patch(patch);
+    const write = !relative
+      ? target.patch(patch)
+      : "assignments" in edit
+        ? target.patch(patch, committed.layout, committed.assignments)
+        : target.patch(patch, committed.layout);
     void write.then(
       () => {
         if (this.disposed || generation !== this.generation) return;

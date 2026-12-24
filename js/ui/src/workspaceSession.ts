@@ -22,6 +22,7 @@ export interface WorkspaceSessionBinding {
   patch(
     patch: WorkspaceSessionPatch,
     baseLayout?: WorkspaceSessionWorkspace["layout"],
+    baseAssignments?: WorkspaceSessionWorkspace["assignments"],
   ): Promise<void>;
   setRemoteActive(name: string, active: boolean): Promise<void>;
   /** Workspace calls after its first stable-reference resolution pass. */
@@ -65,6 +66,7 @@ export interface WorkspaceSessionStoreLike {
     id: string,
     patch: WorkspaceSessionPatch,
     baseLayout?: WorkspaceSessionWorkspace["layout"],
+    baseAssignments?: WorkspaceSessionWorkspace["assignments"],
   ): Promise<StoredWorkspaceSession>;
   setRemoteActive(
     id: string,
@@ -424,16 +426,22 @@ export function createWorkspaceSessionController(
     id: string,
     value: WorkspaceSessionPatch,
     baseLayout?: WorkspaceSessionWorkspace["layout"],
+    baseAssignments?: WorkspaceSessionWorkspace["assignments"],
   ) => {
     setActionError(null);
     try {
-      const updated = await options.store.update(id, value, baseLayout);
+      const updated = await options.store.update(
+        id,
+        value,
+        baseLayout,
+        baseAssignments,
+      );
       failedAction = null;
       syncStore();
       applyMutationResult(updated);
     } catch (cause) {
       setActionError(message(cause));
-      failedAction = () => patchSession(id, value, baseLayout);
+      failedAction = () => patchSession(id, value, baseLayout, baseAssignments);
       throw cause;
     }
   };
@@ -568,8 +576,8 @@ export function createWorkspaceSessionController(
           return lastValue;
         },
         restoring: () => attachment === next && restoring(),
-        patch: (patchValue, baseLayout) =>
-          patchSession(id, patchValue, baseLayout),
+        patch: (patchValue, baseLayout, baseAssignments) =>
+          patchSession(id, patchValue, baseLayout, baseAssignments),
         setRemoteActive: (name, active) =>
           enqueueRemoteActiveFor(id, name, active),
         finishRestoring: () => {

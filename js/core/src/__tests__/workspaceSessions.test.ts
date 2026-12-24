@@ -750,6 +750,142 @@ describe("WorkspaceSessionStore", () => {
     ).toEqual({});
   });
 
+  it.each(["absent", "older"] as const)(
+    "keeps the latest layout attached when a lagging watch has an %s record",
+    async (snapshot) => {
+      const backend = new FakeKvBackend();
+      const store = new WorkspaceSessionStore(backend.client());
+      await store.start();
+      const [watch] = backend.watches;
+      // Delivery is paused while the client creates or updates the record.
+      if (snapshot === "absent") backend.watches.delete(watch);
+      const created = await store.create({ id: id(1) });
+      await settle();
+      backend.watches.delete(watch);
+      const attachment = await store.attach(created.id);
+      await store.update(created.id, {
+        workspace: { assignments: { "0": "terminal:dev:1" } },
+      });
+      const latest = await store.update(created.id, {
+        workspace: { assignments: { "0": "terminal:dev:2" } },
+      });
+      const changed = vi.fn();
+      attachment.subscribe(changed);
+      // A watch event for another workspace reconciles the entire mirror.
+      watch.options.onUpdate?.(watch.mirror);
+      await settle();
+      expect(attachment.getSnapshot()).toEqual(latest);
+      expect(store.getPresence(created.id)).toBe("available");
+      expect(changed).not.toHaveBeenCalled();
+
+      backend.watches.add(watch);
+      backend.finishSnapshot();
+      await settle();
+      expect(changed).not.toHaveBeenCalled();
+      backend.deleteRaw(`${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`);
+      await settle();
+      expect(attachment.getSnapshot()).toBeNull();
+    },
+  );
+
+  it("keeps an attachment when the watch catches up during another workspace fetch", async () => {
+    const backend = new FakeKvBackend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionStore(kv);
+    await store.start();
+    const other = await store.create({ id: id(1) });
+    await settle();
+    const [watch] = backend.watches;
+    backend.watches.delete(watch);
+    const created = await store.create({ id: id(2) });
+    const attachment = await store.attach(created.id);
+    const latest = await store.update(created.id, {
+      workspace: { assignments: { "0": "terminal:dev:1" } },
+    });
+
+    // A metadata-only entry yields to the next watch update mid-pass.
+    const key = `${WORKSPACE_SESSION_KEY_PREFIX}${other.id}`;
+    watch.mirror.live.get(key)!.value = null;
+    const fetchEntry = kv.kvFetch;
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+      backend.finishSnapshot();
+      return fetchEntry(key);
+    });
+    backend.watches.add(watch);
+    watch.options.onUpdate?.(watch.mirror);
+    const barrier = await store.attach(other.id);
+    barrier.detach();
+    expect(attachment.getSnapshot()).toEqual(latest);
+  });
+
+  it("keeps a deleted workspace out of a mirror that predates its last edit", async () => {
+    const backend = new FakeKvBackend();
+    const store = new WorkspaceSessionStore(backend.client());
+    await store.start();
+    const created = await store.create({ id: id(1) });
+    await settle();
+    const [watch] = backend.watches;
+    backend.watches.delete(watch);
+    await store.update(created.id, {
+      workspace: { assignments: { "0": "terminal:dev:1" } },
+    });
+    await store.delete(created.id);
+
+    for (let i = 0; i < 2; i++) {
+      watch.options.onUpdate?.(watch.mirror);
+      await settle();
+      expect(store.get(created.id)).toBeNull();
+      expect(store.getPresence(created.id)).toBe("absent");
+    }
+
+    backend.watches.add(watch);
+    const replacement = { ...created, name: "Recreated" };
+    backend.setRaw(
+      `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`,
+      document(replacement),
+    );
+    await settle();
+    expect(store.get(created.id)).toEqual(replacement);
+  });
+
+  it("publishes the new tree when the store rejects a stale pane edit before the watch catches up", async () => {
+    const backend = new FakeKvBackend();
+    const store = new WorkspaceSessionStore(backend.client());
+    await store.start();
+    const created = await store.create({ id: id(1) });
+    const attachment = await store.attach(created.id);
+    backend.watches.clear();
+    const peer = {
+      ...created,
+      updatedAtUnixMs: created.updatedAtUnixMs + 1,
+      workspace: workspace({
+        name: "Split",
+        root: {
+          type: "split",
+          direction: "horizontal",
+          children: [
+            { node: { type: "leaf" }, weight: 1 },
+            { node: { type: "leaf" }, weight: 1 },
+          ],
+        },
+      }),
+    };
+    backend.setRaw(
+      `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`,
+      document(peer),
+    );
+
+    const updated = await store.update(
+      created.id,
+      { workspace: { assignments: { "0": "terminal:dev:2" } } },
+      created.workspace.layout,
+    );
+    expect(updated).toEqual(peer);
+    expect(backend.puts).toHaveLength(1);
+    expect(attachment.getSnapshot()).toEqual(peer);
+    expect(store.get(created.id)).toEqual(peer);
+  });
+
   it("does not apply a stale resize to a peer's new pane paths on CAS retry", async () => {
     const backend = new FakeKvBackend();
     const local = new WorkspaceSessionStore(backend.client());
@@ -792,6 +928,43 @@ describe("WorkspaceSessionStore", () => {
       assignments: collapsed.assignments,
       panels: { debugOpen: true },
     });
+    expect(backendRecord(backend, created.id)).toEqual(updated);
+  });
+
+  it("merges independent pane assignments and preserves ownership on conflicting moves across CAS retries", async () => {
+    const backend = new FakeKvBackend();
+    const local = new WorkspaceSessionStore(backend.client());
+    const peer = new WorkspaceSessionStore(backend.client());
+    await Promise.all([local.start(), peer.start()]);
+    const initial = workspace({
+      name: "Split",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: [1, 2, 3, 4].map(() => ({
+          node: { type: "leaf" },
+          weight: 1,
+        })),
+      },
+    });
+    const [a, b, c, d] = [1, 2, 3, 4].map((id) => `terminal:dev:${id}`);
+    initial.assignments = { "0": a, "1": b, "2": c };
+    const created = await local.create({ id: id(1), workspace: initial });
+    backend.beforeCasPut = async () => {
+      // The peer swaps A and B, and independently opens D in the empty pane.
+      await peer.update(created.id, {
+        workspace: { assignments: { "0": b, "1": a, "2": c, "3": d } },
+      });
+    };
+    // Move A to pane 2. B stays put and D survives the conflicting swap.
+    const updated = await local.update(
+      created.id,
+      { workspace: { assignments: { "1": b, "2": a } } },
+      initial.layout,
+      initial.assignments,
+    );
+    expect(backend.conflicts).toBe(1);
+    expect(updated.workspace.assignments).toEqual({ "1": b, "2": a, "3": d });
     expect(backendRecord(backend, created.id)).toEqual(updated);
   });
 

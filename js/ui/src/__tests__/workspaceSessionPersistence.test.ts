@@ -200,7 +200,67 @@ describe("workspace semantic persistence", () => {
         workspace: { assignments: local.assignments },
       },
       baseline.layout,
+      peer.assignments,
     );
+  });
+
+  it.each(["unsent", "queued", "in flight"])(
+    "merges a peer removal with an independent %s assignment without echoing it",
+    async (timing) => {
+      const baseline = state();
+      const editing = {
+        ...baseline,
+        panels: { ...baseline.panels, debugOpen: timing === "queued" },
+      };
+      const local = {
+        ...editing,
+        assignments: { "0": "pty:dev:3", "1": "pty:dev:2" },
+      };
+      const peer = { ...baseline, assignments: { "0": "pty:dev:1" } };
+      const expected = { ...local, assignments: { "0": "pty:dev:3" } };
+      const gate = deferred();
+      const target = { patch: vi.fn(() => gate.promise) };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      if (timing === "queued") sequencer.submit(target, editing);
+      if (timing !== "unsent") sequencer.submit(target, local);
+
+      const merged = sequencer.receiveLayout(peer, local);
+      expect(merged).toEqual(expected);
+      sequencer.submit(target, merged!);
+      gate.resolve();
+      await gate.promise;
+      expect(target.patch).toHaveBeenLastCalledWith(
+        {
+          workspace: {
+            assignments:
+              timing === "in flight" ? local.assignments : expected.assignments,
+          },
+        },
+        baseline.layout,
+        timing === "in flight" ? baseline.assignments : peer.assignments,
+      );
+      expect(sequencer.receiveLayout(expected, expected)).toBeNull();
+      sequencer.submit(target, expected);
+      expect(target.patch).toHaveBeenCalledTimes(timing === "queued" ? 2 : 1);
+    },
+  );
+
+  it("adopts a later peer assignment after the local echo but before the write resolves", async () => {
+    const baseline = state();
+    const local = { ...baseline, assignments: { "0": "pty:dev:3" } };
+    const peer = { ...baseline, assignments: { "0": "pty:dev:4" } };
+    const gate = deferred();
+    const target = { patch: vi.fn(() => gate.promise) };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+    sequencer.submit(target, local);
+    expect(sequencer.receiveLayout(local, local)).toBeNull();
+    expect(sequencer.receiveLayout(peer, local)).toEqual(peer);
+    gate.resolve();
+    await gate.promise;
+    sequencer.submit(target, peer);
+    expect(target.patch).toHaveBeenCalledTimes(1);
   });
 
   it.each(["unsent", "queued", "in flight"])(
