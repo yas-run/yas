@@ -334,9 +334,16 @@ export function createWorkspaceSessionController(
       );
       if (id) valid.add(id);
     }
-    const invalidIds = (deviceSnapshot.device?.attachedSessionIds ?? []).filter(
-      (id) => !valid.has(id),
+    // Sessions and warnings have separate limits. Their union can exceed
+    // the device store's input bound and still omit a quarantined tab.
+    const attached = deviceSnapshot.device?.attachedSessionIds ?? [];
+    const retained = new Set(
+      attached.filter(
+        (id) =>
+          valid.has(id) || options.store.getPresence?.(id) === "quarantined",
+      ),
     );
+    const invalidIds = attached.filter((id) => !retained.has(id));
     if (invalidIds.length === 0) {
       pruneAttemptKey = "";
       pruneAttempts = 0;
@@ -358,7 +365,7 @@ export function createWorkspaceSessionController(
         return;
       }
       void withLocalDeviceMutation(() =>
-        options.deviceStore.pruneDeleted(valid),
+        options.deviceStore.pruneDeleted(retained),
       )
         .catch((cause) => {
           setActionError(message(cause));

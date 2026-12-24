@@ -6,7 +6,10 @@ import type {
   StoredWorkspaceSessionDevice,
   WorkspaceSessionPatch,
 } from "@yas-run/core";
-import { nextWorkspaceName } from "@yas-run/core";
+import {
+  nextWorkspaceName,
+  WORKSPACE_SESSION_MAX_CATALOG_ENTRIES,
+} from "@yas-run/core";
 import {
   createWorkspaceSessionController,
   type WorkspaceSessionAttachmentLike,
@@ -663,6 +666,31 @@ describe("workspace controller", () => {
 
     expect(controller.attachedSessionIds()).toEqual([A, B]);
     expect(deviceStore.pruneCalls.every((call) => call.includes(B))).toBe(true);
+    dispose();
+  });
+
+  it("prunes deleted tabs when quarantine fills the warning list and omits a valid device tab", async () => {
+    const store = new FakeStore([record(A, "One", 10)]);
+    const hidden = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    store.quarantinedSessionIds = Array.from(
+      { length: WORKSPACE_SESSION_MAX_CATALOG_ENTRIES },
+      (_, i) => `22222222-0000-4000-8000-${String(i).padStart(12, "0")}`,
+    );
+    // The last key remains in the watch beyond both bounded lists. C was deleted.
+    vi.spyOn(store, "getPresence").mockImplementation((id) =>
+      id === hidden ? "quarantined" : id === A ? "available" : "absent",
+    );
+    const backend = new FakeDeviceBackend(device([A, hidden, C]));
+    const deviceStore = new FakeDeviceStore(backend);
+    const { controller, dispose } = setup(store, `#session=${A}`, deviceStore);
+    await controller.start();
+    await vi.waitFor(() => expect(deviceStore.pruneCalls).toHaveLength(1));
+    expect(deviceStore.pruneCalls[0].length).toBeLessThanOrEqual(
+      WORKSPACE_SESSION_MAX_CATALOG_ENTRIES,
+    );
+    expect(backend.value?.attachedSessionIds).toEqual([A, hidden]);
+    expect(controller.error()).toBeNull();
+    controller.dispose();
     dispose();
   });
 

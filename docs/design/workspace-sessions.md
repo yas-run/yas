@@ -142,8 +142,10 @@ by the retry path.
 Remote route toggles use `setRemoteActive`, which reapplies one membership
 change to the latest array instead of replacing the full array. Device attach,
 detach, and reorder operations likewise rebase their intent, preserving
-unrelated concurrent tab changes. Deleted-ID pruning confirms each session key
-is absent and aborts conservatively if the device record races.
+unrelated concurrent tab changes. The browser checks only the device's attached
+IDs when deciding which tabs to keep, including quarantined sessions omitted
+from the warning list. Deleted-ID pruning confirms each session key is absent
+and aborts conservatively if the device record races.
 
 Attached browsers apply layout changes from the catalogue watch in place.
 They match surviving panes by stable resource reference, so moving a pane
