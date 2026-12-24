@@ -8,7 +8,8 @@ import {
   type YasWorkspaceConnection,
 } from "@yas-run/core";
 import { Workspace } from "../Workspace";
-import { surfaceWorkspaceRef } from "../layout/store";
+import { PANE_SOURCE_DND_MIME, TILE_DND_MIME } from "../ide/tileDrag";
+import { surfaceAssignment, surfaceWorkspaceRef } from "../layout/store";
 import type { WorkspaceSessionBinding } from "../workspaceSession";
 
 vi.mock("@yas-run/solid", async (original) => ({
@@ -288,31 +289,50 @@ it.each([1n, null])(
   },
 );
 
+async function mountSurfacePair(soloedPaneId: string | null = null) {
+  const { select, arrive, boot } = mount();
+  arrive(7n);
+  arrive(9n);
+  const session = binding(7n);
+  const record = session.current();
+  record.workspace.layout = {
+    name: "Split",
+    root: {
+      type: "split",
+      direction: "horizontal",
+      children: [
+        { node: { type: "leaf" }, weight: 1 },
+        { node: { type: "leaf" }, weight: 2 },
+      ],
+    },
+  };
+  const first = surfaceWorkspaceRef("dev", 7n);
+  const second = surfaceWorkspaceRef("dev", 9n);
+  record.workspace.assignments["1"] = second;
+  record.workspace.soloedPaneId = soloedPaneId;
+  const [current, publish] = createSignal(record);
+  select({ ...session, current });
+  await vi.advanceTimersByTimeAsync(300);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 9n]);
+  vi.mocked(session.patch).mockClear();
+
+  function swap() {
+    publish({
+      ...current(),
+      workspace: {
+        ...current().workspace,
+        assignments: { "0": second, "1": first },
+      },
+    });
+    flush();
+  }
+  return { boot, arrive, current, publish, swap, session };
+}
+
 it.each(["watch", "catalogue"])(
   "keeps a surface parked when the watch and catalogue arrive together (%s first)",
   async (first) => {
-    const { select, arrive } = mount();
-    arrive(7n);
-    arrive(9n);
-    const session = binding(7n);
-    const record = session.current();
-    record.workspace.layout = {
-      name: "Split",
-      root: {
-        type: "split",
-        direction: "horizontal",
-        children: [
-          { node: { type: "leaf" }, weight: 1 },
-          { node: { type: "leaf" }, weight: 2 },
-        ],
-      },
-    };
-    record.workspace.assignments["1"] = surfaceWorkspaceRef("dev", 9n);
-    record.workspace.soloedPaneId = "1";
-    const [current, publish] = createSignal(record);
-    select({ ...session, current });
-    await vi.advanceTimersByTimeAsync(300);
-    vi.mocked(session.patch).mockClear();
+    const { arrive, session, current, publish } = await mountSurfacePair("1");
 
     if (first === "catalogue") {
       arrive(11n);
@@ -556,3 +576,41 @@ it.each(["watch", "catalogue"])(
     expect(session.patch).not.toHaveBeenCalled();
   },
 );
+
+it("respects a peer moving a surface while the compositor reuses assigned handles", async () => {
+  const { boot, arrive, swap, session } = await mountSurfacePair();
+  boot(2n);
+  arrive(7n);
+  arrive(9n);
+  flush();
+  swap();
+  await vi.advanceTimersByTimeAsync(300);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([9n, 7n]);
+  expect(session.patch).not.toHaveBeenCalled();
+});
+
+it("parks a dragged surface when a peer swaps the panes before the drop", async () => {
+  const { swap, session } = await mountSurfacePair();
+  const data = new Map([
+    [PANE_SOURCE_DND_MIME, "0"],
+    [TILE_DND_MIME, surfaceAssignment("dev", 7n)],
+  ]);
+  const drag = (type: string) =>
+    Object.assign(new Event(type, { bubbles: true, cancelable: true }), {
+      dataTransfer: {
+        types: [...data.keys()],
+        getData: (key: string) => data.get(key),
+      },
+    });
+  window.dispatchEvent(drag("dragenter"));
+  flush();
+  swap();
+  expect(windowIds("[data-yas-pane-id]")).toEqual([9n, 7n]);
+  document
+    .querySelector("[data-yas-preview-panel]")!
+    .dispatchEvent(drag("drop"));
+  await vi.advanceTimersByTimeAsync(100);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([9n]);
+  expect(windowIds("[data-yas-preview-assignment]")).toEqual([7n]);
+  expect(session.patch).toHaveBeenCalledOnce();
+});

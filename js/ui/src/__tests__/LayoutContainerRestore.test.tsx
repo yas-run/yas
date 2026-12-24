@@ -5,6 +5,7 @@ import { render } from "@solidjs/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LayoutContainer } from "../layout/LayoutContainer";
 import { tabId } from "../ide/tabRegistry";
+import { TILE_DND_MIME } from "../ide/tileDrag";
 import {
   tabWorkspaceRef,
   terminalWorkspaceRef,
@@ -126,6 +127,7 @@ describe("layout assignment hydration", () => {
           onMoveToPane={(fn) => {
             move = fn;
           }}
+          onDropTile={() => {}}
           onAssignmentsChange={(next) => {
             assignments = next;
           }}
@@ -188,4 +190,33 @@ describe("layout assignment hydration", () => {
       });
     },
   );
+
+  it("moves a late tab from its reserved pane to the requested edge", async () => {
+    const mounted = await mountReservedTab();
+    const pane = document.querySelector<HTMLElement>('[data-yas-pane-id="0"]')!;
+    pane.getBoundingClientRect = () => new DOMRect(0, 0, 500, 300);
+    const event = new MouseEvent("drop", {
+      bubbles: true,
+      clientX: 1,
+      clientY: 150,
+    });
+    Object.defineProperty(event, "dataTransfer", {
+      value: {
+        getData: (type: string) =>
+          type === TILE_DND_MIME ? mounted.assignment : "",
+      },
+    });
+    pane.dispatchEvent(event);
+    flush();
+    expect(mounted.assignments()).toEqual({
+      "0": mounted.assignment,
+      "1": "parked",
+    });
+    mounted.watch();
+    flush();
+    expect(mounted.assignments()).toEqual({
+      "0": mounted.assignment,
+      "1": "parked",
+    });
+  });
 });

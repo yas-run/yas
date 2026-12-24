@@ -320,6 +320,12 @@ it.each(["stale", "missing"] as const)(
     await Promise.resolve();
     // Drag terminal 2 from pane 1. A peer parks terminal 1 before the drop.
     expect(assignments["1"]).toBe("terminal:2");
+    const canvas = (id: number) =>
+      document.querySelector<HTMLCanvasElement>(
+        `canvas[data-resource="terminal:${id}"]`,
+      )!;
+    const dragged = canvas(2);
+    const target = canvas(3);
     setLayout(row(2));
     setIds([2n, 3n]);
     await Promise.resolve();
@@ -335,6 +341,10 @@ it.each(["stale", "missing"] as const)(
     expect(layout().root).toMatchObject({
       direction: source === "stale" ? "tabs" : "horizontal",
     });
+    expect(canvas(2)).toBe(dragged);
+    expect(canvas(3)).toBe(target);
+    expect([...bindings.get(dragged)!]).toEqual(["terminal:2"]);
+    expect([...bindings.get(target)!]).toEqual(["terminal:3"]);
   },
 );
 

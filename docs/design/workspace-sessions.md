@@ -192,7 +192,10 @@ browser sends the latest geometry at most once per 50 ms. Initial hydration
 and terminal creation hold back incomplete layouts until their pane
 assignments are ready. Tiled and floating command panes reserve their
 destinations while launching. If a peer removes the destination, the
-remaining layout can be saved immediately.
+remaining layout can be saved immediately. If the peer has already placed
+the new terminal, its placement survives the delayed creation response.
+Dragging a view into another pane or onto the dock follows that view when
+a peer moves it during the drag.
 
 ## Bootstrap
 

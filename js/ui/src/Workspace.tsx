@@ -3286,11 +3286,10 @@ function WorkspaceScreen(props: {
       }
       return;
     }
-    // A pane: empty it, if it still holds what the drag carried — a
-    // layout change mid-drag must not evict a bystander.
-    if (layoutAssignments()?.assignments[source] === assignment) {
-      clearPaneAssignmentFn?.(source);
-    }
+    // A watch can move the dragged view before the drop. Follow its owner
+    // and leave the old pane's new occupant alone.
+    const pane = paneShowing(assignment);
+    if (pane) clearPaneAssignmentFn?.(pane);
   }
 
   // Send the currently-focused IDE or web tile to the dock (Ctrl+B q).
@@ -4107,15 +4106,19 @@ function WorkspaceScreen(props: {
     return true;
   }
 
+  function paneShowing(assignment: string): string | undefined {
+    return Object.entries(layoutAssignments()?.assignments ?? {}).find(
+      ([, value]) => value === assignment,
+    )?.[0];
+  }
+
   /** Show a parked item without evicting a floating window already on screen. */
   function showAsFloatingWindow(assignment: string, explicit = false): boolean {
     const layout = activeLayout();
     if (!inLayout() || !layout || !explicit) {
       return false;
     }
-    const shown = Object.entries(layoutAssignments()?.assignments ?? {}).find(
-      ([, value]) => value === assignment,
-    )?.[0];
+    const shown = paneShowing(assignment);
     if (shown) {
       pendingFloatingPlacements.delete(assignment);
       focusPaneFn?.(shown);
@@ -4140,9 +4143,7 @@ function WorkspaceScreen(props: {
     pendingManagedWindowPlacements.add(assignment);
     const layout = activeLayout();
     if (!layout) return true;
-    const shown = Object.entries(layoutAssignments()?.assignments ?? {}).find(
-      ([, value]) => value === assignment,
-    )?.[0];
+    const shown = paneShowing(assignment);
     if (shown) {
       pendingManagedWindowPlacements.delete(assignment);
       focusPaneFn?.(shown);
@@ -4362,14 +4363,23 @@ function WorkspaceScreen(props: {
             explicitlyRestored: restored,
           })
         ) {
-          if (props.workspaceSession && !restored)
-            unpublishedSurfaceArrivals.set(
-              surfaceWorkspaceRefForId(surface.connectionId, surface.surfaceId),
-              {
-                focus: untrack(focusedAssignment),
-                soloedPaneId: untrack(layoutSoloedPaneId),
-              },
+          if (props.workspaceSession && !restored) {
+            const ref = surfaceWorkspaceRefForId(
+              surface.connectionId,
+              surface.surfaceId,
             );
+            // A restarted compositor can repopulate an assigned pane before
+            // the old catalogue disappears. Its leaf was never inserted by
+            // us, so unwinding it would drop the peer's next layout edit.
+            if (
+              Object.values(untrack(unresolvedLayoutAssignments)).includes(ref)
+            )
+              continue;
+            unpublishedSurfaceArrivals.set(ref, {
+              focus: untrack(focusedAssignment),
+              soloedPaneId: untrack(layoutSoloedPaneId),
+            });
+          }
           if (restored && !restoredAssignmentsResolved)
             deferredRestoredSurfacePlacements.add(assignment);
           else pendingManagedWindowPlacements.add(assignment);
@@ -4634,9 +4644,7 @@ function WorkspaceScreen(props: {
       // Brave makes Brave raise itself while Slack's pane still holds focus,
       // and the two panes traded places. Terminals never had the bug because
       // focusBySession checks this first; surfaces now match.
-      const shown = Object.entries(layoutAssignments()?.assignments ?? {}).find(
-        ([, value]) => value === assignment,
-      )?.[0];
+      const shown = paneShowing(assignment);
       if (shown) focusPaneFn?.(shown);
       else if (restoreParkedWindowFn?.(assignment)) {
         // Restore the window's remembered mode and frame.

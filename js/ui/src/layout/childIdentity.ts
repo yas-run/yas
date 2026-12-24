@@ -6,20 +6,20 @@ import type {
   LayoutSplit,
 } from "@yas-run/core/layout";
 
-/** Reconnect deserialized leaves to their mounted content by stable resource
- * reference. Pane paths can change as other devices edit the tree. */
+/** Match mounted content by stable resource reference for watched trees,
+ * or by live assignment for a local swap. */
 export function retainAssignedLeaves(
   previous: LayoutNode,
-  previousRefs: Readonly<Record<string, string>>,
+  previousRefs: Readonly<Record<string, string | null>>,
   next: LayoutNode,
-  nextRefs: Readonly<Record<string, string>>,
+  nextRefs: Readonly<Record<string, string | null>>,
 ): LayoutNode {
   const available = new Map<string, LayoutLeaf>();
   const unassignedCommands = new Map<string, LayoutLeaf>();
   const oldLeaves = new Map<LayoutLeaf, string | undefined>();
   for (const { id, leaf } of enumeratePanes(previous)) {
     if (oldLeaves.has(leaf)) continue;
-    const ref = previousRefs[id];
+    const ref = previousRefs[id] ?? undefined;
     if (ref && !available.has(ref)) available.set(ref, leaf);
     if (!ref && leaf.command) unassignedCommands.set(id, leaf);
     oldLeaves.set(leaf, ref);

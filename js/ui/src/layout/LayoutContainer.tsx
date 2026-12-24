@@ -144,7 +144,7 @@ import {
   type SpatialPaneRect,
 } from "./spatialNavigation";
 import { balanceLayout, resizePaneInDirection } from "./directionalResize";
-import { moveViewIntoStack, type ViewMovement } from "./viewMovement";
+import { moveViewIntoStack } from "./viewMovement";
 import {
   movePaneBeside,
   movePaneInDirection,
@@ -1160,32 +1160,39 @@ export function LayoutContainer(props: {
     },
   );
 
-  // A local open or drop can supply the assignment before the catalogue
-  // watch does. Fill the reserved pane first so every path sees one owner.
-  function resolvePaneOwner(value: string): string | undefined {
+  function paneOwner(value: string): string | undefined {
     const ids = paneIds();
     const previous = layoutState().assignments;
     const shown = ids.find((id) => previous[id] === value);
     if (shown) return shown;
     const ref = placementRef(value);
     if (!ref) return;
-    const pane = ids.find(
-      (id) => previous[id] == null && pendingRefs[id] === ref,
-    );
+    return ids.find((id) => previous[id] == null && pendingRefs[id] === ref);
+  }
+
+  // A local open or drop may supply the assignment before the catalogue
+  // watch does. Return the updated map too, since a move in this same turn
+  // would otherwise read an empty source until Solid flushes the write.
+  function resolvePaneOwner(value: string) {
+    const pane = paneOwner(value);
     if (!pane) return;
-    awaitingCatalogue.delete(ref);
+    const previous = layoutState().assignments;
+    if (previous[pane] === value) return { pane, assignments: previous };
+    awaitingCatalogue.delete(pendingRefs[pane]);
     // Let Workspace register an explicitly opened tab even if its registry
     // entry was missing. Native assignments keep their stable identities.
     if (isTileAssignment(value) || isWebAssignment(value))
       forgetPendingRef(pane);
-    setLayoutState({ assignments: { ...previous, [pane]: value } });
-    return pane;
+    const next = setLayoutState((prev) => ({
+      assignments: { ...prev.assignments, [pane]: value },
+    }));
+    return { pane, assignments: next.assignments };
   }
 
   function focusExistingPane(value: string): boolean {
-    const pane = resolvePaneOwner(value);
-    if (!pane) return false;
-    focusPane(pane);
+    const owner = resolvePaneOwner(value);
+    if (!owner) return false;
+    focusPane(owner.pane);
     return true;
   }
 
@@ -1227,11 +1234,11 @@ export function LayoutContainer(props: {
     const valid = paneIds();
     const pane = currentPaneId(targetPaneId);
     const owner = resolvePaneOwner(value);
-    const previous = layoutState().assignments;
+    const previous = owner?.assignments ?? layoutState().assignments;
     // The watch can rekey a pane during a drag. Use the same live owner for
     // grouping, swapping and moving stable refs, even if the browser dropped
     // the source marker. Only explicit pane drags request a tab group.
-    const source = owner === pane ? undefined : owner;
+    const source = owner?.pane === pane ? undefined : owner?.pane;
     if (fromPaneId && source && previous[pane] != null) {
       const movement = moveViewIntoStack(root(), previous, source, pane);
       if (movement) {
@@ -1252,7 +1259,7 @@ export function LayoutContainer(props: {
       }
       touchPendingRefs();
     }
-    setLayoutState((prev) => {
+    const next = setLayoutState((prev) => {
       const assignments = assignmentsAfterDrop(
         prev.assignments,
         value,
@@ -1262,6 +1269,17 @@ export function LayoutContainer(props: {
       );
       return assignments ? { ...prev, assignments } : prev;
     });
+    if (source && previous[pane] != null) {
+      // A swap changes ownership without changing the saved tree. Keep
+      // both mounted views on their own leaves, as on a watched swap.
+      soloRoot = retainAssignedLeaves(
+        root(),
+        previous,
+        root(),
+        next.assignments,
+      );
+      setRoot(soloRoot);
+    }
     focusPane(pane);
   }
 
@@ -1290,7 +1308,7 @@ export function LayoutContainer(props: {
     const previous = layoutState();
     const sourceValue = previous.assignments[sourcePaneId] ?? null;
     if (!sourceValue || sourceValue === value) return false;
-    if (resolvePaneOwner(value)) return false;
+    if (paneOwner(value)) return false;
     const inserted = insertTabAtPane(root(), sourcePaneId);
     if (!inserted) return false;
 
@@ -1396,6 +1414,8 @@ export function LayoutContainer(props: {
     targetPaneId: string,
     requestedDirection?: "horizontal" | "vertical",
   ) {
+    // A peer may have placed the terminal before CREATE returned.
+    if (focusExistingPane(value)) return;
     targetPaneId = currentPaneId(targetPaneId);
     const targetElement = layoutElement?.querySelector<HTMLElement>(
       `[data-yas-pane-id="${targetPaneId}"]`,
@@ -1923,7 +1943,7 @@ export function LayoutContainer(props: {
     if (target) focusPane(target);
   }
 
-  function applyLayoutMutation(movement: ViewMovement | LayoutMutation) {
+  function applyLayoutMutation(movement: LayoutMutation) {
     const nextPending: Record<string, string> = {};
     for (const [oldPaneId, ref] of Object.entries(pendingRefs)) {
       const newPaneId = movement.paneIdMap.get(oldPaneId);
@@ -2095,22 +2115,22 @@ export function LayoutContainer(props: {
     sourcePaneId: string | undefined,
     direction: SpatialDirection,
   ) {
-    const recoveredSource =
-      sourcePaneId && layoutState().assignments[sourcePaneId] === assignment
-        ? sourcePaneId
+    const previous = layoutState().assignments;
+    const source =
+      sourcePaneId && previous[sourcePaneId] === assignment
+        ? { pane: sourcePaneId, assignments: previous }
         : resolvePaneOwner(assignment);
-    const assignments = layoutState().assignments;
-    const mutation = recoveredSource
+    const mutation = source
       ? movePaneBeside(
           root(),
-          assignments,
-          recoveredSource,
+          source.assignments,
+          source.pane,
           targetPaneId,
           direction,
         )
       : splitPaneWithAssignment(
           root(),
-          assignments,
+          previous,
           targetPaneId,
           assignment,
           direction === "left" || direction === "right"

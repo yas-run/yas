@@ -283,6 +283,26 @@ it("splits beside the survivor when a peer removes the CREATE target", async () 
   expect(mounted.refs()).toEqual({ "0": terminal });
 });
 
+it("keeps a peer's assignment when the split falls back after CREATE", async () => {
+  snapshot.sessions.push({
+    id: "new",
+    connectionId: "dev",
+    state: "running",
+    ptyId: 2n,
+  });
+  const mounted = mountLayout(true);
+  const reservation = await mounted.reserve()("0", "split");
+  // The peer placed the new terminal before this browser received CREATE.
+  mounted.restore({
+    "0": terminalWorkspaceRef("dev", 1n),
+    "1": terminalWorkspaceRef("dev", 2n),
+  });
+  expect(reservation?.commit("new")).toBe(false);
+  mounted.split("new", "0");
+  flush();
+  expect(mounted.assignments()).toEqual({ "0": "old", "1": "new" });
+});
+
 it.each(["resize", "collapse", "reorder"])(
   "keeps a pending command launch through a watched %s",
   async (edit) => {

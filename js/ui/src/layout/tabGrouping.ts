@@ -69,6 +69,7 @@ function replaceNodeAtPath(
 export function insertTabAtPane(
   root: LayoutNode,
   sourcePaneId: string,
+  leaf: LayoutLeaf = { type: "leaf" },
 ): TabInsertion | null {
   const path = leafPath(root, sourcePaneId);
   if (path === null) return null;
@@ -81,7 +82,6 @@ export function insertTabAtPane(
       (parent.direction === "tabs" || parent.direction === "stacking")
     ) {
       const index = parent.children.length;
-      const leaf: LayoutLeaf = { type: "leaf" };
       const replacement: LayoutSplit = {
         ...parent,
         children: [...parent.children, { node: leaf, weight: 1 }],
@@ -96,7 +96,6 @@ export function insertTabAtPane(
 
   const source = nodeAtPath(root, path);
   if (!source || source.type !== "leaf") return null;
-  const leaf: LayoutLeaf = { type: "leaf" };
   const tabs: LayoutSplit = {
     type: "split",
     direction: "tabs",

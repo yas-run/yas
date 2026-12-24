@@ -95,7 +95,7 @@ function assignmentsByLeaf(
  * paths and therefore disposable; leaf identity is the stable bridge across
  * the edit. New leaves may supply their initial assignment in `newValues`.
  */
-function finishMutation(
+export function finishMutation(
   oldRoot: LayoutNode,
   nextRoot: LayoutNode,
   oldAssignments: Readonly<Record<string, string | null>>,
