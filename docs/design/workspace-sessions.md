@@ -115,11 +115,12 @@ retained-byte budgets as watch reconciliation; it cannot install an over-cap
 record or evict an existing entry. If a previously valid exact record becomes
 malformed or over-budget, the store quarantines it and retains the last-good
 attachment when that record still fits. If the record no longer fits, the
-attachment releases its snapshot and stays subscribed. If a local write
-is still ahead of the watch, the store checks the server before restoring
-the snapshot, even when the warning list is full. `getPresence(id)`
-distinguishes quarantine from deletion. The same attachment receives the
-repaired record or a subsequent deletion.
+attachment releases its snapshot and stays subscribed. The store verifies
+a missing watch entry against the server before dropping that subscription,
+even when the warning list is full. It also checks for pending writes
+before restoring the snapshot. `getPresence(id)` distinguishes quarantine
+from deletion. The same attachment receives the repaired record or a
+subsequent deletion.
 
 ## Concurrency
 
@@ -154,9 +155,11 @@ such as a resize applies only while its original pane paths still exist.
 The store checks this on every CAS attempt so unrelated edits such as
 panel toggles can still commit. Resizes of separate splits and moves of
 different floating frames merge independently. Tiling a floating window
-preserves concurrent moves of frames that kept their paths. When two
-clients tile different windows, matching frame positions alone cannot
-confirm a move. The assignments must also match.
+preserves concurrent moves of frames that kept their paths. Switching
+between floating and tiled modes also preserves independent resizes
+within a split that kept its panes. When two clients tile different windows,
+matching frame positions alone cannot confirm a move. The assignments
+must also match.
 
 In a single row or column, two divider drags merge when they affect
 separate pairs of panes. If the pairs overlap, the local drag wins on
@@ -170,10 +173,12 @@ When pane paths are unchanged, the browser and the store merge independent
 assignment edits against the same starting assignments. A conflicting move
 or swap keeps the local edit across all affected panes so each view has one
 owner. The browser tracks which panes were edited locally, including while
-an edit waits for the save timer or an earlier write. This keeps a temporary
-peer swap from expanding the set of panes being edited. Once the peer
-matches an independent assignment or divider position, later peer changes
-to it take effect even if another edit is still pending. A swap stays
+an edit waits for the save timer or an earlier write. A temporary peer
+swap or replacement cannot expand that set. For example, if two clients
+replace the same pane and one moves its new occupant to another pane,
+the other client's save preserves that move. Once the peer matches an
+independent assignment or divider position, later peer changes to it
+take effect even if another edit is still pending. A swap stays
 pending until both panes match. If a save fails, the next write still
 includes only the original edits and any later local changes. Parked
 placements merge by resource reference, so restoring one window keeps the
@@ -191,11 +196,14 @@ own catalogue or registry. The receiving browser reserves that pane while
 allowing other panes to open and close. A center drop on a reserved pane
 groups the new view with the pending one. A missing tab keeps its pane until
 the registry entry arrives or the pane is reassigned or removed. A pending
-lookup follows the tab as it moves. Once the registry watch supplies the
-tab, the browser can save edits without waiting for that lookup. Resolving
+lookup follows the tab as it moves. If the registry watch fails to open
+or closes, the browser retries up to five times. A complete snapshot or
+a new connection resets the retry count. Once the watch supplies the tab,
+the browser can save edits without waiting for that lookup. Resolving
 a tab from the registry leaves its recency and other open views unchanged.
-Parked previews stay mounted during peer resizes and pane moves. A parked
-web page keeps its iframe while a restore waits for the tab registry.
+Parked previews stay mounted during peer resizes, pane moves and local
+terminal launches. A parked web page keeps its iframe while a restore
+waits for the tab registry.
 Opening a reserved tab locally fills its existing pane. A peer closing the
 tab removes its fallback dock entry once a complete registry snapshot shows
 the tab is gone, even if a pending lookup returns the old entry later.
@@ -211,7 +219,10 @@ assignments are ready. Tiled and floating command panes reserve their
 destinations while launching. A URL command opens in its reserved pane
 without adding an empty tab. If a peer removes the destination, the
 remaining layout can be saved immediately. If the peer has already placed
-the new terminal, its placement survives the delayed creation response.
+the new terminal, focus follows it as the unused reservation collapses.
+Closing a command's terminal before the layout update reaches a peer
+does not launch the command again.
+
 Dragging a view into another pane or onto the dock follows that view when
 a peer moves it during the drag. If the peer parks the dragged view, a
 center drop still groups it with the target, even while the target is
