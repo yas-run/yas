@@ -332,37 +332,43 @@ export function assignSessionsToPanes(
  *
  * Content migrates in pane traversal order. Every assignment has one visual
  * owner, so duplicate records left by an old restore or a racy drag collapse
- * to their first pane. Crucially, this does not append other live sessions:
- * panes added by the replacement layout stay empty until the user puts
- * something in them. */
+ * to their first pane. A stable ref still occupies its slot while its
+ * catalogue is pending. Never fill unused panes with other live sessions. */
 export function carryAssignmentsToPanes({
   currentPanes,
   nextPanes,
   previous,
   liveSessionIds,
+  stableRefs,
 }: {
   currentPanes: readonly LayoutPane[];
   nextPanes: readonly LayoutPane[];
   previous: LayoutAssignments;
   liveSessionIds: readonly string[];
-}): LayoutAssignments {
+  stableRefs?: Readonly<Record<string, string>>;
+}): LayoutAssignments & { stableRefs?: Record<string, string> } {
   const live = new Set(liveSessionIds);
   const seen = new Set<string>();
-  const carried: string[] = [];
-
-  for (const pane of currentPanes) {
-    const value = previous.assignments[pane.id];
-    if (value == null || seen.has(value)) continue;
-    if (isContentAssignment(value)) {
+  const targets = nextPanes.filter(({ leaf }) => !leaf.command);
+  const next = assignSessionsToPanes(nextPanes, []);
+  const nextRefs: Record<string, string> = {};
+  let index = 0;
+  for (const { id } of currentPanes) {
+    const value = previous.assignments[id];
+    const ref = stableRefs?.[id];
+    if (value != null && seen.has(value)) continue;
+    const available =
+      value != null && (isContentAssignment(value) || live.has(value));
+    if (!ref && !available) continue;
+    const target = targets[index++];
+    if (!target) break;
+    if (ref) nextRefs[target.id] = ref;
+    if (available) {
       seen.add(value);
-      carried.push(value);
-    } else if (live.has(value)) {
-      seen.add(value);
-      carried.push(value);
+      next.assignments[target.id] = value;
     }
   }
-
-  return assignSessionsToPanes(nextPanes, carried);
+  return stableRefs ? { ...next, stableRefs: nextRefs } : next;
 }
 
 export function buildCandidateOrder({

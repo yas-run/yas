@@ -1,5 +1,10 @@
 import { enumeratePanes, sameLayoutTree } from "@yas-run/core/layout";
-import type { LayoutChild, LayoutLeaf, LayoutNode } from "@yas-run/core/layout";
+import type {
+  LayoutChild,
+  LayoutLeaf,
+  LayoutNode,
+  LayoutSplit,
+} from "@yas-run/core/layout";
 
 /** Reconnect deserialized leaves to their mounted content by stable resource
  * reference. Pane paths can change as other devices edit the tree. */
@@ -17,6 +22,16 @@ export function retainAssignedLeaves(
     if (ref && !available.has(ref)) available.set(ref, leaf);
     oldLeaves.set(leaf, ref);
   }
+
+  // A floating frame can itself be a tab group. Match unchanged groups
+  // bottom-up so a sibling edit doesn't detach the frame holding the pointer.
+  const groups = new Map<LayoutNode, LayoutSplit>();
+  function indexGroups(node: LayoutNode) {
+    if (node.type !== "split") return;
+    groups.set(node.children[0].node, node);
+    for (const child of node.children) indexGroups(child.node);
+  }
+  indexGroups(previous);
 
   const panes = enumeratePanes(next);
   let index = 0;
@@ -38,9 +53,17 @@ export function retainAssignedLeaves(
       const updated = visit(child.node);
       return updated === child.node ? child : { ...child, node: updated };
     });
-    return children.every((child, i) => child === node.children[i])
+    const updated = children.every((child, i) => child === node.children[i])
       ? node
       : { ...node, children };
+    const group = groups.get(children[0].node);
+    if (
+      group &&
+      children.every((child, i) => child.node === group.children[i]?.node) &&
+      sameLayoutTree(group, updated)
+    )
+      return group;
+    return updated;
   }
   return visit(next);
 }

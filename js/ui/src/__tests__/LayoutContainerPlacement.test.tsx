@@ -276,9 +276,14 @@ it.each([
   },
 );
 
-it.each([1n, 2n, "all"] as const)(
-  "keeps a drag on frame 2 when a peer parks %s",
-  async (parked) => {
+it.each([
+  { parked: 1n, grouped: false },
+  { parked: 1n, grouped: true },
+  { parked: 2n, grouped: false },
+  { parked: "all", grouped: false },
+] as const)(
+  "keeps a drag on frame 2 when a peer parks $parked (grouped: $grouped)",
+  async ({ parked, grouped }) => {
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
       new DOMRect(0, 0, 1000, 800),
     );
@@ -291,11 +296,23 @@ it.each([1n, 2n, "all"] as const)(
           : {
               type: "split",
               direction: "workspace",
-              children: frames().map((id) => ({
-                node: { type: "leaf" },
-                weight: 1,
-                rect: { x: Number(id) * 20, y: 10, width: 12, height: 20 },
-              })),
+              children: frames().map(
+                (id): LayoutChild => ({
+                  node:
+                    grouped && id === 2n
+                      ? {
+                          type: "split",
+                          direction: "tabs",
+                          children: [
+                            { node: { type: "leaf" }, weight: 1 },
+                            { node: { type: "leaf" }, weight: 1 },
+                          ],
+                        }
+                      : { type: "leaf" },
+                  weight: 1,
+                  rect: { x: Number(id) * 20, y: 10, width: 12, height: 20 },
+                }),
+              ),
             },
     }));
     const change = vi.fn<(next: WorkspaceLayout | null) => void>();
@@ -311,9 +328,16 @@ it.each([1n, 2n, "all"] as const)(
           fontSize={14}
           focusedSessionId={null}
           lruSessionIds={[]}
-          liveSurfaceKeys={["dev:1", "dev:2", "dev:3"]}
+          liveSurfaceKeys={["dev:1", "dev:2", "dev:3", "dev:4"]}
           storedAssignments={Object.fromEntries(
-            frames().map((id, i) => [i, surfaceWorkspaceRef("dev", id)]),
+            frames().flatMap((id, i) =>
+              grouped && id === 2n
+                ? [
+                    [`${i}.0`, surfaceWorkspaceRef("dev", 2n)],
+                    [`${i}.1`, surfaceWorkspaceRef("dev", 4n)],
+                  ]
+                : [[String(i), surfaceWorkspaceRef("dev", id)]],
+            ),
           )}
           onFocusSession={() => {}}
         />
@@ -337,6 +361,10 @@ it.each([1n, 2n, "all"] as const)(
     setFrames(parked === "all" ? [] : frames().filter((id) => id !== parked));
     flush();
     if (parked !== "all") expect(frame(3).style.left).toBe("60%");
+    if (parked === 1n) {
+      expect(frame(2).style.left).toBe("45%");
+      expect(frame(3).style.zIndex).toBe("0");
+    }
     // A small move must not snap the dragged frame to its own edge.
     document.dispatchEvent(pointer("pointermove", 455));
     flush();

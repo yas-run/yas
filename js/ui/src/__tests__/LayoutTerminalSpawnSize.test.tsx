@@ -98,9 +98,11 @@ function mountLayout(occupied: boolean) {
   const create = vi.fn();
   let reserve: ReserveTerminalPane | undefined;
   let open!: (value: string, paneId: string) => boolean;
+  let addFloating!: (value: string) => boolean;
   let addManaged!: (value: string) => boolean;
   let park!: (paneId: string) => void;
   let assignments: Readonly<Record<string, string | null>> = {};
+  let refs: Readonly<Record<string, string>> = {};
   dispose = render(
     () => (
       <LayoutContainer
@@ -120,11 +122,17 @@ function mountLayout(occupied: boolean) {
         onAssignmentsChange={(next) => {
           assignments = next.assignments;
         }}
+        onUnresolvedAssignmentsChange={(next) => {
+          refs = next;
+        }}
         onReserveTerminalPane={(fn) => {
           reserve = fn;
         }}
         onOpenInContainer={(fn) => {
           open = fn;
+        }}
+        onAddFloatingWindow={(fn) => {
+          addFloating = fn;
         }}
         onAddManagedWindow={(fn) => {
           addManaged = fn;
@@ -142,8 +150,14 @@ function mountLayout(occupied: boolean) {
       return reserve;
     },
     assignments: () => assignments,
+    refs: () => refs,
+    applyPreset(next: WorkspaceLayout) {
+      setLayout(next);
+      flush();
+    },
     create,
     open,
+    addFloating,
     addManaged,
     park,
     close(id: bigint) {
@@ -284,6 +298,96 @@ it.each(["close", "park"])(
     expect(mounted.assignments()).toEqual({
       "0": surfaceAssignment("dev", 1n),
       "1": surfaceAssignment("dev", 3n),
+    });
+  },
+);
+
+it("releases the launcher when its last surface closes", async () => {
+  const mounted = mountLayout(false);
+  await Promise.resolve();
+  const ref = surfaceWorkspaceRef("dev", 2n);
+  mounted.restore({ "0": ref });
+  expect(mounted.refs()).toEqual({ "0": ref });
+  mounted.arrive(2n);
+  expect(mounted.assignments()).toEqual({ "0": surfaceAssignment("dev", 2n) });
+
+  mounted.close(2n);
+  expect(mounted.assignments()).toEqual({ "0": null });
+  expect(mounted.refs()).toEqual({});
+  const reservation = await mounted.reserve()("0");
+  expect(reservation).toMatchObject({ rows: 20, cols: 80 });
+  reservation?.cancel();
+});
+
+it("carries a late first pane and a live sibling together through a preset", async () => {
+  const mounted = mountLayout(false);
+  await Promise.resolve();
+  mounted.arrive(2n);
+  const first = surfaceWorkspaceRef("dev", 1n);
+  const second = surfaceWorkspaceRef("dev", 2n);
+  mounted.restore(
+    { "0": first, "1": second },
+    {
+      name: "Watched",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: [
+          { node: { type: "leaf" }, weight: 1 },
+          { node: { type: "leaf" }, weight: 1 },
+        ],
+      },
+    },
+  );
+
+  mounted.applyPreset({
+    name: "Preset",
+    root: {
+      type: "split",
+      direction: "vertical",
+      children: [
+        { node: { type: "leaf", command: "top" }, weight: 1 },
+        { node: { type: "leaf" }, weight: 1 },
+        { node: { type: "leaf" }, weight: 1 },
+      ],
+    },
+  });
+  expect(mounted.refs()).toEqual({ "1": first, "2": second });
+  expect(mounted.assignments()).toEqual({
+    "0": null,
+    "1": null,
+    "2": surfaceAssignment("dev", 2n),
+  });
+  mounted.arrive(1n);
+  expect(mounted.assignments()).toEqual({
+    "0": null,
+    "1": surfaceAssignment("dev", 1n),
+    "2": surfaceAssignment("dev", 2n),
+  });
+});
+
+it.each(["CREATE", "watch"])(
+  "keeps the tiled pane reserved during %s when adding a floating window",
+  async (source) => {
+    const mounted = mountLayout(false);
+    await Promise.resolve();
+    mounted.arrive(3n);
+    const reservation =
+      source === "CREATE" ? await mounted.reserve()("0") : null;
+    if (source === "watch")
+      mounted.restore({ "0": surfaceWorkspaceRef("dev", 2n) });
+
+    const floating = surfaceAssignment("dev", 3n);
+    expect(mounted.addFloating(floating)).toBe(true);
+    flush();
+    expect(mounted.assignments()).toEqual({ "0": null, "1": floating });
+
+    if (source === "CREATE") expect(reservation?.commit("new")).toBe(true);
+    else mounted.arrive(2n);
+    flush();
+    expect(mounted.assignments()).toEqual({
+      "0": source === "CREATE" ? "new" : surfaceAssignment("dev", 2n),
+      "1": floating,
     });
   },
 );

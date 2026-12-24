@@ -268,3 +268,72 @@ it.each(["horizontal", "vertical"] as const)(
     expect(retired.size).toBe(bindings.size);
   },
 );
+
+it.each(["stale", "missing"] as const)(
+  "keeps both terminals when a peer changes pane paths and the drop source is %s",
+  async (source) => {
+    const row = (count: number): WorkspaceLayout => ({
+      name: "Terminal row",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: Array.from({ length: count }, () => ({
+          node: { type: "leaf" },
+          weight: 1,
+        })),
+      },
+    });
+    const [layout, setLayout] = createSignal(row(3));
+    const [ids, setIds] = createSignal([1n, 2n, 3n]);
+    let move!: (value: string, target: string, from?: string) => void;
+    let refs: Readonly<Record<string, string>> = {};
+    let assignments: Readonly<Record<string, string | null>> = {};
+    dispose = render(
+      () => (
+        <LayoutContainer
+          layout={layout()}
+          restoreKey={ids().join(",")}
+          storedAssignments={Object.fromEntries(
+            ids().map((id, i) => [i, terminalWorkspaceRef("dev", id)]),
+          )}
+          onLayoutChange={(next) => next && setLayout(next)}
+          connectionId="dev"
+          palette={PALETTES[0]}
+          fontFamily="monospace"
+          fontSize={14}
+          focusedSessionId={null}
+          lruSessionIds={[]}
+          onFocusSession={() => {}}
+          onMoveToPane={(fn) => {
+            move = fn;
+          }}
+          onAssignmentsChange={(next) => {
+            assignments = next.assignments;
+          }}
+          onUnresolvedAssignmentsChange={(next) => {
+            refs = next;
+          }}
+        />
+      ),
+      document.body,
+    );
+    await Promise.resolve();
+    // Drag terminal 2 from pane 1. A peer parks terminal 1 before the drop.
+    expect(assignments["1"]).toBe("terminal:2");
+    setLayout(row(2));
+    setIds([2n, 3n]);
+    await Promise.resolve();
+    expect(assignments).toEqual({ "0": "terminal:2", "1": "terminal:3" });
+
+    move("terminal:2", "1", source === "stale" ? "1" : undefined);
+    await Promise.resolve();
+    expect(assignments).toEqual({ "0": "terminal:3", "1": "terminal:2" });
+    expect(refs).toEqual({
+      "0": terminalWorkspaceRef("dev", 3n),
+      "1": terminalWorkspaceRef("dev", 2n),
+    });
+    expect(layout().root).toMatchObject({
+      direction: source === "stale" ? "tabs" : "horizontal",
+    });
+  },
+);

@@ -29,6 +29,8 @@ const state = vi.hoisted(() => {
     layoutProps: null as {
       layout: WorkspaceLayout;
       onAssignmentsResolved: (resolved: boolean) => void;
+      onCreateInPane: (id: string) => void;
+      onReserveTerminalPane: (reserve: () => Promise<null>) => void;
       onLayoutChange: (
         layout: WorkspaceLayout,
         options?: { debounceHistory?: boolean },
@@ -262,6 +264,29 @@ it("publishes the latest resize while edits keep arriving", async () => {
     {
       workspace: { layout: resize(6) },
     },
+    record.workspace.layout,
+  );
+});
+
+it("saves a pending resize before reserving an incomplete terminal split", async () => {
+  const { resize, record, patch } = mountSplit(false);
+  await vi.advanceTimersByTimeAsync(100);
+  patch.mockClear();
+  const props = state.layoutProps!;
+  props.onLayoutChange(resize(2), { debounceHistory: true });
+  await vi.advanceTimersByTimeAsync(10);
+  expect(patch).not.toHaveBeenCalled();
+
+  props.onReserveTerminalPane(async () => {
+    props.onAssignmentsResolved(false);
+    props.onLayoutChange({ name: "Partial", root: { type: "leaf" } });
+    return new Promise<null>(() => {});
+  });
+  props.onCreateInPane("0");
+  await vi.advanceTimersByTimeAsync(10);
+  window.dispatchEvent(new Event("pagehide"));
+  expect(patch).toHaveBeenCalledExactlyOnceWith(
+    { workspace: { layout: resize(2) } },
     record.workspace.layout,
   );
 });

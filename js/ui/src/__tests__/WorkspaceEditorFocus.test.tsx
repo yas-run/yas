@@ -346,9 +346,7 @@ it("does not autofocus an editor while its layout is hidden", async () => {
   expect(document.querySelector("[data-editor]")).toBe(editor);
 });
 
-it("holds a watched editor split until its tab registration arrives", async () => {
-  const watch = vi.spyOn(state.workspace, "watchKv");
-  const fetchTab = vi.spyOn(state.workspace, "kvFetch").mockResolvedValue(null);
+async function mountWatchedPane(ref: string) {
   const record = createDefaultStoredWorkspaceSession({
     id: "00000000-0000-4000-8000-000000000001",
   });
@@ -356,8 +354,8 @@ it("holds a watched editor split until its tab registration arrives", async () =
     ...record,
     workspace: {
       ...record.workspace,
-      layout: { name: "Terminal", root: { type: "leaf" } },
-      assignments: { "0": terminalWorkspaceRef("dev", 1n) },
+      layout: { name: "Single", root: { type: "leaf" } },
+      assignments: { "0": ref },
     },
   });
   const patch = vi.fn(async () => {});
@@ -381,11 +379,19 @@ it("holds a watched editor split until its tab registration arrives", async () =
   );
   await vi.advanceTimersByTimeAsync(50);
   patch.mockClear();
+  return { current, publish, patch };
+}
 
+it("holds a watched editor split until its tab registration arrives", async () => {
+  const watch = vi.spyOn(state.workspace, "watchKv");
+  const fetchTab = vi.spyOn(state.workspace, "kvFetch").mockResolvedValue(null);
+  const { current, publish, patch } = await mountWatchedPane(
+    terminalWorkspaceRef("dev", 1n),
+  );
   const bare = "editor:/src/example.ts";
   const id = tabId(bare);
   publish({
-    ...record,
+    ...current(),
     workspace: {
       ...current().workspace,
       layout: {
@@ -426,4 +432,43 @@ it("holds a watched editor split until its tab registration arrives", async () =
     document.querySelector('[data-yas-pane-id="1"] [data-editor]'),
   ).toBeTruthy();
   expect(patch).not.toHaveBeenCalled();
+});
+
+it("keeps a focused editor in place when a peer splits and resizes its pane", async () => {
+  const put = vi.spyOn(state.workspace, "kvPut");
+  const ref = tabWorkspaceRef("dev", tabId("editor:/src/example.ts"));
+  const { current, publish, patch } = await mountWatchedPane(ref);
+  put.mockClear();
+  const search = document.querySelector<HTMLInputElement>(
+    "[data-editor-search]",
+  )!;
+  search.focus();
+  expect(document.activeElement).toBe(search);
+  for (const weight of [1, 2]) {
+    publish({
+      ...current(),
+      workspace: {
+        ...current().workspace,
+        layout: {
+          name: "Split",
+          root: {
+            type: "split",
+            direction: "horizontal",
+            children: [
+              { node: { type: "leaf" }, weight },
+              { node: { type: "leaf" }, weight: 1 },
+            ],
+          },
+        },
+        assignments: { "0": terminalWorkspaceRef("dev", 1n), "1": ref },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(
+      document.querySelector('[data-yas-pane-id="1"] [data-editor-search]'),
+    ).toBe(search);
+    expect(document.activeElement).toBe(search);
+    expect(patch).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+  }
 });

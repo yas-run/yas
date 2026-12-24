@@ -362,6 +362,7 @@ export function addFloatingWindowToWorkspace(
   assignments: Readonly<Record<string, string | null>>,
   value: string,
   requestedRect: LayoutRect,
+  reservedPaneIds?: ReadonlySet<string>,
 ): FloatingLayoutMutation | null {
   if (Object.values(assignments).includes(value)) return null;
   const inserted: LayoutLeaf = { type: "leaf" };
@@ -379,9 +380,11 @@ export function addFloatingWindowToWorkspace(
       ],
     };
   } else {
-    const hasTiledContent = Object.values(assignments).some(
-      (assignment) => assignment != null,
-    );
+    // The first floating window may arrive before the tiled base's
+    // catalogue entry or terminal CREATE response.
+    const hasTiledContent =
+      !!reservedPaneIds?.size ||
+      Object.values(assignments).some((assignment) => assignment != null);
     nextRoot = {
       type: "split",
       direction: "workspace",

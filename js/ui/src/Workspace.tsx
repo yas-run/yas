@@ -2363,7 +2363,10 @@ function WorkspaceScreen(props: {
     const resolved = assignmentsResolved() && !pendingActiveTileRef();
     const next: Record<string, string | null | undefined> =
       la?.assignments ?? {};
-    if (!resolved) return;
+    // A watched tree temporarily clears live aliases until LayoutContainer
+    // remaps them. Keep the displayed set so a resize or move doesn't
+    // re-register every surviving tab on the server.
+    if (!resolved || (!la && activeLayout())) return;
     const shown = new Set<string>();
     for (const v of Object.values(next)) {
       if (
@@ -4608,6 +4611,10 @@ function WorkspaceScreen(props: {
     paneId: string,
     placement: "container" | "split" = "container",
   ): Promise<TerminalPaneReservation | null> {
+    // Reserving a pane suspends saves until CREATE completes. Flush the last
+    // complete resize now so a page hide during CREATE cannot discard it.
+    if (workspacePatchTimer !== undefined && pendingResize)
+      flushWorkspacePatch();
     try {
       return (await reserveTerminalPaneFn?.(paneId, placement)) ?? null;
     } catch {
@@ -5212,6 +5219,7 @@ function WorkspaceScreen(props: {
   // Name and activeRemotes are deliberately absent, so concurrent CRUD and
   // remote management are not overwritten by a layout/panel update.
   let workspacePatchTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingResize = false;
   const workspacePatchSequencer = new WorkspaceSessionPatchSequencer();
   let latestWorkspacePatchTarget: WorkspaceSessionBinding | null = null;
   let latestUiWorkspace = untrack(currentStoredWorkspace);
@@ -5304,6 +5312,7 @@ function WorkspaceScreen(props: {
         return;
       }
       if (!resolved) return;
+      pendingResize = resizing;
       workspacePatchTimer = setTimeout(
         flushWorkspacePatch,
         resizing ? WORKSPACE_RESIZE_INTERVAL_MS : 0,
