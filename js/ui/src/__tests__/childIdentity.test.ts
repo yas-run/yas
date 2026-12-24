@@ -94,3 +94,28 @@ it("keeps a floating group's drag on its remaining panes when a peer extracts a 
   expect(after[0].key).not.toBe(before[0].key);
   expect(after[1].key).toBe(before[0].key);
 });
+
+it("keeps pointer capture on the surviving frame when a peer groups or extracts a view", () => {
+  const frame = (node: LayoutNode, x: number) => ({
+    node,
+    weight: 1,
+    rect: { x, y: 10, width: 40, height: 50 },
+  });
+  const a = { type: "leaf" as const };
+  const b = { ...a };
+  const separate = identifyLayoutChildren([], [frame(a, 5), frame(b, 50)]);
+  const grouped = identifyLayoutChildren(separate, [frame(split(b, a), 50)]);
+  expect(grouped[0].key).toBe(separate[1].key);
+
+  const extracted = identifyLayoutChildren(grouped, [
+    frame(a, 5),
+    frame(b, 50),
+  ]);
+  expect(extracted[1].key).toBe(grouped[0].key);
+
+  const tiled = identifyLayoutChildren(grouped, [
+    { node: a, weight: 1 },
+    frame(b, 45),
+  ]);
+  expect(tiled[1].key).toBe(grouped[0].key);
+});

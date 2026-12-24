@@ -1419,6 +1419,16 @@ export class SurfaceStore {
     return this.surfaces;
   }
 
+  /** A close was observed in this catalogue, with no subsequent create. */
+  wasSurfaceDestroyed(surfaceId: SurfaceId): boolean {
+    return this._destroyedSurfaceIds.has(surfaceId);
+  }
+
+  /** A restarted server may reuse any handle from the previous boot. */
+  clearDestroyedSurfaces(): void {
+    this._destroyedSurfaceIds.clear();
+  }
+
   /** Debug info about all known surfaces (encoder, codec, size, decode stats). */
   getDebugStats(): {
     surfaceId: SurfaceId;

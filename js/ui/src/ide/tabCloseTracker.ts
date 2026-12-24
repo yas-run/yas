@@ -1,11 +1,12 @@
 import { createSignal } from "solid-js";
+import { stripConn, tabId, TAB_PREFIX } from "./tabRegistry";
 
 interface ClosingTab {
   operation: number;
   settled: boolean;
 }
 
-/** Hide a closed tab until both its KV deletion and the registry watch agree.
+/** Hide a closed tab until the registry watch confirms its deletion.
  *
  * Removing a pane is synchronous, while the shared tab registry is not. Without
  * this tombstone the registry's old record makes the closed pane appear in the
@@ -63,11 +64,21 @@ export function createTabCloseTracker() {
         return next;
       });
     },
-    reconcile(registered: ReadonlySet<string>): void {
+    reconcile(
+      connectionId: string,
+      keys: ReadonlySet<string>,
+      previousKeys?: ReadonlySet<string>,
+    ): void {
       setClosing((previous) => {
         let next: Map<string, ClosingTab> | undefined;
         for (const [assignment, state] of previous) {
-          if (!state.settled || registered.has(assignment)) continue;
+          const tab = stripConn(assignment);
+          if (tab?.connectionId !== connectionId) continue;
+          const key = TAB_PREFIX + tabId(tab.bare);
+          // A removal can precede the delete reply. A snapshot that has
+          // never seen the tab could still be waiting for its initial put.
+          if (keys.has(key) || (!state.settled && !previousKeys?.has(key)))
+            continue;
           next ??= new Map(previous);
           next.delete(assignment);
         }

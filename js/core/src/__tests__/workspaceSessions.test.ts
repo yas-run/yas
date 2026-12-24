@@ -1308,6 +1308,40 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
+  it.each(["attach", "update"])(
+    "protects a directly verified repair from delayed watch updates after %s",
+    async (operation) => {
+      const backend = new FakeKvBackend();
+      const store = new WorkspaceSessionStore(backend.client());
+      await store.start();
+      const created = await store.create({ id: id(1) });
+      const attachment = await store.attach(created.id);
+      const key = `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`;
+      const original = backend.entries.get(key)!;
+      backend.setRaw(key, encoder.encode("{"));
+      await settle();
+      expect(store.getPresence(created.id)).toBe("quarantined");
+
+      // A peer repairs the record, then restores its original bytes. The
+      // direct read sees the restore before either change reaches the watch.
+      const [watch] = backend.watches;
+      backend.watches.delete(watch);
+      backend.setRaw(key, document({ ...created, name: "Intermediate" }));
+      const { hash, value, mtimeNs } = backend.entries.get(key)!;
+      backend.entries.set(key, { ...original, mtimeNs: mtimeNs + 1n });
+      if (operation === "attach") (await store.attach(created.id)).detach();
+      else await store.rename(created.id, created.name);
+      expect(store.getPresence(created.id)).toBe("available");
+      expect(store.getSnapshot().invalidKeys).toEqual([]);
+
+      watch.mirror.live.set(key, { hash, value, mtimeNs, size: value.length });
+      watch.options.onUpdate?.(watch.mirror);
+      await settle();
+      expect(attachment.getSnapshot()).toEqual(created);
+      expect(store.getPresence(created.id)).toBe("available");
+    },
+  );
+
   it("publishes the new tree when the store rejects a stale pane edit before the watch catches up", async () => {
     const backend = new FakeKvBackend();
     const store = new WorkspaceSessionStore(backend.client());
@@ -1532,6 +1566,39 @@ describe("WorkspaceSessionStore", () => {
         source === "local" ? initial : { layout: initial.layout },
       );
       expect(updated.workspace).toMatchObject(second);
+    },
+  );
+
+  it.each(["local", "peer"])(
+    "keeps a replacement frame when the %s client drags its old occupant and tiles another window",
+    async (source) => {
+      const backend = new FakeKvBackend();
+      const store = new WorkspaceSessionStore(backend.client());
+      await store.start();
+      const initial = workspace(frames(10, 30, 50));
+      initial.assignments = {
+        "0": "terminal:dev:1",
+        "1": "terminal:dev:2",
+        "2": "terminal:dev:3",
+      };
+      const created = await store.create({ id: id(1), workspace: initial });
+      const tiled = { layout: frames(null, 35, 55) };
+      const replacement = {
+        layout: frames(10, 30, 70),
+        assignments: { ...initial.assignments, "2": "terminal:dev:4" },
+      };
+      await store.update(created.id, {
+        workspace: source === "local" ? replacement : tiled,
+      });
+      const updated = await store.update(
+        created.id,
+        { workspace: source === "local" ? tiled : replacement },
+        initial,
+      );
+      expect(updated.workspace).toMatchObject({
+        layout: frames(null, 35, 70),
+        assignments: replacement.assignments,
+      });
     },
   );
 

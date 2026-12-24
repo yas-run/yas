@@ -355,7 +355,8 @@ export function LayoutContainer(props: {
   const liveSessionIds = createMemo(() =>
     liveSessions().map((session) => session.id),
   );
-  const [surfaceTitleRevision, setSurfaceTitleRevision] = createSignal(0);
+  const [surfaceCatalogueRevision, setSurfaceCatalogueRevision] =
+    createSignal(0);
   createEffect(
     () => workspaceState().connections,
     (connections) => {
@@ -365,7 +366,7 @@ export function LayoutContainer(props: {
         if (connection) {
           releases.push(
             connection.surfaceStore.onChange(() =>
-              setSurfaceTitleRevision((revision) => revision + 1),
+              setSurfaceCatalogueRevision((revision) => revision + 1),
             ),
           );
         }
@@ -380,7 +381,7 @@ export function LayoutContainer(props: {
     }
     const parsed = parseSurfaceAssignment(assignment);
     if (parsed) {
-      surfaceTitleRevision();
+      surfaceCatalogueRevision();
       const surface = workspace
         .getConnection(parsed.connectionId)
         ?.surfaceStore.getSurfaces()
@@ -947,20 +948,29 @@ export function LayoutContainer(props: {
         );
       });
     }
-    rememberDefaults(untrack(root), "");
+    const previousRoot = untrack(root);
+    rememberDefaults(previousRoot, "");
     setRecentPaneIds([...history].flatMap((id) => paths.get(id) ?? []));
     setRaiseOrder((order) => {
       if (!order.length) return order;
-      // A frame containing tabs is raised as a unit. Follow its first
-      // surviving leaf to the new frame index.
-      const frames = new Map<string, string>();
-      for (const [from, to] of paths) {
-        const oldFrame = from.split(".")[0];
-        if (frames.has(oldFrame)) continue;
-        const frame = floatingFrameIndex(nextRoot, to);
-        if (frame !== null) frames.set(oldFrame, String(frame));
-      }
-      return [...new Set(order.flatMap((id) => frames.get(id) ?? []))];
+      // A peer can move a tab between two surviving frames. Keep stacking
+      // order on the same frame owners as pointer capture.
+      if (
+        previousRoot.type !== "split" ||
+        previousRoot.direction !== "workspace" ||
+        nextRoot.type !== "split" ||
+        nextRoot.direction !== "workspace"
+      )
+        return [];
+      const before = identifyLayoutChildren([], previousRoot.children);
+      const after = identifyLayoutChildren(before, nextRoot.children);
+      const positions = new Map<object, string>();
+      after.forEach(({ key, child }, index) => {
+        if (child.rect) positions.set(key, String(index));
+      });
+      return order.flatMap(
+        (id) => positions.get(before[Number(id)]?.key) ?? [],
+      );
     });
   }
 
@@ -1112,10 +1122,20 @@ export function LayoutContainer(props: {
       const ref = pendingRefs[id];
       if (!ref || previous.assignments[id] != null) continue;
       const parsed = parseWorkspaceRef(ref);
-      // A watch can trail both the creation and close of a terminal.
-      // Only a known close without a live replacement ends the wait.
-      const closed =
-        parsed?.kind === "terminal" && sessionMaps().closedRefs.has(ref);
+      // The layout can trail both creation and close. A surface can even
+      // come and go between renders without ever getting a live alias.
+      let closed = false;
+      if (parsed?.kind === "terminal")
+        closed = sessionMaps().closedRefs.has(ref);
+      if (parsed?.kind === "surface") {
+        surfaceCatalogueRevision();
+        closed =
+          workspace
+            .getConnection(parsed.connectionId)
+            ?.surfaceStore.wasSurfaceDestroyed(
+              surfaceIdForWorkspaceRef(parsed),
+            ) ?? false;
+      }
       if (
         (awaitingCatalogue.has(ref) && !closed) ||
         !parsed ||

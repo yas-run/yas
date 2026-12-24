@@ -2158,12 +2158,18 @@ function WorkspaceScreen(props: {
   function recordLocalTab(assignment: string, registered: boolean) {
     const tab = stripConn(assignment);
     if (!tab) return;
+    const key = TAB_PREFIX + tabId(tab.bare);
+    const known = untrack(() =>
+      openTabs.lastKnownRegistration(tab.connectionId, key),
+    );
+    // A point read can finish after a peer already closed the tab.
+    if (registered && known === false) return;
     closingTabs.reopen(assignment);
     const entry = {
       assignment,
       connectionId: tab.connectionId,
-      key: TAB_PREFIX + tabId(tab.bare),
-      registered,
+      key,
+      registered: known ?? registered,
     };
     setLocalTabs((prev) =>
       [entry, ...prev.filter((a) => a.assignment !== assignment)].slice(
@@ -2191,23 +2197,27 @@ function WorkspaceScreen(props: {
   }
   // The host-wide open-tab list, mirrored from every connected server's `tabs/`
   // prefix (docs/design/kv.md, ./ide/openTabs.ts).
-  const openTabs = createOpenTabs(workspace, () => wsState().connections);
-  // A point read can restore a tab before the first full watch snapshot,
-  // or finish after a peer already closed it. Check on either update. Keep
-  // local opens until the watch has actually seen their registration.
-  createTrackedEffect(() => {
-    let changed = false;
-    const retained = localTabs().flatMap((tab) => {
-      const registered = openTabs.lastKnownRegistration(
-        tab.connectionId,
-        tab.key,
-      );
-      if (registered == null || registered === tab.registered) return [tab];
-      changed = true;
-      return registered ? [{ ...tab, registered }] : [];
-    });
-    if (changed) setLocalTabs(retained);
-  });
+  // Apply every complete snapshot in order. A register and a delete (or
+  // a delete and a reopen) can both arrive before the next Solid render.
+  const openTabs = createOpenTabs(
+    workspace,
+    () => wsState().connections,
+    (connectionId, keys, previousKeys) => {
+      closingTabs.reconcile(connectionId, keys, previousKeys);
+      setLocalTabs((previous) => {
+        let changed = false;
+        const retained = previous.flatMap((tab) => {
+          if (tab.connectionId !== connectionId) return [tab];
+          const registered = keys.has(tab.key);
+          // Keep local opens until the watch sees their registration.
+          if (registered === tab.registered) return [tab];
+          changed = true;
+          return registered ? [{ ...tab, registered }] : [];
+        });
+        return changed ? retained : previous;
+      });
+    },
+  );
 
   // A watch replaces pane paths before LayoutContainer publishes the new
   // live aliases. During that handoff, use the incoming stable references
@@ -2259,12 +2269,6 @@ function WorkspaceScreen(props: {
     for (const tab of localTabs()) take(tab.assignment);
     return out;
   });
-  createEffect(
-    () => new Set(openTabs.forDock().map((tab) => tab.assignment)),
-    (assignments) => {
-      closingTabs.reconcile(assignments);
-    },
-  );
   /**
    * Everything open, in the order Ctrl+B [ / ] walks it: terminals, then
    * surfaces, then tabs — the dock's own top-to-bottom order, so the chord
@@ -5396,6 +5400,13 @@ function WorkspaceScreen(props: {
         placements?.before,
       );
       if (!next) return;
+      // A watch can update the snapshot under a running resize timer. Keep
+      // its deadline unless a local edit also arrived in this turn.
+      if (
+        workspacePatchTimer !== undefined &&
+        !workspaceSessionPatch(latestUiWorkspace, current)
+      )
+        latestUiWorkspace = next;
       placements?.reapply(next);
       // Use the same baseline as the merge, so undoing an automatic
       // placement cannot make an earlier boot's frame look newly parked.
@@ -5426,17 +5437,19 @@ function WorkspaceScreen(props: {
       };
     },
     ({ binding, previous, resolved, next, layout }) => {
-      // Frequent terminal and surface updates must never postpone an edit.
+      // A watch can briefly suspend writes while live aliases are remapped.
+      // Keep the timer running through that handoff, but only flush a
+      // resolved snapshot. Ordinary catalogue updates also keep the deadline.
+      const wasReady = latestWorkspacePatchTarget === binding;
+      latestWorkspacePatchTarget =
+        binding && resolved && !previous ? binding : null;
       if (
         binding &&
         !previous &&
-        resolved &&
-        latestWorkspacePatchTarget === binding &&
+        (workspacePatchTimer !== undefined || (resolved && wasReady)) &&
         !workspaceSessionPatch(latestUiWorkspace, next)
       )
         return;
-      latestWorkspacePatchTarget =
-        binding && resolved && !previous ? binding : null;
       latestUiWorkspace = next;
       const resizing = layout === resizingLayout;
       resizingLayout = null;

@@ -1126,3 +1126,44 @@ it("does not reopen a just-closed tab when cycling before the watch echoes the d
     document.querySelector("[data-yas-pane-id] [data-terminal]"),
   ).toBeTruthy();
 });
+
+it("drops a parked local tab when its registration and a peer close arrive together", async () => {
+  const watch = vi.spyOn(state.workspace, "watchKv");
+  await mountWatchedPane(terminalWorkspaceRef("dev", 1n));
+  const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+  tabs.onUpdate!({ snapshotDone: true, live: new Map() });
+  flush();
+  const bare = "editor:/src/example.ts";
+  const selector = '[data-yas-preview-assignment="editor:dev:/src/example.ts"]';
+  dropBesideFirstPane("editor:dev:/src/example.ts", "left");
+  await vi.advanceTimersByTimeAsync(50);
+  key("b", true);
+  key("q");
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector(selector)).toBeTruthy();
+
+  const live = tabSnapshot(bare);
+  tabs.onUpdate!({ snapshotDone: true, live });
+  live.clear();
+  tabs.onUpdate!({ snapshotDone: true, live });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector(selector)).toBeNull();
+});
+
+it("shows a tab reopened by a peer in the same turn as a local delete echo", async () => {
+  const watch = vi.spyOn(state.workspace, "watchKv");
+  const bare = "editor:/src/example.ts";
+  await mountWatchedPane(tabWorkspaceRef("dev", tabId(bare)));
+  const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+  tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot(bare) });
+  flush();
+  key("b", true);
+  key("x");
+  await vi.advanceTimersByTimeAsync(50);
+  const selector = '[data-yas-preview-assignment="editor:dev:/src/example.ts"]';
+  expect(document.querySelector(selector)).toBeNull();
+  tabs.onUpdate!({ snapshotDone: true, live: new Map() });
+  tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot(bare) });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector(selector)).toBeTruthy();
+});

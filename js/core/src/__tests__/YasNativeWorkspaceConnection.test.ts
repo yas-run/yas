@@ -202,7 +202,11 @@ function surfaceTestConnection(openView: ReturnType<typeof vi.fn>) {
         { promise: Promise<void>; cancelled: boolean }
       >;
       surfaceViews: Map<bigint, unknown>;
-      applySurfaceCatalog(records: readonly unknown[]): void;
+      applySurfaceCatalog(
+        records: readonly unknown[],
+        revision?: bigint,
+        boot?: bigint,
+      ): void;
       onSessionInvalidation(event: { family?: number; error: Error }): void;
     },
   };
@@ -329,6 +333,29 @@ describe("YasNativeWorkspaceConnection", () => {
       await initializing;
     },
   );
+
+  it("only carries surface closes across snapshots of the same server boot", () => {
+    const { connection, lifecycle } = surfaceTestConnection(vi.fn());
+    const store = new SurfaceStore();
+    const records = new Map();
+    Object.assign(connection, {
+      surfaceRecords: records,
+      surfaceStore: store,
+      closeSurfaceView: vi.fn(),
+    });
+    lifecycle.applySurfaceCatalog([], undefined, 1n);
+    records.set(1n, { surfaceHandle: 1n });
+    lifecycle.applySurfaceCatalog([], undefined, 1n);
+    lifecycle.applySurfaceCatalog([], undefined, 1n);
+    expect(store.wasSurfaceDestroyed(1n)).toBe(true);
+    // The old catalogue remains visible until the first complete snapshot.
+    // Its removals don't describe a close on the restarted server.
+    records.set(2n, { surfaceHandle: 2n });
+    lifecycle.applySurfaceCatalog([], undefined, 2n);
+    expect(store.wasSurfaceDestroyed(1n)).toBe(false);
+    expect(store.wasSurfaceDestroyed(2n)).toBe(false);
+    store.destroy();
+  });
 
   it.each([undefined, YAS_FAMILY_SURFACE])(
     "reopens an unchanged mounted window after invalidation of %s",

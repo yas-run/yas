@@ -308,23 +308,36 @@ it("does not drain a partial layout on detach during restoration", async () => {
   expect(patch).not.toHaveBeenCalled();
 });
 
-it("publishes the latest resize while edits keep arriving", async () => {
-  const { resize, record, patch } = mountSplit(false);
-  await vi.advanceTimersByTimeAsync(300);
-  patch.mockClear();
-  for (const weight of [2, 3, 4, 5, 6]) {
-    state.layoutProps!.onLayoutChange(resize(weight), {
-      debounceHistory: true,
-    });
-    await vi.advanceTimersByTimeAsync(10);
-  }
-  expect(patch).toHaveBeenCalledExactlyOnceWith(
-    {
-      workspace: { layout: resize(6) },
-    },
-    { layout: record.workspace.layout },
-  );
-});
+it.each([true, false])(
+  "publishes the latest resize at 50 ms (peer updates %s)",
+  async (peerUpdates) => {
+    const { resize, record, patch, publish } = mountSplit(false);
+    await vi.advanceTimersByTimeAsync(300);
+    patch.mockClear();
+    for (const weight of [2, 3, 4, 5, 6]) {
+      state.layoutProps!.onLayoutChange(resize(weight), {
+        debounceHistory: true,
+      });
+      await vi.advanceTimersByTimeAsync(5);
+      if (peerUpdates) {
+        publish({
+          ...record,
+          workspace: {
+            ...record.workspace,
+            parkedPlacements: { [`terminal:dev:${weight}`]: { mode: "tiled" } },
+          },
+        });
+      }
+      await vi.advanceTimersByTimeAsync(5);
+    }
+    expect(patch).toHaveBeenCalledExactlyOnceWith(
+      {
+        workspace: { layout: resize(6) },
+      },
+      { layout: record.workspace.layout },
+    );
+  },
+);
 
 it.each([true, false])(
   "saves a pending edit before reserving an incomplete terminal split (resize %s)",

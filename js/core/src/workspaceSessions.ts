@@ -693,6 +693,9 @@ function rebaseLayoutNode(
       const placed = placement?.children[i];
       const movedFrame =
         origin == null ? moved?.get(i)?.children[i] : undefined;
+      // A switch to tiling can include a drag of another window. If its
+      // slot stayed floating, use the frame from the winning occupant.
+      if (movedFrame?.rect && placed?.rect) return movedFrame;
       const frame =
         placed && (layer || !sameLayoutRect(before.rect, placed.rect))
           ? placed
@@ -1437,12 +1440,7 @@ export class WorkspaceSessionStore {
         if (sameRecord(current.record, next)) {
           // A stale pane edit can become a no-op against a newer tree. Publish
           // that fetched tree to attachments even though there is no local put.
-          const previous = this.entries.get(id);
-          if (!workspaceSessionHashesEqual(previous?.hash, current.hash)) {
-            this.assertInstallCapacity(id, current.byteLength);
-            this.installLocal(current, previous?.hash ?? null);
-          }
-          return current.record;
+          return this.installFetched(current).record;
         }
         try {
           const bytes = encodeDocument(next);
@@ -1499,36 +1497,18 @@ export class WorkspaceSessionStore {
       const previous = this.entries.get(id) ?? null;
       const key = workspaceSessionKey(id);
       let indexed: IndexedSession | null;
-      let usingLastGood = false;
       try {
-        indexed = await this.fetchIndexed(kv, id);
+        const fetched = await this.fetchIndexed(kv, id);
+        indexed = fetched && this.installFetched(fetched);
       } catch (error) {
         if (!(error instanceof WorkspaceSessionValidationError)) throw error;
         this.quarantineLocal(key, error.message);
         if (!previous) throw error;
         indexed = previous;
-        usingLastGood = true;
       }
       if (!indexed) {
         this.removeLocal(id);
         throw new WorkspaceSessionNotFoundError(id);
-      }
-      if (
-        !usingLastGood &&
-        !workspaceSessionHashesEqual(previous?.hash, indexed.hash)
-      ) {
-        try {
-          this.assertInstallCapacity(id, indexed.byteLength);
-          this.installLocal(indexed, previous?.hash ?? null);
-        } catch (error) {
-          if (!(error instanceof WorkspaceSessionValidationError)) throw error;
-          this.quarantineLocal(key, error.message);
-          if (!previous) throw error;
-          indexed = previous;
-        }
-      } else if (!usingLastGood) {
-        this.clearLocalQuarantine(key);
-        indexed = previous ?? indexed;
       }
       const attachment = new WorkspaceSessionAttachment(this, indexed.record);
       let handles = this.attachments.get(id);
@@ -1973,6 +1953,24 @@ export class WorkspaceSessionStore {
     );
   }
 
+  private installFetched(indexed: IndexedSession): IndexedSession {
+    const id = indexed.record.id;
+    const previous = this.entries.get(id);
+    if (
+      previous?.byteLength === indexed.byteLength &&
+      workspaceSessionHashesEqual(previous.hash, indexed.hash)
+    ) {
+      // A byte-for-byte repair matches the last good record, but the
+      // mirror can still deliver intermediate edits before the repair.
+      if (!this.invalidRecords.has(workspaceSessionKey(id))) return previous;
+      indexed = previous;
+    } else {
+      this.assertInstallCapacity(id, indexed.byteLength);
+    }
+    this.installLocal(indexed, previous?.hash ?? null);
+    return indexed;
+  }
+
   private installLocal(
     indexed: IndexedSession,
     previousHash: WorkspaceSessionHash | null,
@@ -1981,10 +1979,15 @@ export class WorkspaceSessionStore {
     this.verifyOnReturn.delete(id);
     // A CAS retry can write on top of a peer edit the watch hasn't seen.
     // Remember the version still in the mirror across consecutive writes.
-    const mirrored = this.watch?.mirror.live.get(workspaceSessionKey(id));
+    const key = workspaceSessionKey(id);
+    const mirrored = this.watch?.mirror.live.get(key);
     if (
       mirrored &&
-      (workspaceSessionHashesEqual(this.entries.get(id)?.hash, mirrored.hash) ||
+      (this.invalidRecords.has(key) ||
+        workspaceSessionHashesEqual(
+          this.entries.get(id)?.hash,
+          mirrored.hash,
+        ) ||
         workspaceSessionHashesEqual(
           this.pending.get(id)?.previousHash,
           mirrored.hash,
@@ -1995,7 +1998,7 @@ export class WorkspaceSessionStore {
     const next = new Map(this.entries);
     next.set(id, indexed);
     const invalid = new Map(this.invalidRecords);
-    invalid.delete(workspaceSessionKey(id));
+    invalid.delete(key);
     this.commitCatalog(next, invalid);
     this.updateReadyQuarantineError();
   }
@@ -2080,14 +2083,6 @@ export class WorkspaceSessionStore {
   private quarantineLocal(key: string, message: string): void {
     const invalidNext = new Map(this.invalidRecords);
     quarantine(invalidNext, key, message);
-    this.commitCatalog(new Map(this.entries), invalidNext);
-    this.updateReadyQuarantineError();
-  }
-
-  private clearLocalQuarantine(key: string): void {
-    if (!this.invalidRecords.has(key)) return;
-    const invalidNext = new Map(this.invalidRecords);
-    invalidNext.delete(key);
     this.commitCatalog(new Map(this.entries), invalidNext);
     this.updateReadyQuarantineError();
   }

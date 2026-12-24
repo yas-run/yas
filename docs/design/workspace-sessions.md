@@ -120,7 +120,9 @@ a missing watch entry against the server before dropping that subscription,
 even when the warning list is full. It also checks for pending writes
 before restoring the snapshot. `getPresence(id)` distinguishes quarantine
 from deletion. The same attachment receives the repaired record or a
-subsequent deletion.
+subsequent deletion. When an attach or update reads a repaired record directly,
+the store checks late watch updates against the server even if the repair
+restored the exact contents of the last good record.
 
 ## Concurrency
 
@@ -156,13 +158,18 @@ The store checks this on every CAS attempt so unrelated edits such as
 panel toggles can still commit. Resizes of separate splits and moves of
 different floating frames merge independently. If a floating window is
 replaced in its slot, a pending drag of the old window leaves the new
-window in place. Tiling a floating window preserves concurrent moves of
-frames that kept their paths. Switching between floating and tiled modes
-also preserves independent resizes within a split that kept its panes.
+window in place, even when the same save tiles another window. Tiling a
+floating window preserves concurrent moves of frames that kept their paths.
+Switching between floating and tiled modes also preserves independent
+resizes within a split that kept its panes.
 When two clients tile different windows, both the frame positions and
 their assignments must match to confirm a move. If both clients shift a
 window into the same slot, the browser compares subsequent drags with
 that window's original position.
+
+When a peer moves a tab between floating frames, the browser keeps pointer
+capture and stacking order with the frame that retained the most panes.
+For a tie, it prefers matching bounds, then the same floating or tiled mode.
 
 In a single row or column, two divider drags merge when they affect
 separate pairs of panes. If the pairs overlap, the local drag wins on
@@ -214,6 +221,9 @@ Cycling skips tabs that are waiting for confirmation of a local close.
 Opening a reserved tab locally fills its existing pane. A peer closing the
 tab removes its fallback dock entry once a complete registry snapshot shows
 the tab is gone, even if a pending lookup returns the old entry later.
+The dock processes each complete registry update in order, so a close and
+reopen between browser renders leave the tab visible.
+
 For each compositor boot, a peer's placement or parking decision takes
 precedence over an automatic placement that the browser has yet to publish,
 including one queued behind an earlier save. An acknowledgement of that
@@ -221,7 +231,8 @@ earlier save leaves the new window queued. If the user has since selected
 another pane, reapplying the automatic placement preserves that selection.
 
 Discrete edits publish after the current UI turn. During a resize, the
-browser sends the latest geometry at most once per 50 ms. Initial hydration
+browser sends the latest geometry at most once per 50 ms. Peer updates
+preserve the resize deadline while panes are remapped. Initial hydration
 and terminal creation hold back incomplete layouts until their pane
 assignments are ready. Tiled and floating command panes reserve their
 destinations while launching. A URL command opens in its reserved pane
@@ -230,7 +241,10 @@ remaining layout can be saved immediately. If the peer has already placed
 the new terminal, focus follows it as the unused reservation collapses.
 If a browser has already seen a terminal close on the current server boot,
 a delayed layout update releases that pane without relaunching the command.
-A new boot can reuse the same terminal handle.
+A new boot can reuse the same terminal handle. A surface that closes before
+its pane resolves also releases the pane, even when the layout update
+arrives after the close. A new surface using that handle or a server
+restart clears the close record.
 
 Dragging a view into another pane or onto the dock follows that view when
 a peer moves it during the drag. If the peer parks the dragged view, a

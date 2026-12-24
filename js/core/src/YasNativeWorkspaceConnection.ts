@@ -509,6 +509,7 @@ export class YasNativeWorkspaceConnection {
   >();
   /** Latest Surface catalogue snapshot applied to SurfaceStore. */
   private surfaceCatalogRevision = 0n;
+  private surfaceCatalogBoot?: bigint;
   /** Successful RESIZE results waiting for the matching catalogue snapshot.
    * The canvas must not fall back to catalogue geometry before that snapshot:
    * it may still describe an older, smaller pane transition. */
@@ -2857,9 +2858,12 @@ export class YasNativeWorkspaceConnection {
       // one, so no acknowledgement may compare against the previous epoch.
       this.surfaceCatalogRevision = 0n;
       this.pendingSurfaceResizeApplied = [];
+      const boot = this.session.hello
+        ? bootIdAsBigInt(this.session.hello.bootId)
+        : undefined;
       this.removeSurfaceCatalog = surface.catalog.subscribe((catalog) => {
         if (catalog.revision !== 0n)
-          this.applySurfaceCatalog(catalog.surfaces, catalog.revision);
+          this.applySurfaceCatalog(catalog.surfaces, catalog.revision, boot);
       });
       this.removeSurfaceRemoteInput?.();
       this.removeSurfaceRemoteInput = surface.onRemoteInput((event) => {
@@ -3019,6 +3023,7 @@ export class YasNativeWorkspaceConnection {
   private applySurfaceCatalog(
     records: readonly YasSurfaceRecord[],
     catalogRevision?: bigint,
+    boot?: bigint,
   ): void {
     const live = new Set(records.map((record) => record.surfaceHandle));
     for (const handle of this.surfaceRecords.keys()) {
@@ -3028,6 +3033,12 @@ export class YasNativeWorkspaceConnection {
       if (this.focusedSurfaceId === handle) this.focusedSurfaceId = null;
       this.surfaceStore.handleSurfaceDestroyed(handle);
       void this.closeSurfaceView(handle);
+    }
+    // Removals from the previous boot's last snapshot are not evidence
+    // that the new compositor has already closed those handles.
+    if (boot !== this.surfaceCatalogBoot) {
+      this.surfaceCatalogBoot = boot;
+      this.surfaceStore.clearDestroyedSurfaces();
     }
     for (const record of records) {
       const previous = this.surfaceRecords.get(record.surfaceHandle);

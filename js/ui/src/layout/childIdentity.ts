@@ -1,4 +1,8 @@
-import { enumeratePanes, sameLayoutTree } from "@yas-run/core/layout";
+import {
+  enumeratePanes,
+  sameLayoutRect,
+  sameLayoutTree,
+} from "@yas-run/core/layout";
 import type {
   LayoutChild,
   LayoutLeaf,
@@ -139,9 +143,22 @@ export function identifyLayoutChildren(
         const index = destinations.get(leaf);
         if (index != null) counts.set(index, (counts.get(index) ?? 0) + 1);
       }
-      return Array.from(counts, ([index, count]) => ({ owner, count, index }));
+      return Array.from(counts, ([index, count]) => {
+        // With equal overlap, a tab that joined or left a floating group
+        // should not steal the remaining frame's drag. Its bounds, then its
+        // floating or tiled placement, distinguish it from the moved tab.
+        const from = owner.child.rect;
+        const to = children[index].rect;
+        const placement = sameLayoutRect(from, to)
+          ? 2
+          : Number(!!from === !!to);
+        return { owner, count, index, placement };
+      });
     });
-    candidates.sort((a, b) => b.count - a.count || a.index - b.index);
+    candidates.sort(
+      (a, b) =>
+        b.count - a.count || b.placement - a.placement || a.index - b.index,
+    );
     for (const { owner, index } of candidates) {
       if (!matches[index] && available.delete(owner)) matches[index] = owner;
     }

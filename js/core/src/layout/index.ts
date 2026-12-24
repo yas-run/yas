@@ -2,6 +2,7 @@ export {
   leafCount,
   validateLayoutNode,
   validateWorkspaceLayout,
+  sameLayoutRect,
   sameLayoutTree,
   LAYOUT_MAX_DEPTH,
   LAYOUT_MAX_PANES,

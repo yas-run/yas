@@ -79,6 +79,11 @@ interface Watch {
 export function createOpenTabs(
   workspace: YasWorkspace,
   connections: () => readonly ConnectionInfo[],
+  onSnapshot?: (
+    connectionId: string,
+    keys: ReadonlySet<string>,
+    previousKeys?: ReadonlySet<string>,
+  ) => void,
 ) {
   // KvMirror.live is a plain Map mutated outside Solid's graph, so the memo
   // below is driven by this counter rather than by the map itself.
@@ -103,7 +108,9 @@ export function createOpenTabs(
         attempts = 0;
         // Capture the last complete state here. The native mirror is mutated
         // in place and may reset after a deletion before Solid renders.
+        const previousKeys = watch.snapshot?.keys;
         watch.snapshot = readTabs(id as ConnectionId, mirror);
+        onSnapshot?.(id, watch.snapshot.keys, previousKeys);
       }
       bump();
     };

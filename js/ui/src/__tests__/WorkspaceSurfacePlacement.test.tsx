@@ -89,6 +89,7 @@ function mount(bootGeneration: bigint | null = 1n) {
   );
   return {
     select,
+    destroy: (id: bigint) => surfaceStore.handleSurfaceDestroyed(id),
     boot: (generation: bigint) => {
       surfaceStore.reset();
       bootGeneration = generation;
@@ -294,7 +295,7 @@ async function mountSurfacePair(
   soloedPaneId: string | null = null,
   parked?: bigint,
 ) {
-  const { select, arrive, boot } = mount();
+  const { select, arrive, boot, destroy } = mount();
   arrive(7n);
   arrive(9n);
   if (parked) arrive(parked);
@@ -341,7 +342,7 @@ async function mountSurfacePair(
     });
     flush();
   }
-  return { boot, arrive, current, publish, swap, session };
+  return { boot, arrive, destroy, current, publish, swap, session };
 }
 
 it.each(["watch", "catalogue"])(
@@ -839,5 +840,61 @@ it.each([9n, 11n])(
     await vi.advanceTimersByTimeAsync(100);
     expect(windowIds("[data-yas-pane-focused]")).toEqual([focus]);
     expect(windowIds("[data-yas-pane-id]")).toEqual([9n, 7n, 11n, 13n]);
+  },
+);
+
+it("samples a resize during peer assignment changes", async () => {
+  const { session, swap } = await mountSurfacePair();
+  handlePrefixKey(new KeyboardEvent("keydown", { key: "b", ctrlKey: true }));
+  handlePrefixKey(
+    new KeyboardEvent("keydown", { key: "ArrowRight", altKey: true }),
+  );
+  await vi.advanceTimersByTimeAsync(10);
+  expect(session.patch).not.toHaveBeenCalled();
+  swap();
+  await vi.advanceTimersByTimeAsync(39);
+  expect(session.patch).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(session.patch).toHaveBeenCalledOnce();
+  expect(
+    vi.mocked(session.patch).mock.calls[0][0].workspace,
+  ).not.toHaveProperty("assignments");
+});
+
+it.each(["before", "after"])(
+  "releases the reserved pane when a surface closes %s the layout update",
+  async (timing) => {
+    const { current, publish, session, arrive, destroy } =
+      await mountSurfacePair();
+    // A short-lived window can disappear between two Solid renders.
+    const close = () => {
+      arrive(11n);
+      destroy(11n);
+      flush();
+    };
+    if (timing === "before") close();
+    publish({
+      ...current(),
+      workspace: {
+        ...current().workspace,
+        parkedPlacements: {},
+        assignments: {
+          "0": surfaceWorkspaceRef("dev", 7n),
+          "1": surfaceWorkspaceRef("dev", 11n),
+        },
+      },
+    });
+    flush();
+    if (timing === "after") {
+      expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(2);
+      close();
+    }
+    await vi.advanceTimersByTimeAsync(100);
+    expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(1);
+    expect(windowIds("[data-yas-pane-id]")).toEqual([7n]);
+    expect(session.patch).toHaveBeenCalledOnce();
+    expect(
+      vi.mocked(session.patch).mock.calls[0][0].workspace?.assignments,
+    ).toEqual({ "0": surfaceWorkspaceRef("dev", 7n) });
   },
 );

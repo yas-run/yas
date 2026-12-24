@@ -1067,3 +1067,56 @@ it("focuses the clicked pane inside a watched split floating frame", () => {
   flush();
   expect(selected.hasAttribute("data-yas-pane-focused")).toBe(true);
 });
+
+it.each(["group", "extract"])(
+  "keeps a floating group's stacking order when a peer moves a view to an earlier frame (%s)",
+  (edit) => {
+    const mounted = mountLayout(false);
+    for (const id of [1n, 2n, 3n]) mounted.arrive(id);
+    const a = surfaceWorkspaceRef("dev", 1n);
+    const b = surfaceWorkspaceRef("dev", 2n);
+    const c = surfaceWorkspaceRef("dev", 3n);
+    function layout(tabs: number | null, frames = [0, 1]): WorkspaceLayout {
+      const leaf = () => ({ node: { type: "leaf" as const }, weight: 1 });
+      return {
+        name: "Floating tabs",
+        root: {
+          type: "split",
+          direction: "workspace",
+          children: frames.map((i) => ({
+            weight: 1,
+            rect: { x: 10 + i * 10, y: 10, width: 40, height: 50 },
+            node:
+              i === tabs
+                ? {
+                    type: "split",
+                    direction: "tabs",
+                    children: [leaf(), leaf()],
+                  }
+                : leaf().node,
+          })),
+        },
+      };
+    }
+    const grouping = edit === "group";
+    mounted.restore(
+      grouping ? { "0": a, "1.0": b, "1.1": c } : { "0.0": b, "0.1": c },
+      layout(1, grouping ? [0, 1] : [1]),
+    );
+    const frame = (i: number) =>
+      document.querySelector<HTMLElement>(
+        `[data-yas-floating-frame-index="${i}"]`,
+      )!;
+    const raised = frame(grouping ? 1 : 0);
+    raised.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    flush();
+    if (grouping) {
+      mounted.open(surfaceAssignment("dev", 1n), "0");
+      flush();
+      mounted.restore({ "0.0": a, "0.1": b, "1": c }, layout(0));
+    } else mounted.restore({ "0": b, "1": c }, layout(null));
+    expect(frame(1).style.zIndex).toBe("1");
+    expect(frame(0).style.zIndex).toBe("1000");
+    expect(frame(1)).toBe(raised);
+  },
+);
