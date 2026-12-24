@@ -101,7 +101,9 @@ const state = vi.hoisted(() => {
         key.startsWith("tabs/")
           ? { value: new TextEncoder().encode("editor:/src/example.ts") }
           : null,
-      kvPut: async () => ({ mtimeNs: 1n }),
+      kvPut: async (..._args: Parameters<YasWorkspace["kvPut"]>) => ({
+        mtimeNs: 1n,
+      }),
       kvDelete: async (
         ...[, , options]: Parameters<YasWorkspace["kvDelete"]>
       ) => {
@@ -564,6 +566,7 @@ it("registers and parks a local editor while another tab is loading", async () =
     "dev",
     `tabs/${tabId(bare)}`,
     new TextEncoder().encode(bare),
+    expect.objectContaining({ onCommitted: expect.any(Function) }),
   );
 
   key("b", true);
@@ -1209,6 +1212,61 @@ it("drops a parked local tab when its registration and a peer close arrive toget
   await vi.advanceTimersByTimeAsync(50);
   expect(document.querySelector(selector)).toBeNull();
 });
+
+it.each([
+  ["before", false],
+  ["before", true],
+  ["after", false],
+  ["after", true],
+] as const)(
+  "drops a parked tab when recovery skips its registration %s the put reply (reopen: %s)",
+  async (when, reopen) => {
+    const watch = vi.spyOn(state.workspace, "watchKv");
+    let finishPut!: () => void;
+    vi.spyOn(state.workspace, "kvPut").mockImplementation(
+      async (_host, key, _value, options) => {
+        if (key.startsWith("tabs/")) {
+          await new Promise<void>((resolve) => (finishPut = resolve));
+          options?.onCommitted?.(3n);
+        }
+        return { mtimeNs: 1n };
+      },
+    );
+    await mountWatchedPane(terminalWorkspaceRef("dev", 1n));
+    const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+    const empty = (revision: bigint) =>
+      tabs.onUpdate!({ snapshotDone: true, revision, live: new Map() });
+    if (reopen)
+      tabs.onUpdate!({
+        snapshotDone: true,
+        revision: 1n,
+        live: tabSnapshot("editor:/src/example.ts"),
+      });
+    else empty(1n);
+    flush();
+    const selector =
+      '[data-yas-preview-assignment="editor:dev:/src/example.ts"]';
+    dropBesideFirstPane("editor:dev:/src/example.ts", "left");
+    await vi.advanceTimersByTimeAsync(50);
+    key("b", true);
+    key("q");
+    if (when === "after") finishPut();
+    await vi.advanceTimersByTimeAsync(50);
+    // The local registration is ahead of this watch delta. Even a delete
+    // of an earlier registration must leave the reopened preview intact.
+    empty(2n);
+    flush();
+    expect(document.querySelector(selector)).toBeTruthy();
+
+    // A recovering watch can miss both the PUT and a subsequent peer DELETE.
+    tabs.onUpdate!({ snapshotDone: false, live: new Map() });
+    empty(4n);
+    flush();
+    if (when === "before") finishPut();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelector(selector)).toBeNull();
+  },
+);
 
 function delayTabDelete() {
   let finishDelete!: () => void;

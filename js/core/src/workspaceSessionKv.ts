@@ -18,6 +18,8 @@ export interface WorkspaceSessionKvMirror {
 }
 
 export interface WorkspaceSessionKvPutOptions {
+  /** Match a successful write to its position in native KV watches. */
+  onCommitted?: (revision: bigint) => void;
   ifHash?: WorkspaceSessionHash;
   create?: boolean;
   durable?: boolean;

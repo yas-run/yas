@@ -94,6 +94,9 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
           precondition: mutationPrecondition(options.ifHash, options.create),
         },
       );
+      invokeLifecycleCallback(() =>
+        options.onCommitted?.(result.modificationRevision),
+      );
       return {
         hash: copyWorkspaceSessionHash(result.contentHash),
         mtimeNs: result.modifiedUnixNs,

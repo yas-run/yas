@@ -2150,7 +2150,19 @@ function WorkspaceScreen(props: {
     assignment: string;
     connectionId: string;
     key: string;
-    registered: boolean;
+  }
+  interface TabRegistration {
+    bootGeneration: bigint | null;
+    seen: boolean;
+    // Undefined until the put settles, null for hosts without a revision.
+    putRevision?: bigint | null;
+    missingAt?: bigint;
+  }
+  const registrations = new WeakMap<LocalTab, TabRegistration>();
+  function keepMissingTab(registration: TabRegistration) {
+    const { missingAt, putRevision, seen } = registration;
+    if (missingAt == null || putRevision === null) return !seen;
+    return putRevision === undefined || missingAt < putRevision;
   }
   const [localTabs, setLocalTabs] = createSignal<LocalTab[]>([]);
   const closingTabs = createTabCloseTracker();
@@ -2171,13 +2183,23 @@ function WorkspaceScreen(props: {
     // A point read can finish after a peer already closed the tab.
     if (registered && known === false) return;
     closingTabs.reopen(assignment);
-    if (!registered) registerTab(workspace, assignment);
-    const entry = {
-      assignment,
-      connectionId: tab.connectionId,
-      key,
-      registered: known ?? registered,
-    };
+    const entry: LocalTab = { assignment, connectionId: tab.connectionId, key };
+    if (!registered) {
+      const registration: TabRegistration = {
+        bootGeneration: untrack(() =>
+          connectionBootGeneration(tab.connectionId),
+        ),
+        seen: known === true,
+      };
+      registrations.set(entry, registration);
+      void registerTab(workspace, assignment).then((revision) => {
+        // A recovery snapshot can skip both this put and a peer's delete.
+        // Match only the original open if the snapshot beats the reply.
+        registration.putRevision = revision ?? null;
+        if (registration.missingAt != null && !keepMissingTab(registration))
+          setLocalTabs((prev) => prev.filter((tab) => tab !== entry));
+      });
+    }
     setLocalTabs((prev) =>
       [entry, ...prev.filter((a) => a.assignment !== assignment)].slice(
         0,
@@ -2209,22 +2231,32 @@ function WorkspaceScreen(props: {
     workspace,
     () => wsState().connections,
     (connectionId, keys, revision) => {
-      closingTabs.reconcile(
-        connectionId,
-        revision,
-        untrack(() => connectionBootGeneration(connectionId)),
+      const bootGeneration = untrack(() =>
+        connectionBootGeneration(connectionId),
       );
+      closingTabs.reconcile(connectionId, revision, bootGeneration);
       setLocalTabs((previous) => {
-        let changed = false;
-        const retained = previous.flatMap((tab) => {
-          if (tab.connectionId !== connectionId) return [tab];
-          const registered = keys.has(tab.key);
-          // Keep local opens until the watch sees their registration.
-          if (registered === tab.registered) return [tab];
-          changed = true;
-          return registered ? [{ ...tab, registered }] : [];
+        const retained = previous.filter((tab) => {
+          if (tab.connectionId !== connectionId) return true;
+          const present = keys.has(tab.key);
+          const registration = registrations.get(tab);
+          if (!registration) return present;
+          // A new boot's complete snapshot is authoritative even when
+          // its revision is older than our original registration.
+          if (
+            bootGeneration != null &&
+            registration.bootGeneration != null &&
+            bootGeneration !== registration.bootGeneration
+          ) {
+            registrations.delete(tab);
+            registration.missingAt = undefined;
+            return present;
+          }
+          registration.seen ||= present;
+          registration.missingAt = present ? undefined : revision;
+          return present || keepMissingTab(registration);
         });
-        return changed ? retained : previous;
+        return retained.length === previous.length ? previous : retained;
       });
     },
   );

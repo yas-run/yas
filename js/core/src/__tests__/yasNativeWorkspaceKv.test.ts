@@ -79,11 +79,14 @@ describe("YasNativeWorkspaceKv", () => {
     const client = { open: vi.fn(async () => namespace) };
     const kv = new YasNativeWorkspaceKv(connection(), { client });
 
+    const onCommitted = vi.fn();
     const result = await kv.kvPut("session", new Uint8Array([1, 2, 3]), {
+      onCommitted,
       ifHash: current,
       durable: true,
     });
 
+    expect(onCommitted).toHaveBeenCalledExactlyOnceWith(3n);
     expect(put).toHaveBeenCalledOnce();
     expect(put.mock.calls[0]?.[2]).toMatchObject({
       durable: true,

@@ -75,13 +75,22 @@ export const TAB_PREFIX = "tabs/";
 
 const tabKey = (id: string): string => `${TAB_PREFIX}${id}`;
 
-/** Fire-and-forget registration; idempotent (deterministic id ⇒ same value). */
-export function registerTab(workspace: YasWorkspace, assignment: string): void {
+/** A failed registration leaves the tab in the local fallback list. */
+export async function registerTab(
+  workspace: YasWorkspace,
+  assignment: string,
+): Promise<bigint | undefined> {
   const s = stripConn(assignment);
   if (!s) return;
-  workspace
-    .kvPut(s.connectionId, tabKey(tabId(s.bare)), textEncoder.encode(s.bare))
+  let revision: bigint | undefined;
+  await workspace
+    .kvPut(s.connectionId, tabKey(tabId(s.bare)), textEncoder.encode(s.bare), {
+      onCommitted: (value) => {
+        revision = value;
+      },
+    })
     .catch(() => {});
+  return revision;
 }
 
 /** Delete a tab registry entry. The caller keeps the tab hidden until this
