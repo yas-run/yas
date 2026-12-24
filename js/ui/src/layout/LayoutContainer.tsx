@@ -3571,12 +3571,12 @@ function WorkspaceScene(props: {
       : -1;
   };
   let layer!: HTMLDivElement;
-  // The frame being dragged, so the window follows the pointer without a
-  // round trip through the serialized layout on every pointermove.
+  // A peer can remove a sibling during pointer capture. Follow the retained
+  // frame node, and allow cancellation during scene disposal.
   const [dragging, setDragging] = createSignal<{
-    index: number;
+    node: LayoutNode;
     rect: LayoutRect;
-  } | null>(null);
+  } | null>(null, { ownedWrite: true });
   let previousLayerBox: DOMRect | null = null;
   let layerResizeFrame = 0;
   onSettled(() => {
@@ -3620,7 +3620,7 @@ function WorkspaceScene(props: {
 
   const rectOf = (child: LayoutChild, index: number): LayoutRect => {
     const live = dragging();
-    if (live && live.index === index) return live.rect;
+    if (live && live.node === child.node) return live.rect;
     return clampRect(child.rect ?? cascadeRect(index));
   };
 
@@ -3632,6 +3632,7 @@ function WorkspaceScene(props: {
     mode: FloatingDragMode,
   ) => {
     if (event.button !== 0 && !(event.altKey && event.button === 2)) return;
+    const node = props.split.children[index].node;
     const box = layer.getBoundingClientRect();
     const originX = event.clientX;
     const originY = event.clientY;
@@ -3648,21 +3649,25 @@ function WorkspaceScene(props: {
       const snapX = percentOf(12, box.width);
       const snapY = percentOf(12, box.height);
       const neighbors = props.split.children.flatMap((child, at) => {
-        if (at === index || !isFrame(child)) return [];
+        if (child.node === node || !isFrame(child)) return [];
         const occupied = floatingPaneIds(child.node, [...props.path, at]).some(
           (paneId) => props.assignments[paneId] != null,
         );
         return occupied ? [rectOf(child, at)] : [];
       });
       setDragging({
-        index,
+        node,
         rect: snapFloatingRect(next, mode, snapX, snapY, neighbors),
       });
     };
     const done = (completed: boolean) => {
       const live = dragging();
       setDragging(null);
-      if (completed && live) ctx.onRectChange(props.split, index, live.rect);
+      if (!completed || !live) return;
+      const at = props.split.children.findIndex(
+        (child) => child.node === live.node && isFrame(child),
+      );
+      if (at >= 0) ctx.onRectChange(props.split, at, live.rect);
     };
     if (startDrag(event, move, done)) ctx.onRaisePane(paneIdAt(index));
   };

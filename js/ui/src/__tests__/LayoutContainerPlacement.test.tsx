@@ -9,7 +9,7 @@ import type {
   LayoutRect,
   WorkspaceLayout,
 } from "@yas-run/core/layout";
-import { flush, createSignal } from "solid-js";
+import { createMemo, flush, createSignal } from "solid-js";
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PaneToolActions } from "../PaneTools";
@@ -273,5 +273,82 @@ it.each([
       expect((restored!.height * 800) / 100).toBeCloseTo(408);
     } else expect(layout().root).toEqual(expectedRoot);
     expect(placements).toEqual({});
+  },
+);
+
+it.each([1n, 2n, "all"] as const)(
+  "keeps a drag on frame 2 when a peer parks %s",
+  async (parked) => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 1000, 800),
+    );
+    const [frames, setFrames] = createSignal([1n, 2n, 3n]);
+    const layout = createMemo<WorkspaceLayout>(() => ({
+      name: "Floating",
+      root:
+        frames().length === 0
+          ? { type: "leaf" }
+          : {
+              type: "split",
+              direction: "workspace",
+              children: frames().map((id) => ({
+                node: { type: "leaf" },
+                weight: 1,
+                rect: { x: Number(id) * 20, y: 10, width: 12, height: 20 },
+              })),
+            },
+    }));
+    const change = vi.fn<(next: WorkspaceLayout | null) => void>();
+    dispose = render(
+      () => (
+        <LayoutContainer
+          layout={layout()}
+          restoreKey={frames().join(",")}
+          onLayoutChange={change}
+          connectionId="dev"
+          palette={PALETTES[0]}
+          fontFamily="monospace"
+          fontSize={14}
+          focusedSessionId={null}
+          lruSessionIds={[]}
+          liveSurfaceKeys={["dev:1", "dev:2", "dev:3"]}
+          storedAssignments={Object.fromEntries(
+            frames().map((id, i) => [i, surfaceWorkspaceRef("dev", id)]),
+          )}
+          onFocusSession={() => {}}
+        />
+      ),
+      document.body,
+    );
+    await Promise.resolve();
+    const frame = (id: number) =>
+      document
+        .querySelector(`[data-surface-id="${id}"]`)!
+        .closest<HTMLElement>("[data-yas-floating-frame-index]")!;
+    const title = frame(2).querySelector<HTMLElement>('[role="presentation"]')!;
+    title.setPointerCapture = vi.fn();
+    const pointer = (type: string, clientX: number) =>
+      new PointerEvent(type, { bubbles: true, pointerId: 7, clientX });
+    title.dispatchEvent(pointer("pointerdown", 400));
+    document.dispatchEvent(pointer("pointermove", 450));
+    flush();
+    expect(frame(2).style.left).toBe("45%");
+
+    setFrames(parked === "all" ? [] : frames().filter((id) => id !== parked));
+    flush();
+    if (parked !== "all") expect(frame(3).style.left).toBe("60%");
+    // A small move must not snap the dragged frame to its own edge.
+    document.dispatchEvent(pointer("pointermove", 455));
+    flush();
+    document.dispatchEvent(pointer("pointerup", 455));
+    flush();
+    if (parked !== 1n) {
+      expect(change).not.toHaveBeenCalled();
+    } else {
+      expect(change).toHaveBeenCalledTimes(1);
+      const root = change.mock.calls[0][0]!.root;
+      if (root.type !== "split") throw new Error("missing floating workspace");
+      expect(root.children.map(({ rect }) => rect?.x)).toEqual([45.5, 60]);
+    }
   },
 );
