@@ -56,11 +56,11 @@ function readTabs(
   mirror: WorkspaceSessionKvMirror,
 ) {
   const tabs: OpenTab[] = [];
-  const keys = new Map<string, bigint>();
+  const keys = new Set<string>();
   for (const [key, entry] of mirror.live) {
     if (!key.startsWith(TAB_PREFIX)) continue;
     // A metadata-only entry still confirms the tab is registered.
-    keys.set(key, entry.mtimeNs);
+    keys.add(key);
     if (!entry.value) continue;
     const assignment = withConn(textDecoder.decode(entry.value), connectionId);
     if (assignment) tabs.push({ assignment, mtimeNs: entry.mtimeNs });
@@ -81,9 +81,8 @@ export function createOpenTabs(
   connections: () => readonly ConnectionInfo[],
   onSnapshot?: (
     connectionId: string,
-    keys: ReadonlyMap<string, bigint>,
-    previousKeys: ReadonlyMap<string, bigint> | undefined,
-    recovered: boolean,
+    keys: ReadonlySet<string>,
+    revision: bigint | undefined,
   ) => void,
 ) {
   // KvMirror.live is a plain Map mutated outside Solid's graph, so the memo
@@ -107,16 +106,14 @@ export function createOpenTabs(
     const active = () => !closed && watches.get(id) === watch;
     const update = (mirror: WorkspaceSessionKvMirror) => {
       if (!active()) return;
-      const recovered = !watch.current && mirror.snapshotDone;
       watch.current = mirror.snapshotDone;
       if (mirror.snapshotDone) {
         attempts = 0;
         // Capture the last complete state here. The native mirror is mutated
         // in place and may reset after a deletion before Solid renders.
-        const previous = snapshots.get(id);
         const snapshot = readTabs(id as ConnectionId, mirror);
         snapshots.set(id, snapshot);
-        onSnapshot?.(id, snapshot.keys, previous?.keys, recovered);
+        onSnapshot?.(id, snapshot.keys, mirror.revision);
       }
       bump();
     };

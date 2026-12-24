@@ -238,12 +238,12 @@ Cycling skips tabs that are waiting for confirmation of a local close.
 Opening a reserved tab locally fills its existing pane. A peer closing the
 tab removes its fallback dock entry once a complete registry snapshot shows
 the tab is gone, even if a pending lookup returns the old entry later.
-The dock processes each complete registry update in order, so a close and
-reopen between browser renders leave the tab visible. If a reset obscures
-both changes, the dock checks the registration timestamp to distinguish
-a reopened tab from a stale copy of the closed tab. If a local tab closes
-before its registration reaches the watch, the dock uses the timestamp
-returned by the original write to ignore its late arrival.
+The dock keeps a locally closed tab hidden until a complete registry
+snapshot or delta reaches the KV revision of the delete. A delayed
+registration cannot bring back the closed tab. A peer can reopen the
+tab even if a watch reset hides the intervening delete and both
+registrations have the same timestamp. After a server restart, the
+first complete snapshot takes precedence over the old revision.
 
 For each compositor boot, a peer's placement or parking decision takes
 precedence over an automatic placement that the browser has yet to publish,

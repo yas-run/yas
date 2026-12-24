@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   YAS_FAMILY_KV,
+  YAS_STATE_DELTA,
+  YAS_STATE_RESET,
   YAS_STATE_SNAPSHOT_BEGIN,
   YAS_STATE_SNAPSHOT_END,
   YasNativeWorkspaceKv,
@@ -91,11 +93,12 @@ describe("YasNativeWorkspaceKv", () => {
     expect(result.hash).not.toBe(next);
   });
 
-  it("retains the opaque namespace handle and full hashes in watch state", async () => {
+  it("retains native handles, hashes and revisions through mutations and watch updates", async () => {
     const namespaceHandle = 0xffff_ffff_ffff_fffen;
     let deliver!: (update: YasKvStateUpdate) => void;
     const namespace = {
       handle: namespaceHandle,
+      delete: async () => ({ modificationRevision: 2n }),
       watch: vi.fn(async (listener: (update: YasKvStateUpdate) => void) => {
         deliver = listener;
         return { active: true, unwatch: vi.fn(async () => undefined) };
@@ -145,6 +148,34 @@ describe("YasNativeWorkspaceKv", () => {
     });
     expect(watched.mirror.live.get("ui/session")?.hash).not.toBe(contentHash);
     expect(onUpdate).toHaveBeenCalledTimes(2);
+
+    // Mutation replies and the watch can arrive in either order. The
+    // facade exposes the store revision of each independently.
+    const onCommitted = vi.fn();
+    await kv.kvDelete("ui/session", { onCommitted });
+    expect(onCommitted).toHaveBeenCalledExactlyOnceWith(2n);
+    expect(watched.mirror.revision).toBe(1n);
+    deliver({
+      phase: YAS_STATE_DELTA,
+      fromRevision: 1n,
+      toRevision: 2n,
+      changes: [
+        {
+          type: "remove",
+          relativeKey: encoder.encode("session"),
+          modificationRevision: 2n,
+        },
+      ],
+    });
+    expect(watched.mirror.revision).toBe(2n);
+    expect(watched.mirror.live.size).toBe(0);
+    deliver({
+      phase: YAS_STATE_RESET,
+      fromRevision: 2n,
+      toRevision: 3n,
+      changes: [],
+    });
+    expect(watched.mirror.revision).toBeUndefined();
   });
 
   it("resets one invalidated generation and becomes available again", async () => {

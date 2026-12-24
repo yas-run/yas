@@ -593,6 +593,10 @@ function WorkspaceScreen(props: {
   /** All connections from snapshot. */
   const allConnections = () => wsState().connections;
 
+  const connectionBootGeneration = (connectionId: string) =>
+    wsState().connections.find((connection) => connection.id === connectionId)
+      ?.bootGeneration ?? null;
+
   // Automatic mode follows DOM focus. A user can also restrict reads to one
   // live connection. A replacement with the same id must not inherit that grant.
   const [clipboardTarget, setClipboardTarget] = createSignal<
@@ -2147,7 +2151,6 @@ function WorkspaceScreen(props: {
     connectionId: string;
     key: string;
     registered: boolean;
-    registration?: Promise<bigint | undefined>;
   }
   const [localTabs, setLocalTabs] = createSignal<LocalTab[]>([]);
   const closingTabs = createTabCloseTracker();
@@ -2168,12 +2171,12 @@ function WorkspaceScreen(props: {
     // A point read can finish after a peer already closed the tab.
     if (registered && known === false) return;
     closingTabs.reopen(assignment);
+    if (!registered) registerTab(workspace, assignment);
     const entry = {
       assignment,
       connectionId: tab.connectionId,
       key,
       registered: known ?? registered,
-      registration: registered ? undefined : registerTab(workspace, assignment),
     };
     setLocalTabs((prev) =>
       [entry, ...prev.filter((a) => a.assignment !== assignment)].slice(
@@ -2186,29 +2189,15 @@ function WorkspaceScreen(props: {
    *  fallback entry. The counterpart to `registerTab`, and now the ONLY thing
    *  that unregisters — see the effect below. */
   function closeTab(assignment: string) {
-    const operation = closingTabs.begin(assignment);
-    const local = untrack(localTabs).find(
-      (tab) => tab.assignment === assignment,
+    const tab = stripConn(assignment);
+    if (!tab) return;
+    const operation = closingTabs.begin(
+      assignment,
+      untrack(() => connectionBootGeneration(tab.connectionId)),
     );
     setLocalTabs((prev) => prev.filter((a) => a.assignment !== assignment));
-    // The delete reply can beat the opening put to the watch. Suppress
-    // that exact registration without hiding a peer's subsequent reopen.
-    void Promise.all([
-      unregisterTab(workspace, assignment),
-      local?.registered ? undefined : local?.registration,
-    ]).then(
-      ([, opened]) => {
-        const watched = openTabs
-          .forDock()
-          .find((tab) => tab.assignment === assignment)?.mtimeNs;
-        const reopened =
-          opened != null && watched != null && opened !== watched;
-        closingTabs.settle(
-          assignment,
-          operation,
-          reopened ? undefined : (watched ?? opened),
-        );
-      },
+    void unregisterTab(workspace, assignment).then(
+      (revision) => closingTabs.settle(assignment, operation, revision),
       () => closingTabs.settle(assignment, operation),
     );
   }
@@ -2219,8 +2208,12 @@ function WorkspaceScreen(props: {
   const openTabs = createOpenTabs(
     workspace,
     () => wsState().connections,
-    (connectionId, keys, previousKeys, recovered) => {
-      closingTabs.reconcile(connectionId, keys, previousKeys, recovered);
+    (connectionId, keys, revision) => {
+      closingTabs.reconcile(
+        connectionId,
+        revision,
+        untrack(() => connectionBootGeneration(connectionId)),
+      );
       setLocalTabs((previous) => {
         let changed = false;
         const retained = previous.flatMap((tab) => {
@@ -4200,10 +4193,6 @@ function WorkspaceScreen(props: {
     return true;
   }
 
-  const surfaceBootGeneration = (connectionId: ConnectionId) =>
-    wsState().connections.find((connection) => connection.id === connectionId)
-      ?.bootGeneration ?? null;
-
   // Visibility must not depend on which launcher happened to create a
   // toplevel. The launcher correlation above is still useful for focus, but a
   // surface started from a terminal, an extension, or a delayed process
@@ -4391,7 +4380,7 @@ function WorkspaceScreen(props: {
     // A later compositor restart can reuse the same numeric handle.
     layoutRevision();
     for (const [assignment, surface] of watchedSurfacePlacements) {
-      const boot = surfaceBootGeneration(surface.connectionId);
+      const boot = connectionBootGeneration(surface.connectionId);
       knownTopLevelSurfacePlacementKeys.add(
         surfacePlacementIdentity(surface, boot),
       );
@@ -4409,7 +4398,7 @@ function WorkspaceScreen(props: {
       );
       const identity = surfacePlacementIdentity(
         surface,
-        surfaceBootGeneration(surface.connectionId),
+        connectionBootGeneration(surface.connectionId),
       );
       const topLevel = surface.parentId === 0n;
       if (topLevel) liveTopLevels.add(assignment);

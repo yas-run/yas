@@ -75,37 +75,31 @@ export const TAB_PREFIX = "tabs/";
 
 const tabKey = (id: string): string => `${TAB_PREFIX}${id}`;
 
-/** Capture the put's timestamp even if the registry watch lags behind. */
-export async function registerTab(
-  workspace: YasWorkspace,
-  assignment: string,
-): Promise<bigint | undefined> {
+/** Fire-and-forget registration; idempotent (deterministic id ⇒ same value). */
+export function registerTab(workspace: YasWorkspace, assignment: string): void {
   const s = stripConn(assignment);
   if (!s) return;
-  try {
-    const result = await workspace.kvPut(
-      s.connectionId,
-      tabKey(tabId(s.bare)),
-      textEncoder.encode(s.bare),
-    );
-    return result.mtimeNs;
-  } catch {
-    // Registration is best effort. The local dock still owns a fallback.
-  }
+  workspace
+    .kvPut(s.connectionId, tabKey(tabId(s.bare)), textEncoder.encode(s.bare))
+    .catch(() => {});
 }
 
 /** Delete a tab registry entry. The caller keeps the tab hidden until this
  * mutation and the registry watch agree, preventing a close from briefly
  * looking like a background/minimize action. */
-export function unregisterTab(
+export async function unregisterTab(
   workspace: YasWorkspace,
   assignment: string,
-): Promise<void> {
+): Promise<bigint | undefined> {
   const s = stripConn(assignment);
-  if (!s) return Promise.resolve();
-  return workspace
-    .kvDelete(s.connectionId, tabKey(tabId(s.bare)))
-    .then(() => undefined);
+  if (!s) return;
+  let revision: bigint | undefined;
+  await workspace.kvDelete(s.connectionId, tabKey(tabId(s.bare)), {
+    onCommitted: (value) => {
+      revision = value;
+    },
+  });
+  return revision;
 }
 
 /** Resolve a short id back to a full assignment for `connectionId`.

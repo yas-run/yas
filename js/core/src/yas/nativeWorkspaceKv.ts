@@ -109,7 +109,7 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
   ): Promise<void> {
     const namespace = await this.namespace();
     try {
-      await namespace.delete(encodeKey(key, false), {
+      const result = await namespace.delete(encodeKey(key, false), {
         durable: options.durable,
         precondition:
           options.ifHash === undefined
@@ -119,6 +119,9 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
                 contentHash: copyWorkspaceSessionHash(options.ifHash),
               },
       });
+      invokeLifecycleCallback(() =>
+        options.onCommitted?.(result.modificationRevision),
+      );
     } catch (error) {
       throw mutationError(error);
     }
@@ -234,6 +237,7 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
       watch.staging?.clear();
       watch.staging = null;
       watch.mirror.snapshotDone = false;
+      watch.mirror.revision = undefined;
     } else if (update.phase === YAS_STATE_SNAPSHOT_BEGIN) {
       watch.staging = new Map();
     } else if (update.phase === YAS_STATE_SNAPSHOT_RECORDS) {
@@ -249,8 +253,10 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
         watch.mirror.live.set(key, entry);
       watch.staging = null;
       watch.mirror.snapshotDone = true;
+      watch.mirror.revision = update.toRevision;
     } else if (update.phase === YAS_STATE_DELTA) {
       applyChanges(watch.prefix, watch.mirror.live, update.changes);
+      watch.mirror.revision = update.toRevision;
     } else {
       throw new YasProtocolError("unknown KV state phase");
     }

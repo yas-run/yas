@@ -102,7 +102,11 @@ const state = vi.hoisted(() => {
           ? { value: new TextEncoder().encode("editor:/src/example.ts") }
           : null,
       kvPut: async () => ({ mtimeNs: 1n }),
-      kvDelete: async () => {},
+      kvDelete: async (
+        ...[, , options]: Parameters<YasWorkspace["kvDelete"]>
+      ) => {
+        options?.onCommitted?.(2n);
+      },
       watchKv: async (..._args: Parameters<YasWorkspace["watchKv"]>) => ({
         mirror: { live: new Map() },
         close: () => {},
@@ -1084,7 +1088,11 @@ it("releases a pending pane when its web preview is closed during a restore", as
   await vi.advanceTimersByTimeAsync(50);
   closeWebPreview();
   await vi.advanceTimersByTimeAsync(50);
-  expect(remove).toHaveBeenCalledWith("dev", `tabs/${tabId(bare)}`);
+  expect(remove).toHaveBeenCalledWith(
+    "dev",
+    `tabs/${tabId(bare)}`,
+    expect.anything(),
+  );
   expect(document.querySelector("iframe")).toBeNull();
   finish();
   await vi.advanceTimersByTimeAsync(50);
@@ -1202,6 +1210,20 @@ it("drops a parked local tab when its registration and a peer close arrive toget
   expect(document.querySelector(selector)).toBeNull();
 });
 
+function delayTabDelete() {
+  let finishDelete!: () => void;
+  vi.spyOn(state.workspace, "kvDelete").mockImplementation(
+    (_connection, _key, options) =>
+      new Promise<void>((resolve) => {
+        finishDelete = () => {
+          options?.onCommitted?.(2n);
+          resolve();
+        };
+      }),
+  );
+  return () => finishDelete();
+}
+
 it.each([
   "before render",
   "during watch reset",
@@ -1209,23 +1231,29 @@ it.each([
 ])("shows a tab reopened by a peer after a local close (%s)", async (when) => {
   let finishDelete: (() => void) | undefined;
   if (when === "during reset before delete reply") {
-    vi.spyOn(state.workspace, "kvDelete").mockImplementation(
-      () => new Promise<void>((resolve) => (finishDelete = resolve)),
-    );
+    finishDelete = delayTabDelete();
   }
   const watch = vi.spyOn(state.workspace, "watchKv");
   const bare = "editor:/src/example.ts";
   await mountWatchedPane(tabWorkspaceRef("dev", tabId(bare)));
   const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
-  tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot(bare) });
+  tabs.onUpdate!({ snapshotDone: true, revision: 1n, live: tabSnapshot(bare) });
   flush();
   key("b", true);
   key("x");
   await vi.advanceTimersByTimeAsync(50);
   const selector = '[data-yas-preview-assignment="editor:dev:/src/example.ts"]';
   expect(document.querySelector(selector)).toBeNull();
-  tabs.onUpdate!({ snapshotDone: when === "before render", live: new Map() });
-  tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot(bare, 2n) });
+  tabs.onUpdate!({
+    snapshotDone: when === "before render",
+    revision: 2n,
+    live: new Map(),
+  });
+  tabs.onUpdate!({
+    snapshotDone: true,
+    revision: 3n,
+    live: tabSnapshot(bare, 2n),
+  });
   flush();
   finishDelete?.();
   await vi.advanceTimersByTimeAsync(50);
@@ -1243,9 +1271,7 @@ it.each([
   const put = vi.spyOn(state.workspace, "kvPut");
   let finishDelete: (() => void) | undefined;
   if (event === "peer reopen before reply") {
-    vi.spyOn(state.workspace, "kvDelete").mockImplementation(
-      () => new Promise<void>((resolve) => (finishDelete = resolve)),
-    );
+    finishDelete = delayTabDelete();
   }
   await mountWatchedPane(terminalWorkspaceRef("dev", 1n));
   const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
@@ -1268,6 +1294,7 @@ it.each([
   const reopened = event.startsWith("peer reopen");
   tabs.onUpdate!({
     snapshotDone: true,
+    revision: reopened ? 3n : 1n,
     live: tabSnapshot(bare, reopened ? 2n : 1n),
   });
   flush();
@@ -1281,8 +1308,59 @@ it.each([
   key("[");
   await vi.advanceTimersByTimeAsync(50);
   expect(put).not.toHaveBeenCalled();
-  tabs.onUpdate!({ snapshotDone: true, live: new Map() });
-  tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot(bare, 2n) });
+  tabs.onUpdate!({ snapshotDone: true, revision: 2n, live: new Map() });
+  tabs.onUpdate!({
+    snapshotDone: true,
+    revision: 3n,
+    live: tabSnapshot(bare, 2n),
+  });
   await vi.advanceTimersByTimeAsync(50);
   expect(document.querySelector(selector)).toBeTruthy();
 });
+
+it.each(["point read", "local reopen"])(
+  "keeps a closed tab hidden through a late registry snapshot after %s",
+  async (source) => {
+    const watch = vi.spyOn(state.workspace, "watchKv");
+    const bare = "editor:/src/example.ts";
+    const assignment = "editor:dev:/src/example.ts";
+    const selector =
+      '[data-yas-preview-assignment="editor:dev:/src/example.ts"]';
+    await mountWatchedPane(
+      source === "point read"
+        ? tabWorkspaceRef("dev", tabId(bare))
+        : terminalWorkspaceRef("dev", 1n),
+    );
+    const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+    if (source === "local reopen") {
+      tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot(bare, 0n) });
+      flush();
+      dropBesideFirstPane(assignment, "left");
+      await vi.advanceTimersByTimeAsync(50);
+    }
+    key("b", true);
+    key("x");
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelector(selector)).toBeNull();
+
+    tabs.onUpdate!({ snapshotDone: false, live: new Map() });
+    tabs.onUpdate!({
+      snapshotDone: true,
+      revision: 1n,
+      live: tabSnapshot(bare),
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelector(selector)).toBeNull();
+
+    // The delete and peer reopen can be folded into one snapshot with
+    // exactly the same timestamp as the original registration.
+    tabs.onUpdate!({ snapshotDone: false, live: new Map() });
+    tabs.onUpdate!({
+      snapshotDone: true,
+      revision: 3n,
+      live: tabSnapshot(bare),
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelector(selector)).toBeTruthy();
+  },
+);
