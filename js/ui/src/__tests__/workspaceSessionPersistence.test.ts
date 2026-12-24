@@ -365,6 +365,83 @@ describe("workspace semantic persistence", () => {
     );
   });
 
+  it.each(["unsent", "queued"])(
+    "keeps a temporary peer swap out of a pending assignment edit (%s)",
+    async (timing) => {
+      const baseline = state();
+      const gate = deferred();
+      const target = { patch: vi.fn(() => gate.promise) };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      const editing = {
+        ...baseline,
+        panels: { ...baseline.panels, debugOpen: timing === "queued" },
+      };
+      const local = {
+        ...editing,
+        assignments: { "0": "pty:dev:3", "1": "pty:dev:2" },
+      };
+      if (timing === "queued") {
+        sequencer.submit(target, editing);
+        sequencer.submit(target, local);
+      }
+
+      const swap = {
+        ...baseline,
+        assignments: { "0": "pty:dev:2", "1": "pty:dev:1" },
+      };
+      expect(sequencer.receiveLayout(swap, local)).toBeNull();
+      // The local replacement only touched pane 0. A second watch update
+      // before the write starts should still be able to change pane 1.
+      const peer = {
+        ...baseline,
+        assignments: { "0": "pty:dev:1", "1": "pty:dev:4" },
+      };
+      const expected = {
+        ...editing,
+        assignments: { "0": "pty:dev:3", "1": "pty:dev:4" },
+      };
+      const merged = sequencer.receiveLayout(peer, structuredClone(local));
+      expect(merged).toEqual(expected);
+      if (timing === "unsent") sequencer.submit(target, merged!);
+      gate.resolve();
+      await gate.promise;
+      expect(target.patch).toHaveBeenLastCalledWith(
+        { workspace: { assignments: expected.assignments } },
+        { layout: baseline.layout, assignments: peer.assignments },
+      );
+    },
+  );
+
+  it("keeps a peer swap out of the write when another local pane changes", () => {
+    const baseline = state();
+    const local = {
+      ...baseline,
+      assignments: { "0": "pty:dev:3", "1": "pty:dev:2" },
+    };
+    const swap = {
+      ...baseline,
+      assignments: { "0": "pty:dev:2", "1": "pty:dev:1", "2": "pty:dev:4" },
+    };
+    const target = { patch: vi.fn(async () => {}) };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+    const merged = sequencer.receiveLayout(swap, local)!;
+    expect(merged.assignments).toEqual({
+      ...local.assignments,
+      "2": "pty:dev:4",
+    });
+    const assignments = { ...merged.assignments, "2": "pty:dev:5" };
+    sequencer.submit(target, { ...merged, assignments });
+    expect(target.patch).toHaveBeenCalledExactlyOnceWith(
+      { workspace: { assignments } },
+      {
+        layout: baseline.layout,
+        assignments: { ...baseline.assignments, "2": "pty:dev:4" },
+      },
+    );
+  });
+
   it("does not turn a temporary peer swap into a second local edit", async () => {
     const baseline = state();
     const local = {

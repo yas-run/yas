@@ -5,6 +5,7 @@ import {
   type WorkspaceSessionWorkspace,
 } from "@yas-run/core";
 import { sameLayoutTree, samePanePaths } from "@yas-run/core/layout";
+import { sameAssignments } from "./layout/assignmentOwnership";
 
 function json(value: unknown): string {
   return JSON.stringify(value);
@@ -30,6 +31,8 @@ type LayoutState = Pick<
 >;
 type LayoutPatch = Partial<LayoutState>;
 
+type Assignments = LayoutState["assignments"];
+
 function layoutPatch(stored: LayoutState, current: LayoutState): LayoutPatch {
   const workspace: LayoutPatch = {};
   if (stored === current) return workspace;
@@ -42,10 +45,7 @@ function layoutPatch(stored: LayoutState, current: LayoutState): LayoutPatch {
   ) {
     workspace.layout = current.layout;
   }
-  if (
-    stored.assignments !== current.assignments &&
-    recordJson(stored.assignments) !== recordJson(current.assignments)
-  ) {
+  if (!sameAssignments(stored.assignments, current.assignments)) {
     workspace.assignments = current.assignments;
   }
   if (
@@ -67,6 +67,7 @@ function prepareLayoutPatch(
   committed: LayoutState,
   desired: LayoutState,
   edit: LayoutPatch,
+  assignmentBase?: Assignments,
 ): WorkspaceSessionPatchBase {
   const base: WorkspaceSessionPatchBase = {};
   if ("layout" in edit && !samePanePaths(committed.layout, desired.layout)) {
@@ -78,10 +79,42 @@ function prepareLayoutPatch(
     "soloedPaneId" in edit
   ) {
     base.layout = committed.layout;
-    if (edit.assignments) base.assignments = committed.assignments;
+    if (edit.assignments) {
+      base.assignments =
+        assignmentBase && !sameAssignments(assignmentBase, edit.assignments)
+          ? assignmentBase
+          : committed.assignments;
+    }
   }
   if (edit.parkedPlacements)
     base.parkedPlacements = committed.parkedPlacements ?? {};
+  return base;
+}
+
+// A peer swap can displace an occupant we never edited. Diffing against
+// the swap would claim that pane in our next write. Undo only the local
+// edits in the merged map to recover the base, including unrelated changes
+// from the peer, while this edit waits for the timer or an earlier write.
+function displacedAssignmentBase(
+  before: Assignments,
+  edit: Assignments,
+  remote: Assignments,
+  merged: Assignments,
+): Assignments | undefined {
+  const displaced = (id: string) =>
+    before[id] === edit[id] && remote[id] !== merged[id];
+  if (
+    !Object.keys(remote).some(displaced) &&
+    !Object.keys(merged).some(displaced)
+  )
+    return;
+  const base = { ...merged };
+  for (const id of Object.keys(edit)) {
+    if (before[id] === undefined) delete base[id];
+  }
+  for (const id of Object.keys(before)) {
+    if (before[id] !== edit[id]) base[id] = before[id];
+  }
   return base;
 }
 
@@ -89,15 +122,26 @@ function rebaseLayout(
   base: WorkspaceSessionWorkspace,
   local: WorkspaceSessionWorkspace,
   remote: WorkspaceSessionWorkspace,
-): WorkspaceSessionWorkspace {
-  if (base === remote) return local;
+  assignmentBase?: Assignments,
+): { workspace: WorkspaceSessionWorkspace; assignmentBase?: Assignments } {
   const edits = layoutPatch(base, local);
-  const original = prepareLayoutPatch(base, local, edits);
+  const original = prepareLayoutPatch(base, local, edits, assignmentBase);
   const rebased = rebaseWorkspacePatch(original, edits, remote);
   // Only install changed layout fields. Keep local focus, panels and the
   // identities of mounted leaves when a watch merely echoes our own write.
   const incoming = layoutPatch(local, { ...remote, ...rebased });
-  return Object.keys(incoming).length ? { ...local, ...incoming } : local;
+  return {
+    workspace: Object.keys(incoming).length ? { ...local, ...incoming } : local,
+    assignmentBase:
+      original.assignments && edits.assignments && rebased.assignments
+        ? displacedAssignmentBase(
+            original.assignments,
+            edits.assignments,
+            remote.assignments,
+            rebased.assignments,
+          )
+        : undefined,
+  };
 }
 
 /**
@@ -163,6 +207,9 @@ export class WorkspaceSessionPatchSequencer {
   private target: WorkspaceSessionPatchTarget | null = null;
   private committed: WorkspaceSessionWorkspace | null = null;
   private desired: WorkspaceSessionWorkspace | null = null;
+  // The live UI can be one timer ahead of the snapshot queued for writing.
+  private queuedAssignmentBase?: Assignments;
+  private unsentAssignmentBase?: Assignments;
   private inFlight: {
     expected: WorkspaceSessionWorkspace;
     intent: { base: WorkspaceSessionPatchBase; edit: LayoutPatch } | null;
@@ -181,6 +228,7 @@ export class WorkspaceSessionPatchSequencer {
     this.target = target;
     this.committed = baseline;
     this.desired = baseline;
+    this.queuedAssignmentBase = this.unsentAssignmentBase = undefined;
     this.inFlight = null;
   }
 
@@ -219,9 +267,17 @@ export class WorkspaceSessionPatchSequencer {
       };
     }
     const next = pending?.expected ?? this.committed;
-    this.desired = rebaseLayout(base, this.desired, next);
-    const merged = rebaseLayout(base, current, next);
-    return merged === current ? null : merged;
+    const queued = rebaseLayout(
+      base,
+      this.desired,
+      next,
+      this.queuedAssignmentBase,
+    );
+    this.desired = queued.workspace;
+    this.queuedAssignmentBase = queued.assignmentBase;
+    const merged = rebaseLayout(base, current, next, this.unsentAssignmentBase);
+    this.unsentAssignmentBase = merged.assignmentBase;
+    return merged.workspace === current ? null : merged.workspace;
   }
 
   /** Hold UI changes behind hydration while retaining the stored baseline. */
@@ -233,7 +289,7 @@ export class WorkspaceSessionPatchSequencer {
     if (this.disposed) return;
     if (this.target !== target) this.reset(target, stored);
     if (!this.inFlight) this.committed = stored;
-    this.desired = workspace;
+    this.setDesired(workspace);
   }
 
   submit(
@@ -247,8 +303,22 @@ export class WorkspaceSessionPatchSequencer {
       this.reset(target, workspace);
       return;
     }
-    this.desired = workspace;
+    this.setDesired(workspace);
     this.drain();
+  }
+
+  private setDesired(workspace: WorkspaceSessionWorkspace): void {
+    const base = this.inFlight?.expected ?? this.committed;
+    if (
+      this.unsentAssignmentBase &&
+      base &&
+      sameAssignments(base.assignments, workspace.assignments)
+    ) {
+      // The local change was undone before submission.
+      this.unsentAssignmentBase = undefined;
+    }
+    this.desired = workspace;
+    this.queuedAssignmentBase = this.unsentAssignmentBase;
   }
 
   dispose(): void {
@@ -258,6 +328,7 @@ export class WorkspaceSessionPatchSequencer {
     this.target = null;
     this.committed = null;
     this.desired = null;
+    this.queuedAssignmentBase = this.unsentAssignmentBase = undefined;
     this.inFlight = null;
   }
 
@@ -290,7 +361,14 @@ export class WorkspaceSessionPatchSequencer {
 
     const generation = this.generation;
     const edit = patch.workspace!;
-    const base = prepareLayoutPatch(committed, desired, edit);
+    const base = prepareLayoutPatch(
+      committed,
+      desired,
+      edit,
+      this.queuedAssignmentBase,
+    );
+    if (edit.assignments)
+      this.queuedAssignmentBase = this.unsentAssignmentBase = undefined;
     const pending = { expected: desired, intent: { base, edit } };
     this.inFlight = pending;
     const write = Object.keys(base).length
