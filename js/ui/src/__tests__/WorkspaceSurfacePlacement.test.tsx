@@ -336,18 +336,26 @@ it.each(["watch", "catalogue"])(
   },
 );
 
-it.each(["watch", "catalogue"])(
-  "respects a peer's layout when a new surface arrives with the watch (%s first)",
+it.each(["watch", "catalogue", "catalogue after reboot"])(
+  "respects a peer's layout when a new surface arrives with the watch (first event: %s)",
   async (first) => {
-    const { select, arrive } = mount();
+    const { select, arrive, boot } = mount();
     arrive(7n);
-    const session = binding(7n);
+    const reboot = first === "catalogue after reboot";
+    const session = binding(7n, reboot ? 11n : undefined);
     const [current, publish] = createSignal(session.current());
     select({ ...session, current });
     await vi.advanceTimersByTimeAsync(300);
+    if (reboot) {
+      // The restarted compositor can reuse a parked handle. Its placement
+      // is a new decision even though the previous record also named it.
+      boot(2n);
+      arrive(7n);
+      await vi.advanceTimersByTimeAsync(300);
+    }
     vi.mocked(session.patch).mockClear();
 
-    if (first === "catalogue") {
+    if (first !== "watch") {
       arrive(11n);
       flush();
     }
@@ -366,6 +374,7 @@ it.each(["watch", "catalogue"])(
             ],
           },
         },
+        parkedPlacements: {},
         assignments: {
           "0": surfaceWorkspaceRef("dev", 11n),
           "1": surfaceWorkspaceRef("dev", 7n),
@@ -464,5 +473,77 @@ it.each([true, false])(
         },
       );
     }
+  },
+);
+
+it("respects a peer parking a new surface that reused a restored handle", async () => {
+  const { select, arrive, boot } = mount();
+  arrive(7n);
+  const session = binding(7n);
+  const [current, publish] = createSignal(session.current());
+  select({ ...session, current });
+  await vi.advanceTimersByTimeAsync(300);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([7n]);
+
+  boot(2n);
+  publish({
+    ...current(),
+    workspace: { ...current().workspace, assignments: {} },
+  });
+  await vi.advanceTimersByTimeAsync(300);
+  vi.mocked(session.patch).mockClear();
+
+  arrive(7n);
+  flush();
+  expect(windowIds("[data-yas-pane-id]")).toEqual([7n]);
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      parkedPlacements: {
+        [surfaceWorkspaceRef("dev", 7n)]: { mode: "tiled" },
+      },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(300);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([]);
+  expect(windowIds("[data-yas-preview-assignment]")).toEqual([7n]);
+  expect(session.patch).not.toHaveBeenCalled();
+});
+
+it.each(["watch", "catalogue"])(
+  "keeps a reused handle parked when a peer changes its frame (%s first)",
+  async (first) => {
+    const { select, arrive, boot } = mount();
+    const session = binding(undefined, 11n);
+    const [current, publish] = createSignal(session.current());
+    select({ ...session, current });
+    await vi.advanceTimersByTimeAsync(300);
+    vi.mocked(session.patch).mockClear();
+
+    boot(2n);
+    flush();
+    if (first === "catalogue") {
+      arrive(11n);
+      flush();
+    }
+    publish({
+      ...current(),
+      workspace: {
+        ...current().workspace,
+        parkedPlacements: {
+          [surfaceWorkspaceRef("dev", 11n)]: {
+            mode: "floating",
+            rect: { x: 10, y: 10, width: 40, height: 50 },
+          },
+        },
+      },
+    });
+    flush();
+    if (first === "watch") arrive(11n);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(windowIds("[data-yas-pane-id]")).toEqual([]);
+    expect(windowIds("[data-yas-preview-assignment]")).toEqual([11n]);
+    expect(session.patch).not.toHaveBeenCalled();
   },
 );

@@ -4175,6 +4175,27 @@ function WorkspaceScreen(props: {
     { focus: string | null; soloedPaneId: string | null }
   >();
 
+  function changedPlacements(
+    stored: WorkspaceSessionWorkspace,
+    previous?: Pick<
+      WorkspaceSessionWorkspace,
+      "assignments" | "parkedPlacements"
+    >,
+  ): Set<string> {
+    // A previous boot can leave the same handle parked or assigned. Only
+    // ignore it if the peer left that placement unchanged.
+    const placed = new Set<string>();
+    for (const [pane, ref] of Object.entries(stored.assignments)) {
+      if (previous?.assignments[pane] !== ref) placed.add(ref);
+    }
+    for (const [ref, frame] of Object.entries(stored.parkedPlacements ?? {})) {
+      const before = previous?.parkedPlacements?.[ref];
+      if (before !== frame && JSON.stringify(before) !== JSON.stringify(frame))
+        placed.add(ref);
+    }
+    return placed;
+  }
+
   // Automatic splits can precede a peer's explicit placement by one turn.
   // Remove those insertions before merging, otherwise a speculative tree
   // change takes precedence over the peer's entire layout.
@@ -4184,15 +4205,7 @@ function WorkspaceScreen(props: {
     previous?: WorkspaceSessionWorkspace,
   ): WorkspaceSessionWorkspace {
     if (!unpublishedSurfaceArrivals.size || !current.layout) return current;
-    // Ignore unchanged handles. An earlier boot may have used the same id.
-    const placed = new Set([
-      ...Object.values(stored.assignments),
-      ...Object.keys(stored.parkedPlacements ?? {}),
-    ]);
-    for (const ref of Object.values(previous?.assignments ?? {}))
-      placed.delete(ref);
-    for (const ref of Object.keys(previous?.parkedPlacements ?? {}))
-      placed.delete(ref);
+    const placed = changedPlacements(stored, previous);
     const assignments = { ...current.assignments };
     const panes = new Map(
       Object.entries(assignments).map(([pane, ref]) => [ref, pane]),
@@ -4204,6 +4217,7 @@ function WorkspaceScreen(props: {
       return pane && assignment ? [{ ref, prior, pane, assignment }] : [];
     });
     if (!arrivals.some(({ ref }) => placed.has(ref))) return current;
+    const parked = { ...current.parkedPlacements };
     const initialFocus = current.focusedPaneId && live[current.focusedPaneId];
     let focus = initialFocus;
     let previousSolo: string | null = null;
@@ -4214,6 +4228,10 @@ function WorkspaceScreen(props: {
       previousSolo ??= prior.soloedPaneId;
       if (assignment === focus) focus = prior.focus;
       delete assignments[pane];
+      // Automatic placement also consumes any frame from an earlier boot.
+      // Undo that removal so it cannot override a peer's newly parked frame.
+      const frame = previous?.parkedPlacements?.[ref];
+      if (frame) parked[ref] = frame;
       if (placed.has(ref)) unpublishedSurfaceArrivals.delete(ref);
     }
     if (focus && focus !== initialFocus) {
@@ -4240,7 +4258,7 @@ function WorkspaceScreen(props: {
       assignments,
       retained,
     );
-    if (!pruned) return { ...current, assignments };
+    if (!pruned) return { ...current, assignments, parkedPlacements: parked };
     const remaining: Record<string, string> = {};
     for (const [from, to] of pruned.paneIdMap) {
       if (assignments[from]) remaining[to] = assignments[from];
@@ -4249,6 +4267,7 @@ function WorkspaceScreen(props: {
       ...current,
       layout: { ...current.layout, root: pruned.root },
       assignments: remaining,
+      parkedPlacements: parked,
       soloedPaneId: current.soloedPaneId
         ? (pruned.paneIdMap.get(current.soloedPaneId) ?? null)
         : previousSolo,
@@ -4277,14 +4296,11 @@ function WorkspaceScreen(props: {
   ))
     rememberSurfacePlacement(ref);
   function reconcileWatchedSurfacePlacements(next: WorkspaceSessionWorkspace) {
-    const previous = untrack(unresolvedLayoutAssignments);
-    const parked = untrack(parkedPlacements);
-    for (const [pane, ref] of Object.entries(next.assignments)) {
-      if (previous[pane] !== ref) rememberSurfacePlacement(ref);
-    }
-    for (const ref of Object.keys(next.parkedPlacements ?? {})) {
-      if (!parked[ref]) rememberSurfacePlacement(ref);
-    }
+    const placed = changedPlacements(next, {
+      assignments: untrack(unresolvedLayoutAssignments),
+      parkedPlacements: untrack(parkedPlacements),
+    });
+    for (const ref of placed) rememberSurfacePlacement(ref);
   }
 
   createTrackedEffect(() => {
@@ -4301,7 +4317,6 @@ function WorkspaceScreen(props: {
     const current = surfaces();
     const restoredAssignmentsResolved = assignmentsResolved();
     const readyConnections = readyConnIds();
-    const added: string[] = [];
     const liveTopLevels = new Set<string>();
     for (const surface of current) {
       const assignment = surfaceAssignment(
@@ -4321,18 +4336,20 @@ function WorkspaceScreen(props: {
           topLevel,
         )
       ) {
+        // Only the initial catalogue restores saved handles. A later boot
+        // can reuse a handle for a new, still unpublished window.
+        const restored =
+          initiallyRestoredSurfaces.has(assignment) &&
+          !initialSurfaceCataloguesComplete.has(surface.connectionId);
         if (
           shouldPlaceObservedSurface({
             restoringSavedLayout: restoringSavedSurfaceLayout,
             initialCataloguesComplete: initialSurfaceCataloguesComplete,
             connectionId: surface.connectionId,
-            explicitlyRestored: initiallyRestoredSurfaces.has(assignment),
+            explicitlyRestored: restored,
           })
         ) {
-          if (
-            props.workspaceSession &&
-            !initiallyRestoredSurfaces.has(assignment)
-          )
+          if (props.workspaceSession && !restored)
             unpublishedSurfaceArrivals.set(
               surfaceWorkspaceRefForId(surface.connectionId, surface.surfaceId),
               {
@@ -4340,26 +4357,15 @@ function WorkspaceScreen(props: {
                 soloedPaneId: untrack(layoutSoloedPaneId),
               },
             );
-          added.push(assignment);
+          if (restored && !restoredAssignmentsResolved)
+            deferredRestoredSurfacePlacements.add(assignment);
+          else pendingManagedWindowPlacements.add(assignment);
         }
       }
     }
     for (const connectionId of sampledSurfaceConnections()) {
       if (readyConnections.has(connectionId))
         initialSurfaceCataloguesComplete.add(connectionId);
-    }
-    for (const assignment of added) {
-      // LayoutContainer resolves stable references from the restored workspace.
-      // Everything else is a new live window and must be placed whether the
-      // catalogue populated before or after this effect's first run.
-      if (
-        initiallyRestoredSurfaces.has(assignment) &&
-        !restoredAssignmentsResolved
-      ) {
-        deferredRestoredSurfacePlacements.add(assignment);
-        continue;
-      }
-      pendingManagedWindowPlacements.add(assignment);
     }
     if (restoredAssignmentsResolved) {
       const shown = new Set(
