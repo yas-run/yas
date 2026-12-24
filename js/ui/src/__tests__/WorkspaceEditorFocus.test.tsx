@@ -178,6 +178,7 @@ beforeEach(() => {
     "ResizeObserver",
     class {
       observe() {}
+      unobserve() {}
       disconnect() {}
     },
   );
@@ -614,6 +615,34 @@ it("keeps a focused editor in place when a peer splits and resizes its pane", as
   }
 });
 
+it("keeps a parked terminal mounted while a peer opens a pending tab", async () => {
+  const editor = tabWorkspaceRef("dev", tabId("editor:/src/example.ts"));
+  const { current, publish } = await mountWatchedPane(editor);
+  const terminal = () =>
+    document.querySelector(
+      '[data-yas-preview-assignment] [data-terminal="dev:1"]',
+    );
+  const preview = terminal();
+  expect(preview).toBeTruthy();
+  const pending = tabId("editor:/src/pending.ts");
+  const read = vi
+    .spyOn(state.workspace, "kvFetch")
+    .mockImplementation(async (_, key) =>
+      key === `tabs/${pending}` ? new Promise<null>(() => {}) : null,
+    );
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      ...editorSplit(editor),
+      assignments: { "0": editor, "1": tabWorkspaceRef("dev", pending) },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(read).toHaveBeenCalledWith("dev", `tabs/${pending}`);
+  expect(terminal()).toBe(preview);
+});
+
 it("keeps a legacy main editor in the dock when a peer parks it", async () => {
   const put = vi.spyOn(state.workspace, "kvPut");
   const fetchTab = vi.spyOn(state.workspace, "kvFetch");
@@ -797,5 +826,124 @@ it("keeps an auto-filled terminal parked if a peer parks it during attach", asyn
   for (const [edit] of patch.mock.calls) {
     expect(edit.workspace).not.toHaveProperty("assignments");
     expect(edit.workspace).not.toHaveProperty("parkedPlacements");
+  }
+});
+
+it.each([false, true])(
+  "opens a watched web command in its reserved pane (floating: %s)",
+  async (floating) => {
+    const { current, publish, patch } = await mountWatchedPane(
+      terminalWorkspaceRef("dev", 1n),
+    );
+    const url = "localhost:8080";
+    publish({
+      ...current(),
+      workspace: {
+        ...current().workspace,
+        layout: {
+          name: "Web command",
+          root: {
+            type: "split",
+            direction: floating ? "workspace" : "horizontal",
+            children: [
+              { node: { type: "leaf" }, weight: 1 },
+              {
+                node: { type: "leaf", command: url },
+                weight: 1,
+                rect: floating
+                  ? { x: 10, y: 10, width: 40, height: 50 }
+                  : undefined,
+              },
+            ],
+          },
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(2);
+    expect(
+      document.querySelector('[data-yas-web-pane-host="pane:1"]'),
+    ).toBeTruthy();
+    expect(patch).toHaveBeenCalledWith(
+      {
+        workspace: {
+          assignments: {
+            "0": terminalWorkspaceRef("dev", 1n),
+            "1": tabWorkspaceRef("dev", tabId(`web:${url}`)),
+          },
+        },
+      },
+      expect.anything(),
+    );
+  },
+);
+
+it("keeps a parked web pane alive until its registry resolves after a watched restore", async () => {
+  const watch = vi.spyOn(state.workspace, "watchKv");
+  const bare = "web:localhost:8080";
+  const value = new TextEncoder().encode(bare);
+  const id = tabId(bare);
+  const ref = tabWorkspaceRef("dev", id);
+  const fetchTab = vi
+    .spyOn(state.workspace, "kvFetch")
+    .mockImplementation(async (_, key) =>
+      key === `tabs/${id}` ? { value } : null,
+    );
+  const { current, publish } = await mountWatchedPane(ref);
+  const preview = () =>
+    document.querySelector(
+      '[data-yas-preview-assignment="web:dev:localhost:8080"]',
+    );
+  const original = document.querySelector("iframe");
+  expect(original).toBeTruthy();
+  const win = original!.contentWindow;
+  expect(win).toBeTruthy();
+  const shown = current();
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      assignments: { "0": terminalWorkspaceRef("dev", 1n) },
+      parkedPlacements: { [ref]: { mode: "tiled" } },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(preview()).toBeTruthy();
+  expect(document.querySelector("iframe")).toBe(original);
+  fetchTab.mockImplementation(async (_, key) =>
+    key === `tabs/${id}` ? new Promise<null>(() => {}) : null,
+  );
+  publish(shown);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(preview()).toBeTruthy();
+  expect(document.querySelector("iframe")).toBe(original);
+  const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/");
+  tabs![2]!.onUpdate!({
+    snapshotDone: true,
+    live: new Map([
+      [
+        `tabs/${id}`,
+        { value, size: value.length, hash: new Uint8Array(32), mtimeNs: 1n },
+      ],
+    ]),
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(
+    document.querySelector('[data-yas-web-pane-host="pane:0"]'),
+  ).toBeTruthy();
+  expect(preview()).toBeNull();
+  expect(document.querySelector("iframe")).toBe(original);
+  for (const weight of [1, 2]) {
+    publish({
+      ...current(),
+      workspace: { ...current().workspace, ...editorSplit(ref, weight) },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(
+      document.querySelector('[data-yas-web-pane-host="pane:1"]'),
+    ).toBeTruthy();
+    expect(preview()).toBeNull();
+    expect(document.querySelector("iframe")).toBe(original);
+    expect(original!.contentWindow).toBe(win);
   }
 });

@@ -290,11 +290,15 @@ it.each([1n, null])(
   },
 );
 
-async function mountSurfacePair(soloedPaneId: string | null = null) {
+async function mountSurfacePair(
+  soloedPaneId: string | null = null,
+  parked?: bigint,
+) {
   const { select, arrive, boot } = mount();
   arrive(7n);
   arrive(9n);
-  const session = binding(7n);
+  if (parked) arrive(parked);
+  const session = binding(7n, parked);
   const record = session.current();
   record.workspace.layout = {
     name: "Split",
@@ -794,4 +798,24 @@ it("returns focus to a reserved pane when a peer parks a new arrival", async () 
   expect(windowIds("[data-yas-pane-id]")).toEqual([15n, 9n]);
   expect(windowIds("[data-yas-pane-focused]")).toEqual([15n]);
   expect(session.patch).not.toHaveBeenCalled();
+});
+
+it("keeps parked previews mounted during peer resizes and swaps", async () => {
+  const { current, publish, swap } = await mountSurfacePair(null, 11n);
+  const preview = () =>
+    document.querySelector(
+      '[data-yas-preview-assignment] [data-surface-id="11"]',
+    );
+  const parked = preview();
+  expect(parked).toBeTruthy();
+  const next = structuredClone(current());
+  const root = next.workspace.layout!.root;
+  if (root.type !== "split") throw new Error("expected a split");
+  root.children[0].weight = 2;
+  publish(next);
+  flush();
+  expect(preview()).toBe(parked);
+  swap();
+  expect(windowIds("[data-yas-preview-assignment]")).toEqual([11n]);
+  expect(preview()).toBe(parked);
 });

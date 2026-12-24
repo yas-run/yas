@@ -194,6 +194,8 @@ the registry entry arrives or the pane is reassigned or removed. A pending
 lookup follows the tab as it moves. Once the registry watch supplies the
 tab, the browser can save edits without waiting for that lookup. Resolving
 a tab from the registry leaves its recency and other open views unchanged.
+Parked previews stay mounted during peer resizes and pane moves. A parked
+web page keeps its iframe while a restore waits for the tab registry.
 Opening a reserved tab locally fills its existing pane. A peer closing the
 tab removes its fallback dock entry once a complete registry snapshot shows
 the tab is gone, even if a pending lookup returns the old entry later.
@@ -206,7 +208,8 @@ Discrete edits publish after the current UI turn. During a resize, the
 browser sends the latest geometry at most once per 50 ms. Initial hydration
 and terminal creation hold back incomplete layouts until their pane
 assignments are ready. Tiled and floating command panes reserve their
-destinations while launching. If a peer removes the destination, the
+destinations while launching. A URL command opens in its reserved pane
+without adding an empty tab. If a peer removes the destination, the
 remaining layout can be saved immediately. If the peer has already placed
 the new terminal, its placement survives the delayed creation response.
 Dragging a view into another pane or onto the dock follows that view when

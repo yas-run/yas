@@ -2205,6 +2205,24 @@ function WorkspaceScreen(props: {
     });
     if (changed) setLocalTabs(retained);
   });
+
+  // A watch replaces pane paths before LayoutContainer publishes the new
+  // live aliases. During that handoff, use the incoming stable references
+  // to keep parked previews mounted and displayed views out of the dock.
+  const dockAssignments = createMemo(() => {
+    const current = layoutAssignments();
+    const resolved = current != null && assignmentsResolved();
+    const refs =
+      !resolved && layoutRevision() > 0
+        ? new Set(Object.values(unresolvedLayoutAssignments()))
+        : null;
+    return {
+      live: new Set(Object.values(current?.assignments ?? {})),
+      refs,
+      ready: resolved || refs != null,
+    };
+  });
+
   /**
    * The dock: every open tab, on every connected host, that this client is not
    * currently displaying. DERIVED, not stored — which is the whole point:
@@ -2213,17 +2231,19 @@ function WorkspaceScreen(props: {
    * without this one having done anything.
    */
   const backgroundTiles = createMemo<string[]>(() => {
-    const displayed = new Set<string>();
-    for (const v of Object.values(layoutAssignments()?.assignments ?? {})) {
-      if (typeof v === "string") displayed.add(v);
-    }
+    const { live, refs } = dockAssignments();
+    // Once the new panes exist, keep a reserved tab in the dock until it
+    // actually resolves. Its preview may own a live iframe during the wait.
+    const remapping = !layoutAssignments();
     const at = activeTile();
-    if (at) displayed.add(at);
     const out: string[] = [];
     const seen = new Set<string>();
     const take = (a: string) => {
-      if (displayed.has(a) || seen.has(a) || closingTabs.isClosing(a)) return;
+      if (out.length >= BACKGROUND_TILES_MAX) return;
+      if (a === at || live.has(a) || seen.has(a) || closingTabs.isClosing(a))
+        return;
       if (!isTileAssignment(a) && !isWebAssignment(a)) return;
+      if (remapping && refs?.has(stableTabRef(a) ?? "")) return;
       seen.add(a);
       out.push(a);
     };
@@ -2232,7 +2252,7 @@ function WorkspaceScreen(props: {
     // registry doesn't know about, which on a kv-less host is all of it.
     for (const tab of openTabs()) take(tab.assignment);
     for (const tab of localTabs()) take(tab.assignment);
-    return out.slice(0, BACKGROUND_TILES_MAX);
+    return out;
   });
   createEffect(
     () => new Set(openTabs().map((tab) => tab.assignment)),
@@ -2463,32 +2483,17 @@ function WorkspaceScreen(props: {
     const covered = activeTile() != null;
     const fid = covered ? null : focusedSurfaceId();
     const fConnId = covered ? null : focusedSurfaceConnId();
-    // Collect surface keys assigned to panes.
-    const al = activeLayout();
-    const la = layoutAssignments();
-    if (al) {
-      // An initial empty snapshot precedes stable-reference resolution. Do
-      // not open thumbnail streams for windows about to fill the main panes.
-      // A missing assignment snapshot cannot prove that anything is parked.
-      // Returning a stale previous list kept the empty shelf mounted forever
-      // when a layout remount never published another value.
-      if (!la || !assignmentsResolved()) return [];
-    }
-    const inPane = new Set<string>();
-    if (la) {
-      for (const v of Object.values(la.assignments)) {
-        if (v && isSurfaceAssignment(v)) {
-          const parsed = parseSurfaceAssignment(v);
-          if (parsed) inPane.add(`${parsed.connectionId}:${parsed.surfaceId}`);
-        }
-      }
-    }
+    const { live, refs, ready } = dockAssignments();
+    // Initial hydration cannot yet tell us which windows are parked.
+    if (activeLayout() && !ready) return [];
     return surfaces().filter(
       (s) =>
         !(
           s.surfaceId === fid &&
           (fConnId == null || s.connectionId === fConnId)
-        ) && !inPane.has(`${s.connectionId}:${s.surfaceId}`),
+        ) &&
+        !live.has(surfaceAssignment(s.connectionId, s.surfaceId)) &&
+        !refs?.has(surfaceWorkspaceRefForId(s.connectionId, s.surfaceId)),
     );
   });
 
@@ -2539,20 +2544,19 @@ function WorkspaceScreen(props: {
     mainTerminalParked() ? null : wsState().focusedSessionId;
 
   const offScreenSessions = createMemo<YasSession[]>(() => {
-    const al = activeLayout();
-    const la = layoutAssignments();
     const sess = sessions();
-    if (al) {
-      // Do not let a previous layout's parked list keep an empty shelf alive.
-      // The mounted LayoutContainer must resolve its restored assignments
-      // before a missing session assignment means the terminal is parked.
-      if (!la || !assignmentsResolved()) return [];
-      const assigned = new Set<SessionId>(
-        Object.values(la.assignments).filter(
-          (id): id is SessionId => id != null && !isSurfaceAssignment(id),
-        ),
+    if (activeLayout()) {
+      const { live, refs, ready } = dockAssignments();
+      if (!ready) return [];
+      return sess.filter(
+        (s) =>
+          s.state !== "closed" &&
+          !live.has(s.id) &&
+          !(
+            s.ptyId != null &&
+            refs?.has(terminalWorkspaceRefForPtyId(s.connectionId, s.ptyId))
+          ),
       );
-      return sess.filter((s) => s.state !== "closed" && !assigned.has(s.id));
     }
     // When a surface or a tile is focused the terminal it displaced is
     // off-screen — as is the parked one, which is the whole point of

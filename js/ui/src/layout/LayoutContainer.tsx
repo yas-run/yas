@@ -1318,6 +1318,15 @@ export function LayoutContainer(props: {
     // before the live assignment arrives. Center drops must group with them.
     if (!paneOccupied(sourcePaneId) || paneOwner(value)) return false;
     const sourceValue = layoutState().assignments[sourcePaneId] ?? null;
+    // A URL command opens through the same path as a dock drop. Let it
+    // fill its own reservation instead of grouping with its empty launcher.
+    const web = parseWebAssignment(value);
+    if (
+      web?.connectionId === props.connectionId &&
+      canCreateTerminal(sourcePaneId) &&
+      panes().find(({ id }) => id === sourcePaneId)?.leaf.command === web.url
+    )
+      return false;
     const inserted = insertTabAtPane(root(), sourcePaneId);
     if (!inserted) return false;
 
