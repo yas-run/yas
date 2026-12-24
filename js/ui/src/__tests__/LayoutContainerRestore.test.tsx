@@ -93,11 +93,15 @@ describe("layout assignment hydration", () => {
     expect(assignments?.assignments).toEqual({ "0": expected });
   });
 
-  it("keeps a split when its tab registers after the first snapshot", async () => {
+  async function mountReservedTab() {
     const [registered, register] = createSignal(false);
     const url = "https://example.test/";
     const assignment = webAssignment("dev", url);
     const change = vi.fn();
+    let open!: (value: string, paneId: string) => boolean;
+    let addFloating!: (value: string) => boolean;
+    let move!: (value: string, paneId: string) => void;
+    let assignments: LayoutAssignments | undefined;
     dispose = render(
       () => (
         <LayoutContainer
@@ -113,12 +117,25 @@ describe("layout assignment hydration", () => {
             },
           }}
           onLayoutChange={change}
+          onOpenInContainer={(fn) => {
+            open = fn;
+          }}
+          onAddFloatingWindow={(fn) => {
+            addFloating = fn;
+          }}
+          onMoveToPane={(fn) => {
+            move = fn;
+          }}
+          onAssignmentsChange={(next) => {
+            assignments = next;
+          }}
           connectionId="dev"
           palette={PALETTES[0]}
           fontFamily="monospace"
           fontSize={14}
           focusedSessionId="parked"
           lruSessionIds={["parked"]}
+          storedSoloedPaneId="0"
           storedAssignments={{
             "0": terminalWorkspaceRef("dev", 7n),
             "1": tabWorkspaceRef("dev", tabId(`web:${url}`)),
@@ -132,10 +149,43 @@ describe("layout assignment hydration", () => {
     );
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(change).not.toHaveBeenCalled();
-    register(true);
-    flush();
-    expect(
-      document.querySelector('[data-yas-web-pane-host="pane:1"]'),
-    ).toBeTruthy();
-  });
+    return {
+      assignment,
+      change,
+      assignments: () => assignments?.assignments,
+      watch: () => register(true),
+      open: () => open(assignment, "0"),
+      float: () => addFloating(assignment),
+      move: () => move(assignment, "0"),
+    };
+  }
+
+  it.each(["watch", "open", "float", "move"] as const)(
+    "reuses a reserved pane for a late tab on %s",
+    async (action) => {
+      const mounted = await mountReservedTab();
+      mounted[action]();
+      flush();
+      const pane = action === "move" ? "0" : "1";
+      const host = document.querySelector(
+        `[data-yas-web-pane-host="pane:${pane}"]`,
+      );
+      expect(host).toBeTruthy();
+      // A watch must leave the other pane soloed, but selecting the tab
+      // explicitly should reveal and focus it.
+      expect(!!host?.closest('[style*="display: none"]')).toBe(
+        action === "watch",
+      );
+      expect(!!host?.closest("[data-yas-pane-focused]")).toBe(
+        action !== "watch",
+      );
+      mounted.watch();
+      flush();
+      expect(mounted.change).not.toHaveBeenCalled();
+      expect(mounted.assignments()).toEqual({
+        [pane]: mounted.assignment,
+        [action === "move" ? "1" : "0"]: "parked",
+      });
+    },
+  );
 });

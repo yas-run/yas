@@ -71,6 +71,8 @@ export interface LayoutTreeCtx {
   surfaceZoomMode: SurfaceZoomMode;
   surfaceTouchMode: SurfaceTouchMode;
   tabMemory: Record<string, number>;
+  /** Focus and title follow the active view of a nested group. */
+  preferredPane: (ids: readonly string[]) => string;
   onRender?: (renderMs?: number) => void;
   /** Called with each terminal pane's surface as it mounts (and null as it
    *  unmounts), so the workspace can attach hyperlink hover and activation to

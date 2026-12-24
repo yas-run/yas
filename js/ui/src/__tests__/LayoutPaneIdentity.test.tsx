@@ -338,17 +338,25 @@ it.each(["stale", "missing"] as const)(
   },
 );
 
-it.each(["tabs", "stacking"] as const)(
-  "keeps the active child of unfocused %s when a peer reorders it",
-  async (direction) => {
+it.each([
+  { direction: "tabs", floating: false },
+  { direction: "stacking", floating: false },
+  { direction: "tabs", floating: true },
+  { direction: "stacking", floating: true },
+] as const)(
+  "keeps the active child of unfocused $direction when a peer reorders it (floating: $floating)",
+  async ({ direction, floating }) => {
     const layout: WorkspaceLayout = {
       name: "Tabs and sibling",
       root: {
         type: "split",
-        direction: "horizontal",
+        direction: floating ? "workspace" : "horizontal",
         children: [
           { node: { type: "leaf" }, weight: 1 },
           {
+            rect: floating
+              ? { x: 10, y: 10, width: 60, height: 50 }
+              : undefined,
             node: {
               type: "split",
               direction,
@@ -401,5 +409,15 @@ it.each(["tabs", "stacking"] as const)(
     await Promise.resolve();
     expect(active.closest('[data-yas-pane-id="1.0"]')).toBeTruthy();
     expect(active.closest('[style*="display: none"]')).toBeNull();
+    if (floating) {
+      // Return the same resource to the second tab while the frame is unfocused.
+      reorder(false);
+      await Promise.resolve();
+      const frame = active.closest("[data-yas-floating-frame-index]")!;
+      frame.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      await Promise.resolve();
+      expect(active.closest('[style*="display: none"]')).toBeNull();
+      expect(active.closest("[data-yas-pane-focused]")).toBeTruthy();
+    }
   },
 );
