@@ -334,6 +334,28 @@ describe("YasNativeWorkspaceConnection", () => {
     },
   );
 
+  it("keeps a closed terminal on the boot where it was live", () => {
+    const connection = Object.assign(
+      Object.create(YasNativeWorkspaceConnection.prototype),
+      {
+        id: "home",
+        records: new Map(),
+        sessions: new Map(),
+        store: { freeTerminal: vi.fn() },
+        desiredTerminalViews: new Set(),
+        closeView: vi.fn(),
+        refreshSnapshot: vi.fn(),
+      },
+    );
+    connection.applyTerminalCatalog([{ handle: 1n, lifecycle: 0 }], 1n);
+    // A restarted server initially reports an empty catalogue.
+    connection.applyTerminalCatalog([], 2n);
+    expect(connection.sessions.get("home:terminal:1")).toMatchObject({
+      state: "closed",
+      bootGeneration: 1n,
+    });
+  });
+
   it("only carries surface closes across snapshots of the same server boot", () => {
     const { connection, lifecycle } = surfaceTestConnection(vi.fn());
     const store = new SurfaceStore();

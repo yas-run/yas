@@ -2820,6 +2820,9 @@ export class YasNativeWorkspaceConnection {
   ): Promise<void> {
     if (!this.isCurrentFamilyInitialization(epoch)) return;
     if (bumpGeneration) this.generation++;
+    const boot = this.session.hello
+      ? bootIdAsBigInt(this.session.hello.bootId)
+      : undefined;
     this.removeCatalog?.();
     this.removeCatalog = null;
     if (this.supportsTerminalCatalogue()) {
@@ -2831,7 +2834,7 @@ export class YasNativeWorkspaceConnection {
         // deleted its terminals. Keep the last presentation through reconnect
         // until a complete authoritative snapshot replaces it.
         if (catalog.revision !== 0n)
-          this.applyTerminalCatalog(catalog.terminals);
+          this.applyTerminalCatalog(catalog.terminals, boot);
       });
       // Installing WATCH is not hydration. Its Result can arrive before the
       // initial STATE snapshot, and publishing `ready` in that gap lets the UI
@@ -2858,9 +2861,6 @@ export class YasNativeWorkspaceConnection {
       // one, so no acknowledgement may compare against the previous epoch.
       this.surfaceCatalogRevision = 0n;
       this.pendingSurfaceResizeApplied = [];
-      const boot = this.session.hello
-        ? bootIdAsBigInt(this.session.hello.bootId)
-        : undefined;
       this.removeSurfaceCatalog = surface.catalog.subscribe((catalog) => {
         if (catalog.revision !== 0n)
           this.applySurfaceCatalog(catalog.surfaces, catalog.revision, boot);
@@ -2972,7 +2972,10 @@ export class YasNativeWorkspaceConnection {
     }
   }
 
-  private applyTerminalCatalog(records: readonly YasTerminalRecord[]): void {
+  private applyTerminalCatalog(
+    records: readonly YasTerminalRecord[],
+    boot?: bigint,
+  ): void {
     const live = new Set(records.map((record) => record.handle));
     for (const [handle, previous] of this.records) {
       if (live.has(handle)) continue;
@@ -2990,7 +2993,7 @@ export class YasNativeWorkspaceConnection {
       const previous = this.records.get(record.handle);
       this.records.set(record.handle, record);
       const id = this.sessionId(record.handle);
-      this.sessions.set(id, this.publicSession(record));
+      this.sessions.set(id, this.publicSession(record, boot));
       // Initial hydration establishes a baseline. A bell that rang hours
       // before this viewer attached must not light up on every reload.
       if (
@@ -3851,13 +3854,14 @@ export class YasNativeWorkspaceConnection {
     await state.view.close().catch(() => undefined);
   }
 
-  private publicSession(record: YasTerminalRecord): YasSession {
+  private publicSession(record: YasTerminalRecord, boot?: bigint): YasSession {
     const id = this.sessionId(record.handle);
     const previous = this.sessions.get(id);
     return {
       id,
       connectionId: this.id,
       ptyId: record.handle,
+      bootGeneration: boot,
       generation: record.generation,
       progress: record.progress,
       badge: record.badge,

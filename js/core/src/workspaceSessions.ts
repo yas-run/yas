@@ -646,35 +646,42 @@ function rebaseLayoutNode(
   // Tiling the first window changes no assignments. Tiling a different
   // window shifts its predecessors, even when their frames are identical.
   // Take displaced frames from the client that supplied their occupants.
-  let moved: Map<number, LayoutSplit> | undefined;
+  let moved: Map<number, LayoutSplit | null> | undefined;
   let shared: Map<number, number> | undefined;
   if (owners && (localMode || remoteMode || base.direction === "workspace")) {
-    const origins = new Map<string, number>();
-    if ((localMode || remoteMode) && owners.base) {
-      for (const [pane, ref] of Object.entries(owners.base))
-        origins.set(ref, Number.parseInt(pane, 10));
-      shared = new Map();
-    }
+    // A group can keep its frame even if all of its tabs change paths.
+    const windows = (assignments: Record<string, string>) => {
+      const byRef = new Map<string, number>();
+      for (const [pane, ref] of Object.entries(assignments))
+        byRef.set(ref, Number.parseInt(pane, 10));
+      return byRef;
+    };
+    const origins =
+      localMode && remoteMode && owners.base ? windows(owners.base) : undefined;
+    const localWindows = windows(owners.local);
+    const remoteWindows = windows(owners.remote);
     moved = new Map();
     for (const [pane, ref] of Object.entries(owners.merged)) {
       const index = Number.parseInt(pane, 10);
-      // A parked window's slot can be reused without a mode change.
-      if (!shared && (!base.children[index]?.rect || pane.includes(".")))
-        continue;
-      if (owners.local[pane] !== ref) moved.set(index, remote);
-      else if (owners.remote[pane] !== ref) moved.set(index, local);
-      else {
-        // Both clients kept this window, possibly at a new index.
-        // Compare drags with its own former geometry. Replacing another
-        // pane in the group still leaves its dividers available to merge.
-        const origin = origins.get(ref);
-        if (
-          origin != null &&
-          base.children[origin] &&
-          (origin === index || (localMode && remoteMode))
-        )
-          shared?.set(index, origin);
-      }
+      if (!localMode && !remoteMode && !base.children[index]?.rect) continue;
+      const source =
+        localWindows.get(ref) !== index
+          ? remote
+          : remoteWindows.get(ref) !== index
+            ? local
+            : null;
+      // If both clients still have a tab in the merged group, the frame
+      // survives on both sides. A replacement has a single source.
+      const previous = moved.get(index);
+      moved.set(
+        index,
+        previous === undefined || previous === source ? source : null,
+      );
+      // Both clients can shift the same window to a new slot when tiling.
+      // Compare drags with that window's former geometry.
+      const origin = origins?.get(ref);
+      if (!source && origin != null && base.children[origin])
+        (shared ??= new Map()).set(index, origin);
     }
   }
 
@@ -691,16 +698,18 @@ function rebaseLayoutNode(
       const origin = shared?.get(i);
       const before = base.children[origin ?? i];
       const placed = placement?.children[i];
-      const movedFrame =
-        origin == null ? moved?.get(i)?.children[i] : undefined;
-      // A switch to tiling can include a drag of another window. If its
-      // slot stayed floating, use the frame from the winning occupant.
-      if (movedFrame?.rect && placed?.rect) return movedFrame;
+      const movedFrame = moved?.get(i)?.children[i];
+      // Tiling one window can include a drag of another. Keep the chosen
+      // mode, but take a replacement's frame from the client that placed it.
+      if (movedFrame)
+        return placed && !!placed.rect !== !!movedFrame.rect
+          ? placed
+          : movedFrame;
       const frame =
         placed && (layer || !sameLayoutRect(before.rect, placed.rect))
           ? placed
-          : movedFrame;
-      if (frame && (movedFrame || frame.node.type === "leaf")) return frame;
+          : undefined;
+      if (frame?.node.type === "leaf") return frame;
       const edited = local.children[i];
       const node = rebaseLayoutNode(before.node, edited.node, child.node);
       if (frame) return { ...frame, node };
@@ -1173,8 +1182,8 @@ export class WorkspaceSessionStore {
     Set<WorkspaceSessionAttachment>
   >();
   private entries = new Map<string, IndexedSession>();
-  // A null marker keeps an evicted attachment under verification without
-  // retaining its document outside the catalogue's byte and entry budgets.
+  // A null marker requires verification before accepting another watch
+  // value, even if the cached document was evicted to meet catalogue limits.
   private pending = new Map<string, PendingSession | null>();
   private readonly verifyOnReturn = new Map<
     string,
@@ -1686,7 +1695,7 @@ export class WorkspaceSessionStore {
     const next = new Map<string, IndexedSession>();
     const confirmedDeletes = new Map<
       string,
-      WorkspaceSessionHash | undefined
+      WorkspaceSessionKvEntry | undefined
     >();
     const quarantined = new Map<string, WorkspaceSessionInvalidRecord>();
     let retainedBytes = 0;
@@ -1719,8 +1728,11 @@ export class WorkspaceSessionStore {
       // Every layout edit reconciles the entire prefix. Unchanged documents
       // above the inline limit would otherwise need a round trip per edit.
       const cached = pending?.indexed ?? this.entries.get(id);
+      const verifyOnReturn = this.verifyOnReturn.has(id);
       if (
         cached &&
+        pending !== null &&
+        !verifyOnReturn &&
         entry.size === cached.byteLength &&
         workspaceSessionHashesEqual(entry.hash, cached.hash)
       ) {
@@ -1760,10 +1772,10 @@ export class WorkspaceSessionStore {
           kv,
           id,
           entry,
-          pending !== undefined || this.verifyOnReturn.has(id),
+          pending !== undefined || verifyOnReturn,
         );
         if (!loaded) {
-          confirmedDeletes.set(id, entry.hash);
+          confirmedDeletes.set(id, entry);
           continue;
         }
         if (
@@ -1799,7 +1811,10 @@ export class WorkspaceSessionStore {
     }
     for (const id of unseen) {
       let pending = this.pending.get(id);
-      if (!pending && (this.entries.has(id) || !this.attachments.has(id)))
+      if (
+        pending === undefined &&
+        (this.entries.has(id) || !this.attachments.has(id))
+      )
         continue;
       // Even an acknowledged document can be evicted. Keep its subscription
       // under verification until we confirm deletion or readmit it. A full
@@ -1809,7 +1824,7 @@ export class WorkspaceSessionStore {
       try {
         const fetched = await this.fetchIndexed(kv, id);
         if (!fetched) {
-          confirmedDeletes.set(id, pending?.indexed.hash);
+          confirmedDeletes.set(id, undefined);
           this.pending.delete(id);
           continue;
         }
@@ -1844,24 +1859,32 @@ export class WorkspaceSessionStore {
       retainedBytes += pending.indexed.retainedBytes;
       next.set(id, pending.indexed);
     }
-    // A restore can overtake a snapshot while an unrelated fetch runs.
-    // Keep existing subscriptions until the queued pass reads that record,
-    // unless a direct lookup already confirmed the deletion.
-    if (
-      this.pendingReconcile &&
-      records.length < WORKSPACE_SESSION_MAX_CATALOG_ENTRIES
-    ) {
+    if (!this.started || generation !== this.openGeneration) return;
+    // A restore can overtake a snapshot or even a lookup that saw a
+    // deletion. Keep the subscription until the queued pass verifies that
+    // the new entry is a restore, not a delayed write acknowledgement.
+    if (this.pendingReconcile) {
       for (const id of this.attachments.keys()) {
-        const key = workspaceSessionKey(id);
-        if (
-          unseen.has(id) &&
-          !confirmedDeletes.has(id) &&
-          this.pendingReconcile.mirror.live.has(key)
-        )
+        const queued = this.pendingReconcile.mirror.live.get(
+          workspaceSessionKey(id),
+        );
+        if (!queued) continue;
+        if (confirmedDeletes.has(id)) {
+          // A restore can have the same content hash. Conversely, an
+          // unrelated update can rebuild the mirror with fresh objects.
+          const observed = confirmedDeletes.get(id);
+          if (
+            observed?.mtimeNs === queued.mtimeNs &&
+            workspaceSessionHashesEqual(observed.hash, queued.hash)
+          )
+            continue;
+          confirmedDeletes.delete(id);
+          this.pending.set(id, null);
+        } else if (!unseen.has(id)) continue;
+        if (records.length < WORKSPACE_SESSION_MAX_CATALOG_ENTRIES)
           preserveLastGood(id);
       }
     }
-    if (!this.started || generation !== this.openGeneration) return;
     // The mirror can still predate an evicted write. Verify its next inline
     // value before readmission, even if the warning list was also full.
     for (const id of this.pending.keys()) {
@@ -1875,10 +1898,10 @@ export class WorkspaceSessionStore {
     }
     // A delayed edit can reach the live mirror during any fetch above.
     // Mark that version absent before notifying the attachment of deletion.
-    for (const [id, hash] of confirmedDeletes) {
+    for (const [id, entry] of confirmedDeletes) {
       this.rememberRemoval(
         id,
-        mirror.live.get(workspaceSessionKey(id))?.hash ?? hash,
+        mirror.live.get(workspaceSessionKey(id))?.hash ?? entry?.hash,
       );
     }
     this.commitCatalog(next, quarantined);
@@ -2021,10 +2044,27 @@ export class WorkspaceSessionStore {
     }
   }
 
-  private removeLocal(id: string, hash = this.entries.get(id)?.hash): void {
-    this.pending.delete(id);
+  private removeLocal(id: string, deletedHash?: WorkspaceSessionHash): void {
     const key = workspaceSessionKey(id);
-    this.rememberRemoval(id, this.watch?.mirror.live.get(key)?.hash ?? hash);
+    // A missing point read may also have been overtaken by a restore.
+    // Fail that operation, but let the queued watch verify the current
+    // entry before detaching an existing subscriber. A successful CAS
+    // delete is definitive for this attachment.
+    if (
+      !deletedHash &&
+      this.attachments.has(id) &&
+      this.pendingReconcile?.mirror.live.has(key)
+    ) {
+      this.pending.set(id, null);
+      return;
+    }
+    this.pending.delete(id);
+    this.rememberRemoval(
+      id,
+      this.watch?.mirror.live.get(key)?.hash ??
+        deletedHash ??
+        this.entries.get(id)?.hash,
+    );
     if (
       !this.entries.has(id) &&
       !this.invalidRecords.has(key) &&

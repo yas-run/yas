@@ -22,6 +22,7 @@ interface FakeWatch {
 function fakeWorkspace() {
   const watches = new Map<string, FakeWatch>();
   const workspace = {
+    getConnection: (): object => workspace,
     watchKv(
       connectionId: string,
       prefix: string,
@@ -126,6 +127,13 @@ describe("createOpenTabs", () => {
       a.live.delete(key);
       if (deleteFirst) a.push();
       a.push(false);
+      if (!deleteFirst) {
+        await settle();
+        expect(tabs.forDock().map((t) => t.assignment)).toEqual([
+          "editor:box:/src/a.rs",
+          "editor:hub:/src/a.rs",
+        ]);
+      }
       b.live.delete(key);
       b.push();
       await settle();
@@ -200,6 +208,83 @@ describe("createOpenTabs", () => {
     dispose();
   });
 
+  it.each([false, true])(
+    "keeps dock entries across generations until the new snapshot (disconnect: %s)",
+    async (disconnect) => {
+      const { workspace, watches } = fakeWorkspace();
+      const [conns, setConns] = createSignal([
+        { ...conn("box"), generation: 1 },
+      ]);
+      const { tabs, dispose } = createRoot((dispose) => ({
+        tabs: createOpenTabs(workspace as never, conns),
+        dispose,
+      }));
+      await settle();
+      const first = watches.get("box")!;
+      const key = "tabs/aaaa1111";
+      first.live.set(key, entry("web:localhost:8080", 10n));
+      first.push();
+      await settle();
+      expect(tabs()).toHaveLength(1);
+      const original = tabs.forDock()[0];
+      if (disconnect) {
+        setConns([
+          {
+            ...conn("box", { ready: false, supportsKv: false }),
+            generation: 2,
+          },
+        ]);
+        await settle();
+        expect(first.closed).toBe(true);
+        expect(tabs()).toEqual([]);
+        expect(tabs.forDock()).toEqual([original]);
+      }
+      setConns([{ ...conn("box"), generation: 2 }]);
+      await settle();
+      expect(first.closed).toBe(true);
+      const second = watches.get("box")!;
+      expect(second).not.toBe(first);
+      first.live.clear();
+      first.push();
+      second.push(false);
+      await settle();
+      expect(tabs()).toEqual([]);
+      expect(tabs.forDock()).toEqual([original]);
+      expect(tabs.lastKnownRegistration("box", key)).toBe(true);
+      second.push();
+      await settle();
+      expect(tabs.forDock()).toEqual([]);
+      expect(tabs.lastKnownRegistration("box", key)).toBe(false);
+      dispose();
+    },
+  );
+
+  it("reopens a watch when a connection is replaced under the same name and generation", async () => {
+    const { workspace, watches } = fakeWorkspace();
+    const [conns, setConns] = createSignal([conn("box")]);
+    const { tabs, dispose } = createRoot((dispose) => ({
+      tabs: createOpenTabs(workspace as never, conns),
+      dispose,
+    }));
+    await settle();
+    const first = watches.get("box")!;
+    first.live.set("tabs/aaaa1111", entry("editor:/src/a.rs", 10n));
+    first.push();
+    await settle();
+    expect(tabs()).toHaveLength(1);
+    const replacement = {};
+    workspace.getConnection = () => replacement;
+    setConns([conn("box")]);
+    await settle();
+    expect(first.closed).toBe(true);
+    expect(tabs()).toEqual([]);
+    const second = watches.get("box")!;
+    second.push();
+    await settle();
+    expect(tabs.forDock()).toEqual([]);
+    dispose();
+  });
+
   it("closes the watch when its connection goes away", async () => {
     const { workspace, watches } = fakeWorkspace();
     const [conns, setConns] = createSignal([conn("box")]);
@@ -220,6 +305,7 @@ describe("createOpenTabs", () => {
     await settle();
     expect(watches.get("box")!.closed).toBe(true);
     expect(tabs()).toEqual([]);
+    expect(tabs.forDock()).toEqual([]);
     dispose();
   });
 

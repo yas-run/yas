@@ -1147,6 +1147,51 @@ describe("WorkspaceSessionStore", () => {
     expect(attachment.getSnapshot()).toEqual(restored);
   });
 
+  it.each(["watch", "attach", "update"])(
+    "keeps the subscription when a restore overtakes a missing %s result",
+    async (operation) => {
+      const backend = new FakeKvBackend();
+      const kv = backend.client();
+      const store = new WorkspaceSessionStore(kv);
+      await store.start();
+      const created = await store.create({ id: id(1) });
+      const attachment = await store.attach(created.id);
+      const [watch] = backend.watches;
+      backend.watches.delete(watch);
+      const key = `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`;
+      const original = backend.entries.get(key)!;
+      await store.rename(created.id, "Pending");
+      backend.deleteRaw(key);
+
+      // The lookup observed the deletion, but a peer restores the original
+      // bytes before the lookup response. The content hash matches the
+      // entry at the start of this pass.
+      const fetch = kv.kvFetch;
+      vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+        const result = fetch(key);
+        backend.entries.set(key, {
+          ...original,
+          mtimeNs: original.mtimeNs + 10_000n,
+        });
+        backend.watches.add(watch);
+        backend.finishSnapshot();
+        return result;
+      });
+      if (operation === "watch") watch.options.onUpdate?.(watch.mirror);
+      else {
+        const request =
+          operation === "attach"
+            ? store.attach(created.id)
+            : store.rename(created.id, "Too late");
+        await expect(request).rejects.toBeInstanceOf(
+          WorkspaceSessionNotFoundError,
+        );
+      }
+      await vi.waitFor(() => expect(store.get(created.id)).toEqual(created));
+      expect(attachment.getSnapshot()).toEqual(created);
+    },
+  );
+
   it("reports confirmed absence to the attachment even when a delayed edit arrives during verification", async () => {
     const backend = new FakeKvBackend();
     const kv = backend.client();
@@ -1172,8 +1217,7 @@ describe("WorkspaceSessionStore", () => {
       return fetch(key);
     });
     watch.options.onUpdate?.(watch.mirror);
-    await settle();
-    expect(presence).toEqual(["absent"]);
+    await vi.waitFor(() => expect(presence).toEqual(["absent"]));
   });
 
   it("keeps a deleted workspace out of a mirror that predates its last edit", async () => {
@@ -1469,7 +1513,7 @@ describe("WorkspaceSessionStore", () => {
       type: "split" as const,
       direction: "workspace" as const,
       children: positions.map((x) => ({
-        node: { type: "leaf" as const },
+        node: { type: "leaf" } as LayoutNode,
         weight: 1,
         ...(x === null ? {} : { rect: { x, y: 10, width: 30, height: 40 } }),
       })),
@@ -1640,6 +1684,75 @@ describe("WorkspaceSessionStore", () => {
       },
     };
   }
+
+  it.each(["local", "peer"])(
+    "keeps the winning window's frame when the %s client floats the left pane and the other floats the right",
+    async (source) => {
+      const store = new WorkspaceSessionStore(new FakeKvBackend().client());
+      await store.start();
+      const initial = workspace({ ...split("horizontal"), name: "Floating" });
+      initial.assignments = { "0": "A", "1": "B" };
+      const created = await store.create({ id: id(1), workspace: initial });
+      // Only floating the left pane changes the assignments.
+      const left = {
+        layout: frames(null, 10),
+        assignments: { "0": "B", "1": "A" },
+      };
+      const right = { layout: frames(null, 70) };
+      await store.update(created.id, {
+        workspace: source === "local" ? right : left,
+      });
+      const updated = await store.update(
+        created.id,
+        { workspace: source === "local" ? left : right },
+        initial,
+      );
+      expect(updated.workspace).toMatchObject(left);
+    },
+  );
+
+  it.each([
+    { tabs: ["C", "D"], expected: 70 },
+    { tabs: ["B", "A"], expected: 20 },
+    { tabs: ["C", "A"], expected: 20 },
+    // The clients replaced different tabs. Both still have a tab in the group.
+    { tabs: ["A", "D"], local: ["C", "B"], merged: ["C", "D"], expected: 20 },
+  ])(
+    "keeps a floating group's drag only when a tab survives in the frame ($tabs)",
+    async ({ tabs, local, merged = tabs, expected }) => {
+      const group = (x: number) => {
+        const layout = frames(x);
+        layout.root.children[0].node = split("tabs").root;
+        return layout;
+      };
+      const assignments = ([first, second]: string[]) => ({
+        "0.0": first,
+        "0.1": second,
+      });
+      const store = new WorkspaceSessionStore(new FakeKvBackend().client());
+      await store.start();
+      const initial = workspace(group(10));
+      initial.assignments = assignments(["A", "B"]);
+      const created = await store.create({ id: id(1), workspace: initial });
+      await store.update(created.id, {
+        workspace: { layout: group(70), assignments: assignments(tabs) },
+      });
+      const updated = await store.update(
+        created.id,
+        {
+          workspace: {
+            layout: group(20),
+            ...(local && { assignments: assignments(local) }),
+          },
+        },
+        initial,
+      );
+      expect(updated.workspace).toMatchObject({
+        layout: group(expected),
+        assignments: assignments(merged),
+      });
+    },
+  );
 
   it.each([
     { source: "local", action: "float" },

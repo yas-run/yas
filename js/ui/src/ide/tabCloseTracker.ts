@@ -3,7 +3,8 @@ import { stripConn, tabId, TAB_PREFIX } from "./tabRegistry";
 
 interface ClosingTab {
   operation: number;
-  settled: boolean;
+  /** Registry record still visible when the delete succeeded. */
+  closedRegistration?: bigint;
 }
 
 /** Hide a closed tab until the registry watch confirms its deletion.
@@ -37,7 +38,7 @@ export function createTabCloseTracker() {
       const operation = ++nextOperation;
       setClosing((previous) => {
         const next = new Map(previous);
-        next.set(assignment, { operation, settled: false });
+        next.set(assignment, { operation });
         return next;
       });
       return operation;
@@ -49,10 +50,9 @@ export function createTabCloseTracker() {
     settle(
       assignment: string,
       operation: number,
-      succeeded: boolean,
-      stillRegistered: boolean,
+      closedRegistration?: bigint,
     ): void {
-      if (!succeeded || !stillRegistered) {
+      if (closedRegistration === undefined) {
         remove(assignment, operation);
         return;
       }
@@ -60,14 +60,15 @@ export function createTabCloseTracker() {
         const current = previous.get(assignment);
         if (!current || current.operation !== operation) return previous;
         const next = new Map(previous);
-        next.set(assignment, { ...current, settled: true });
+        next.set(assignment, { ...current, closedRegistration });
         return next;
       });
     },
     reconcile(
       connectionId: string,
-      keys: ReadonlySet<string>,
-      previousKeys?: ReadonlySet<string>,
+      keys: ReadonlyMap<string, bigint>,
+      previousKeys?: ReadonlyMap<string, bigint>,
+      recovered = false,
     ): void {
       setClosing((previous) => {
         let next: Map<string, ClosingTab> | undefined;
@@ -75,9 +76,15 @@ export function createTabCloseTracker() {
           const tab = stripConn(assignment);
           if (tab?.connectionId !== connectionId) continue;
           const key = TAB_PREFIX + tabId(tab.bare);
-          // A removal can precede the delete reply. A snapshot that has
-          // never seen the tab could still be waiting for its initial put.
-          if (keys.has(key) || (!state.settled && !previousKeys?.has(key)))
+          const now = keys.get(key);
+          // A reset can hide both a deletion and a new registration.
+          // Recovery can also precede the delete reply. Compare against
+          // the last version we saw before the reset in that case.
+          const previousRegistration =
+            state.closedRegistration ?? previousKeys?.get(key);
+          // An initial empty snapshot can still precede the opening put.
+          if (previousRegistration === undefined) continue;
+          if (now !== undefined && (!recovered || now === previousRegistration))
             continue;
           next ??= new Map(previous);
           next.delete(assignment);

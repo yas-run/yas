@@ -235,6 +235,7 @@ import { MediaOverlay } from "./MediaOverlay";
 import { createMediaDevices } from "./mediaDevices";
 import { LayoutContainer, EmptyPane } from "./layout/LayoutContainer";
 import type {
+  ClearPaneAssignment,
   ReserveTerminalPane,
   TerminalPaneReservation,
 } from "./layout/LayoutContainer";
@@ -2189,10 +2190,10 @@ function WorkspaceScreen(props: {
         closingTabs.settle(
           assignment,
           operation,
-          true,
-          openTabs.forDock().some((tab) => tab.assignment === assignment),
+          openTabs.forDock().find((tab) => tab.assignment === assignment)
+            ?.mtimeNs,
         ),
-      () => closingTabs.settle(assignment, operation, false, false),
+      () => closingTabs.settle(assignment, operation),
     );
   }
   // The host-wide open-tab list, mirrored from every connected server's `tabs/`
@@ -2202,8 +2203,8 @@ function WorkspaceScreen(props: {
   const openTabs = createOpenTabs(
     workspace,
     () => wsState().connections,
-    (connectionId, keys, previousKeys) => {
-      closingTabs.reconcile(connectionId, keys, previousKeys);
+    (connectionId, keys, previousKeys, recovered) => {
+      closingTabs.reconcile(connectionId, keys, previousKeys, recovered);
       setLocalTabs((previous) => {
         let changed = false;
         const retained = previous.flatMap((tab) => {
@@ -3417,6 +3418,9 @@ function WorkspaceScreen(props: {
   // live dock tile unmounts here — fs-sync/LSP torn down — and it leaves the
   // other frontends' docks too.
   function closeBackgroundTile(assignment: string) {
+    // A peer may have reserved this preview in a pane. Retire that
+    // reservation before a delayed lookup can reopen the closed tab.
+    clearPaneAssignmentFn?.({ reservedTab: assignment });
     closeTab(assignment);
   }
 
@@ -4083,7 +4087,7 @@ function WorkspaceScreen(props: {
   const queueTilePlacement = (assignment: string, paneId: string) => {
     pendingTilePlacements.set(assignment, { assignment, paneId });
   };
-  let clearPaneAssignmentFn: ((paneId: string) => void) | null = null;
+  let clearPaneAssignmentFn: ClearPaneAssignment | null = null;
   let focusPaneFn: ((paneId: string) => void) | null = null;
   let addFloatingWindowFn: ((assignment: string) => boolean) | null = null;
   let addManagedWindowFn: ((assignment: string) => boolean) | null = null;

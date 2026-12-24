@@ -470,6 +470,36 @@ describe("workspace semantic persistence", () => {
     },
   );
 
+  it("keeps a pending frame move when only its new occupant matches the peer", () => {
+    const baseline = frames(10, 30, 50);
+    const local = {
+      ...frames(20, 40, 50),
+      assignments: { ...baseline.assignments, "0": "x", "1": "y" },
+    };
+    // Both clients restored x in the first slot, at different positions.
+    // The second restore is still pending only on this client.
+    const peer = {
+      ...frames(70, 30, 50),
+      assignments: { ...baseline.assignments, "0": "x" },
+    };
+    const target = {
+      patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
+    };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+    expect(sequencer.receiveLayout(peer, local)).toBeNull();
+
+    const latest = { ...peer, soloedPaneId: "2" };
+    const merged = sequencer.receiveLayout(latest, local)!;
+    expect(merged).toEqual({ ...local, soloedPaneId: "2" });
+    sequencer.submit(target, merged);
+    const [{ workspace }, base] = target.patch.mock.calls[0];
+    expect({
+      ...latest,
+      ...rebaseWorkspacePatch(base!, workspace!, latest),
+    }).toEqual(merged);
+  });
+
   it("keeps a third frame move while two clients tile different windows", () => {
     const target = { patch: vi.fn(async () => {}) };
     const sequencer = new WorkspaceSessionPatchSequencer();

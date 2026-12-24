@@ -19,6 +19,7 @@ const snapshot = vi.hoisted(() => ({
     connectionId: string;
     state: string;
     ptyId: bigint;
+    bootGeneration?: bigint;
   }>,
   connections: [
     { id: "dev", status: "connected", ready: true, bootGeneration: 1n },
@@ -458,6 +459,38 @@ it("drops a terminal already closed before its watched command pane arrives", as
     expect(mounted.layout().root).toEqual({ type: "leaf" });
   }
 });
+
+it.each([
+  { update: "attach", boot: 1n },
+  { update: "watch", boot: 1n },
+  { update: "watch", boot: 2n },
+])(
+  "recognizes a closed terminal on $update only on its original boot (current boot $boot)",
+  async ({ update, boot }) => {
+    snapshot.sessions.push({
+      id: "gone",
+      connectionId: "dev",
+      state: "closed",
+      ptyId: 2n,
+      bootGeneration: 1n,
+    });
+    snapshot.connections[0].bootGeneration = boot;
+    const refs = { "0": terminalWorkspaceRef("dev", 2n) };
+    const layout: WorkspaceLayout = {
+      name: "Command",
+      root: { type: "leaf", command: "top" },
+    };
+    const mounted = mountLayout(
+      false,
+      update === "attach" ? { layout, refs } : undefined,
+    );
+    await Promise.resolve();
+    if (update === "watch") mounted.restore(refs, layout);
+    flush();
+    expect(mounted.refs()).toEqual(boot === 1n ? {} : refs);
+    expect(mounted.create).not.toHaveBeenCalled();
+  },
+);
 
 it("keeps a watched terminal reservation when an earlier boot closed the same handle", async () => {
   const setState = addWatchedTerminal();

@@ -194,6 +194,11 @@ export interface TerminalPaneReservation {
   cancel: () => void;
 }
 
+/** Park a displayed pane or close an unresolved tab reservation. */
+export type ClearPaneAssignment = (
+  target: string | { reservedTab: string },
+) => void;
+
 export type ReserveTerminalPane = (
   paneId: string,
   placement?: "container" | "split",
@@ -294,7 +299,7 @@ export function LayoutContainer(props: {
   ) => void | (() => void);
   /** Reserve and measure a terminal's final pane before its server CREATE. */
   onReserveTerminalPane?: (fn: ReserveTerminalPane) => void | (() => void);
-  onClearPaneAssignment?: (fn: (paneId: string) => void) => void;
+  onClearPaneAssignment?: (fn: ClearPaneAssignment) => void;
   /** Reset a manager with no remaining windows to one empty tiling pane. */
   onCollapseToSingle?: (assignment: string | null) => void;
   onFocusedPaneChange?: (paneId: string | null) => void;
@@ -737,13 +742,14 @@ export function LayoutContainer(props: {
     for (const s of allSessions) {
       if (s.state === "closed") {
         const key = durableSessionKeys.get(s.id);
-        const replacement = key && liveByKey.get(key.ref);
+        if (!key) continue;
+        const replacement = liveByKey.get(key.ref);
+        // A terminal can appear and close between renders. Its native
+        // snapshot still knows the last boot where it was live.
+        const boot = s.bootGeneration ?? key.boot;
         if (replacement && replacement !== s.id) {
           replacements.set(s.id, replacement);
-        } else if (
-          key?.boot != null &&
-          key.boot === boots.get(s.connectionId)
-        ) {
+        } else if (boot != null && boot === boots.get(s.connectionId)) {
           closedRefs.add(key.ref);
         }
       }
@@ -1805,9 +1811,11 @@ export function LayoutContainer(props: {
     return !!targetPaneId && openInContainer(value, targetPaneId);
   }
 
-  function clearPaneAssignment(paneId: string) {
-    removePane(paneId, false);
-  }
+  const clearPaneAssignment: ClearPaneAssignment = (target) => {
+    if (typeof target === "string") return removePane(target, false);
+    const pane = paneOwner(target.reservedTab);
+    if (pane && layoutState().assignments[pane] == null) removePane(pane, true);
+  };
 
   createEffect(
     () => props.onClearPaneAssignment,

@@ -11,13 +11,13 @@ describe("createTabCloseTracker", () => {
 
     flush();
     expect(tracker.isClosing(assignment)).toBe(true);
-    tracker.settle(assignment, operation, true, true);
-    tracker.reconcile("hound", new Set([`tabs/${tabId("manage:")}`]));
-    tracker.reconcile("other", new Set());
+    tracker.settle(assignment, operation, 1n);
+    tracker.reconcile("hound", new Map([[`tabs/${tabId("manage:")}`, 1n]]));
+    tracker.reconcile("other", new Map());
     flush();
     expect(tracker.isClosing(assignment)).toBe(true);
 
-    tracker.reconcile("hound", new Set());
+    tracker.reconcile("hound", new Map());
     flush();
     expect(tracker.isClosing(assignment)).toBe(false);
   });
@@ -25,16 +25,37 @@ describe("createTabCloseTracker", () => {
   it("distinguishes an early removal from a snapshot preceding the initial put", () => {
     const tracker = createTabCloseTracker();
     const assignment = "manage:hound:";
-    const registered = new Set([`tabs/${tabId("manage:")}`]);
+    const registered = new Map([[`tabs/${tabId("manage:")}`, 1n]]);
     const operation = tracker.begin(assignment);
-    tracker.reconcile("hound", new Set());
+    tracker.reconcile("hound", new Map());
     flush();
     expect(tracker.isClosing(assignment)).toBe(true);
 
     tracker.reconcile("hound", registered);
-    tracker.reconcile("hound", new Set(), registered);
-    tracker.reconcile("hound", registered, new Set());
-    tracker.settle(assignment, operation, true, true);
+    tracker.reconcile("hound", new Map(), registered);
+    tracker.reconcile("hound", registered, new Map());
+    tracker.settle(assignment, operation, 1n);
+    flush();
+    expect(tracker.isClosing(assignment)).toBe(false);
+  });
+
+  it("keeps a closed tab hidden through a reset that repeats the same record", () => {
+    const tracker = createTabCloseTracker();
+    const assignment = "manage:hound:";
+    const registered = new Map([[`tabs/${tabId("manage:")}`, 1n]]);
+    const operation = tracker.begin(assignment);
+    tracker.settle(assignment, operation, 1n);
+    tracker.reconcile("hound", registered, registered, true);
+    flush();
+    expect(tracker.isClosing(assignment)).toBe(true);
+
+    // Reattaching the host can lose the old snapshot entirely.
+    tracker.reconcile(
+      "hound",
+      new Map([[`tabs/${tabId("manage:")}`, 2n]]),
+      undefined,
+      true,
+    );
     flush();
     expect(tracker.isClosing(assignment)).toBe(false);
   });
@@ -44,7 +65,7 @@ describe("createTabCloseTracker", () => {
     const assignment = "manage:hound:";
     const operation = tracker.begin(assignment);
 
-    tracker.settle(assignment, operation, false, true);
+    tracker.settle(assignment, operation);
     flush();
     expect(tracker.isClosing(assignment)).toBe(false);
   });
@@ -55,7 +76,7 @@ describe("createTabCloseTracker", () => {
     const operation = tracker.begin(assignment);
 
     tracker.reopen(assignment);
-    tracker.settle(assignment, operation, true, true);
+    tracker.settle(assignment, operation, 1n);
     flush();
     expect(tracker.isClosing(assignment)).toBe(false);
   });

@@ -158,10 +158,16 @@ The store checks this on every CAS attempt so unrelated edits such as
 panel toggles can still commit. Resizes of separate splits and moves of
 different floating frames merge independently. If a floating window is
 replaced in its slot, a pending drag of the old window leaves the new
-window in place, even when the same save tiles another window. Tiling a
-floating window preserves concurrent moves of frames that kept their paths.
-Switching between floating and tiled modes also preserves independent
-resizes within a split that kept its panes.
+window in place, even when the same save tiles another window. Reordering
+tabs within a floating group preserves the drag. Replacing the whole group
+discards it. If two clients float opposite sides of a split, the frame
+follows the window that ends up floating. When clients restore the same
+window in the same slot, matching the occupant alone does not confirm a
+pending move.
+
+Tiling a floating window preserves concurrent moves of frames that kept
+their paths. Switching between floating and tiled modes also preserves
+independent resizes within a split that kept its panes.
 When two clients tile different windows, both the frame positions and
 their assignments must match to confirm a move. If both clients shift a
 window into the same slot, the browser compares subsequent drags with
@@ -197,10 +203,13 @@ saved frame of a window parked by a peer.
 The store reuses cached documents when the watch reports the same content
 hash and size. It checks an unexpected or missing watch entry against the server
 before replacing a pending write. If verification fails, the pending write
-stays protected on the next watch update. The store remembers up to 4,096
-IDs for deleted workspaces and evicted workspaces with pending writes.
-It verifies these IDs when they reappear, since a delayed watch can
-still show a deleted workspace or an older layout after detach.
+stays protected on the next watch update. If a workspace reappears while a
+lookup is confirming deletion, the store verifies the new entry before
+detaching subscribers. This also covers a restore of the original bytes.
+The store remembers up to 4,096 IDs for deleted workspaces and evicted
+workspaces with pending writes. It verifies these IDs when they reappear,
+since a delayed watch can still show a deleted workspace or an older
+layout after detach.
 
 A terminal, surface or editor tab can reach the workspace watch before its
 own catalogue or registry. The receiving browser reserves that pane while
@@ -216,13 +225,17 @@ Parked previews stay mounted during peer resizes, pane moves and local
 terminal launches. A parked web page keeps its iframe while a restore
 waits for the tab registry or the registry watch recovers. Only live
 registry entries can resolve new panes. Each host keeps its last complete
-tab list during recovery, including deletions received before a reset.
+tab list across reconnects, including deletions received before a reset.
+Closing a preview while its pane awaits a lookup releases that pane.
+A late lookup result cannot reopen the closed view.
 Cycling skips tabs that are waiting for confirmation of a local close.
 Opening a reserved tab locally fills its existing pane. A peer closing the
 tab removes its fallback dock entry once a complete registry snapshot shows
 the tab is gone, even if a pending lookup returns the old entry later.
 The dock processes each complete registry update in order, so a close and
-reopen between browser renders leave the tab visible.
+reopen between browser renders leave the tab visible. If a reset obscures
+both changes, the dock checks the registration timestamp to distinguish
+a reopened tab from a stale copy of the closed tab.
 
 For each compositor boot, a peer's placement or parking decision takes
 precedence over an automatic placement that the browser has yet to publish,
@@ -239,8 +252,9 @@ destinations while launching. A URL command opens in its reserved pane
 without adding an empty tab. If a peer removes the destination, the
 remaining layout can be saved immediately. If the peer has already placed
 the new terminal, focus follows it as the unused reservation collapses.
-If a browser has already seen a terminal close on the current server boot,
-a delayed layout update releases that pane without relaunching the command.
+The terminal catalogue records the server boot on which each terminal was
+last live. A terminal that opens and closes between renders releases its
+pane without relaunching the command, even if the layout arrives later.
 A new boot can reuse the same terminal handle. A surface that closes before
 its pane resolves also releases the pane, even when the layout update
 arrives after the close. A new surface using that handle or a server

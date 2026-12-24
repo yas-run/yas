@@ -1021,15 +1021,78 @@ it("keeps a parked web pane alive until its registry resolves after a watched re
   }
 });
 
-function tabSnapshot(bare: string) {
+function tabSnapshot(bare: string, mtimeNs = 1n) {
   const value = new TextEncoder().encode(bare);
   return new Map([
     [
       `tabs/${tabId(bare)}`,
-      { value, size: value.length, hash: new Uint8Array(32), mtimeNs: 1n },
+      { value, size: value.length, hash: new Uint8Array(32), mtimeNs },
     ],
   ]);
 }
+
+function closeWebPreview() {
+  const card = document.querySelector('[data-yas-preview-assignment^="web:"]')!;
+  for (const type of ["touchstart", "touchmove", "touchend"]) {
+    const clientX = type === "touchstart" ? 0 : 200;
+    const changedTouches = [{ clientX, clientY: 0 }];
+    card.dispatchEvent(
+      Object.assign(new Event(type, { bubbles: true }), {
+        changedTouches,
+        touches: type === "touchend" ? [] : changedTouches,
+      }),
+    );
+  }
+}
+
+it("releases a pending pane when its web preview is closed during a restore", async () => {
+  const watch = vi.spyOn(state.workspace, "watchKv");
+  const remove = vi.spyOn(state.workspace, "kvDelete");
+  const terminal = terminalWorkspaceRef("dev", 1n);
+  const { current, publish, patch } = await mountWatchedPane(terminal);
+  const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+  const bare = "web:localhost:8080";
+  const ref = tabWorkspaceRef("dev", tabId(bare));
+  tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot(bare) });
+  flush();
+  expect(document.querySelector("iframe")).toBeTruthy();
+  tabs.onUpdate!({ snapshotDone: false, live: new Map() });
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => (finish = resolve));
+  const read = vi
+    .spyOn(state.workspace, "kvFetch")
+    .mockImplementation(async (_, key) => {
+      if (key !== `tabs/${tabId(bare)}`) return null;
+      await pending;
+      return { value: new TextEncoder().encode(bare) };
+    });
+  publish({
+    ...current(),
+    workspace: { ...current().workspace, ...editorSplit(ref) },
+  });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(2);
+  expect(read).toHaveBeenCalledWith("dev", `tabs/${tabId(bare)}`);
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      assignments: { "0": ref, "1": terminal },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(50);
+  closeWebPreview();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(remove).toHaveBeenCalledWith("dev", `tabs/${tabId(bare)}`);
+  expect(document.querySelector("iframe")).toBeNull();
+  finish();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector("iframe")).toBeNull();
+  expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(1);
+  const saved = patch.mock.calls.at(-1)?.[0].workspace;
+  expect(saved?.assignments).toEqual({ "0": terminal });
+  expect(saved?.parkedPlacements).toBeUndefined();
+});
 
 it.each(["reset", "retry", "local close"])(
   "preserves a peer's web preview through watch recovery until closed (%s)",
@@ -1052,19 +1115,7 @@ it.each(["reset", "retry", "local close"])(
     await vi.advanceTimersByTimeAsync(300);
     expect(document.querySelector("iframe")).toBe(original);
     if (event === "local close") {
-      const card = document.querySelector(
-        '[data-yas-preview-assignment^="web:"]',
-      )!;
-      for (const type of ["touchstart", "touchmove", "touchend"]) {
-        const clientX = type === "touchstart" ? 0 : 200;
-        const changedTouches = [{ clientX, clientY: 0 }];
-        card.dispatchEvent(
-          Object.assign(new Event(type, { bubbles: true }), {
-            changedTouches,
-            touches: type === "touchend" ? [] : changedTouches,
-          }),
-        );
-      }
+      closeWebPreview();
       await vi.advanceTimersByTimeAsync(100);
       expect(document.querySelector("iframe")).toBeNull();
     } else {
@@ -1150,7 +1201,17 @@ it("drops a parked local tab when its registration and a peer close arrive toget
   expect(document.querySelector(selector)).toBeNull();
 });
 
-it("shows a tab reopened by a peer in the same turn as a local delete echo", async () => {
+it.each([
+  "before render",
+  "during watch reset",
+  "during reset before delete reply",
+])("shows a tab reopened by a peer after a local close (%s)", async (when) => {
+  let finishDelete: (() => void) | undefined;
+  if (when === "during reset before delete reply") {
+    vi.spyOn(state.workspace, "kvDelete").mockImplementation(
+      () => new Promise<void>((resolve) => (finishDelete = resolve)),
+    );
+  }
   const watch = vi.spyOn(state.workspace, "watchKv");
   const bare = "editor:/src/example.ts";
   await mountWatchedPane(tabWorkspaceRef("dev", tabId(bare)));
@@ -1162,8 +1223,10 @@ it("shows a tab reopened by a peer in the same turn as a local delete echo", asy
   await vi.advanceTimersByTimeAsync(50);
   const selector = '[data-yas-preview-assignment="editor:dev:/src/example.ts"]';
   expect(document.querySelector(selector)).toBeNull();
-  tabs.onUpdate!({ snapshotDone: true, live: new Map() });
-  tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot(bare) });
+  tabs.onUpdate!({ snapshotDone: when === "before render", live: new Map() });
+  tabs.onUpdate!({ snapshotDone: true, live: tabSnapshot(bare, 2n) });
+  flush();
+  finishDelete?.();
   await vi.advanceTimersByTimeAsync(50);
   expect(document.querySelector(selector)).toBeTruthy();
 });

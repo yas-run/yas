@@ -56,11 +56,11 @@ function readTabs(
   mirror: WorkspaceSessionKvMirror,
 ) {
   const tabs: OpenTab[] = [];
-  const keys = new Set<string>();
+  const keys = new Map<string, bigint>();
   for (const [key, entry] of mirror.live) {
     if (!key.startsWith(TAB_PREFIX)) continue;
     // A metadata-only entry still confirms the tab is registered.
-    keys.add(key);
+    keys.set(key, entry.mtimeNs);
     if (!entry.value) continue;
     const assignment = withConn(textDecoder.decode(entry.value), connectionId);
     if (assignment) tabs.push({ assignment, mtimeNs: entry.mtimeNs });
@@ -70,7 +70,7 @@ function readTabs(
 
 interface Watch {
   generation?: number;
-  snapshot?: ReturnType<typeof readTabs>;
+  connection: ReturnType<YasWorkspace["getConnection"]>;
   current: boolean;
   retry?: ReturnType<typeof setTimeout>;
   handle: WorkspaceSessionKvWatch | null;
@@ -81,8 +81,9 @@ export function createOpenTabs(
   connections: () => readonly ConnectionInfo[],
   onSnapshot?: (
     connectionId: string,
-    keys: ReadonlySet<string>,
-    previousKeys?: ReadonlySet<string>,
+    keys: ReadonlyMap<string, bigint>,
+    previousKeys: ReadonlyMap<string, bigint> | undefined,
+    recovered: boolean,
   ) => void,
 ) {
   // KvMirror.live is a plain Map mutated outside Solid's graph, so the memo
@@ -90,11 +91,14 @@ export function createOpenTabs(
   const [version, setVersion] = createSignal(0);
   const bump = () => setVersion((n) => n + 1);
   const watches = new Map<string, Watch>();
+  // The host outlives each watch. A transport reconnect must not unmount
+  // its web previews before the new registry snapshot arrives.
+  const snapshots = new Map<string, ReturnType<typeof readTabs>>();
 
   function open(id: string, generation?: number, attempts = 0) {
     const watch: Watch = {
       generation,
-      snapshot: watches.get(id)?.snapshot,
+      connection: workspace.getConnection(id as ConnectionId),
       current: false,
       handle: null,
     };
@@ -103,14 +107,16 @@ export function createOpenTabs(
     const active = () => !closed && watches.get(id) === watch;
     const update = (mirror: WorkspaceSessionKvMirror) => {
       if (!active()) return;
+      const recovered = !watch.current && mirror.snapshotDone;
       watch.current = mirror.snapshotDone;
       if (mirror.snapshotDone) {
         attempts = 0;
         // Capture the last complete state here. The native mirror is mutated
         // in place and may reset after a deletion before Solid renders.
-        const previousKeys = watch.snapshot?.keys;
-        watch.snapshot = readTabs(id as ConnectionId, mirror);
-        onSnapshot?.(id, watch.snapshot.keys, previousKeys);
+        const previous = snapshots.get(id);
+        const snapshot = readTabs(id as ConnectionId, mirror);
+        snapshots.set(id, snapshot);
+        onSnapshot?.(id, snapshot.keys, previous?.keys, recovered);
       }
       bump();
     };
@@ -127,7 +133,7 @@ export function createOpenTabs(
           () => open(id, generation, attempts),
           250 * attempts,
         );
-      } else watch.snapshot = undefined;
+      } else snapshots.delete(id);
       bump();
     };
     void workspace
@@ -153,35 +159,44 @@ export function createOpenTabs(
   }
 
   createEffect(connections, (current) => {
-    const wanted = new Set<string>();
-    for (const c of current) {
-      if (!c.ready || !c.supportsKv) continue;
-      wanted.add(c.id);
-      const watch = watches.get(c.id);
-      if (watch) {
-        if (watch.generation === c.generation) continue;
-        close(c.id, watch);
-        bump();
-      }
-      open(c.id, c.generation);
+    const hosts = new Map(current.map((c) => [c.id, c]));
+    for (const id of snapshots.keys()) {
+      const host = hosts.get(id);
+      if (host && (!host.ready || host.supportsKv)) continue;
+      snapshots.delete(id);
+      bump();
     }
     for (const [id, watch] of watches) {
-      if (wanted.has(id)) continue;
+      const host = hosts.get(id);
+      if (
+        host?.ready &&
+        host.supportsKv &&
+        host.generation === watch.generation &&
+        workspace.getConnection(id as ConnectionId) === watch.connection
+      )
+        continue;
       close(id, watch);
       bump();
+    }
+    for (const c of current) {
+      if (c.ready && c.supportsKv && !watches.has(c.id))
+        open(c.id, c.generation);
     }
   });
 
   onCleanup(() => {
     for (const [id, watch] of watches) close(id, watch);
+    snapshots.clear();
   });
 
   const byRecency = (a: OpenTab, b: OpenTab) =>
     a.mtimeNs === b.mtimeNs ? 0 : a.mtimeNs > b.mtimeNs ? -1 : 1;
   const tabs = createMemo<OpenTab[]>(() => {
     version();
-    return [...watches.values()]
-      .flatMap((watch) => (watch.current ? (watch.snapshot?.tabs ?? []) : []))
+    return [...snapshots]
+      .flatMap(([id, snapshot]) =>
+        watches.get(id)?.current ? snapshot.tabs : [],
+      )
       .sort(byRecency);
   });
 
@@ -189,11 +204,14 @@ export function createOpenTabs(
     // Peer-only previews have no local fallback. Keep their place in the
     // dock while a watch recovers, without resolving panes from stale tabs.
     forDock: createMemo(() => {
-      const live = tabs();
-      const retained = [...watches.values()].flatMap((watch) =>
-        watch.current ? [] : (watch.snapshot?.tabs ?? []),
-      );
-      return retained.length ? live.concat(retained).sort(byRecency) : live;
+      version();
+      // Sort in host order even when a watch resets. Moving retained
+      // entries after equally recent live ones can evict a live preview.
+      if ([...snapshots.keys()].every((id) => watches.get(id)?.current))
+        return tabs();
+      return [...snapshots.values()]
+        .flatMap((snapshot) => snapshot.tabs)
+        .sort(byRecency);
     }),
     /** Only the last complete snapshot can confirm that a tab was closed. */
     lastKnownRegistration(
@@ -201,7 +219,7 @@ export function createOpenTabs(
       key: string,
     ): boolean | undefined {
       version();
-      return watches.get(connectionId)?.snapshot?.keys.has(key);
+      return snapshots.get(connectionId)?.keys.has(key);
     },
   });
 }

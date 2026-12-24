@@ -160,8 +160,20 @@ function rebaseLayoutEdit(
     !remote.assignments["0"]
   )
     nextBase.autoFill = rebased.assignments?.["0"];
-  const before: LayoutPatch = {};
-  const merged: LayoutPatch = {};
+  // Replay unmatched edits on the original panes, then undo them in the
+  // merged workspace to recover the base for the next write. Do this
+  // separately for geometry and assignments. A peer can match a restored
+  // window's occupant without matching its position, or vice versa.
+  function recoverBase(before: LayoutPatch, merged: LayoutPatch) {
+    const outstanding = rebaseWorkspacePatch(remote, merged, {
+      ...remote,
+      ...before,
+    });
+    return rebaseWorkspacePatch(outstanding, before, {
+      ...remote,
+      ...merged,
+    });
+  }
   const initial = frameLayer(original.layout);
   const local = frameLayer(edits.layout);
   const peer = frameLayer(remote.layout);
@@ -214,8 +226,10 @@ function rebaseLayoutEdit(
     original.layout !== remote.layout &&
     !sameLayoutTree(rebased.layout.root, remote.layout.root)
   ) {
-    before.layout = original.layout;
-    merged.layout = rebased.layout;
+    nextBase.layout = recoverBase(
+      { layout: original.layout },
+      { layout: rebased.layout },
+    ).layout;
   }
   if (
     original.assignments &&
@@ -226,28 +240,13 @@ function rebaseLayoutEdit(
     // later move of that occupant into an unrelated pane.
     !sameAssignments(rebased.assignments, remote.assignments)
   ) {
-    if (original.assignments === remote.assignments) {
-      nextBase.assignments = original.assignments;
-    } else {
-      before.assignments = original.assignments;
-      merged.assignments = rebased.assignments;
-    }
-  }
-  if (before.layout || before.assignments) {
-    // Replay only edits the peer hasn't matched on the original panes.
-    // Undo them in the merged layout to recover the base for the next
-    // write. This keeps displaced panes out of the edit, while releasing
-    // independent assignments and dividers that already match.
-    const outstanding = rebaseWorkspacePatch(remote, merged, {
-      ...remote,
-      ...before,
-    });
-    const restored = rebaseWorkspacePatch(outstanding, before, {
-      ...remote,
-      ...merged,
-    });
-    if (before.layout) nextBase.layout = restored.layout;
-    if (before.assignments) nextBase.assignments = restored.assignments;
+    nextBase.assignments =
+      original.assignments === remote.assignments
+        ? original.assignments
+        : recoverBase(
+            { assignments: original.assignments },
+            { assignments: rebased.assignments },
+          ).assignments;
   }
   return {
     rebased,
