@@ -1286,6 +1286,37 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
+  it("keeps a subscription when a reset hides a restore during a missing point read", async () => {
+    const backend = new FakeKvBackend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionStore(kv);
+    await store.start();
+    const created = await store.create({ id: id(1) });
+    const attachment = await store.attach(created.id);
+    const [watch] = backend.watches;
+    backend.watches.delete(watch);
+    backend.deleteRaw(`${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`);
+
+    // The point read saw a deletion. Its response trails both the restore
+    // and a reset that clears the live mirror before the next snapshot.
+    const restored = { ...created, name: "Restored" };
+    const fetch = kv.kvFetch;
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+      const result = fetch(key);
+      backend.watches.add(watch);
+      backend.setRaw(key, document(restored));
+      backend.partialSnapshot([]);
+      return result;
+    });
+    await expect(store.rename(created.id, "Too late")).rejects.toBeInstanceOf(
+      WorkspaceSessionNotFoundError,
+    );
+    expect(attachment.getSnapshot()).toEqual(created);
+    backend.finishSnapshot();
+    await vi.waitFor(() => expect(attachment.getSnapshot()).toEqual(restored));
+    expect(store.getPresence(created.id)).toBe("available");
+  });
+
   it("reports confirmed absence to the attachment even when a delayed edit arrives during verification", async () => {
     const backend = new FakeKvBackend();
     const kv = backend.client();
@@ -2666,6 +2697,43 @@ describe("WorkspaceSessionStore", () => {
     expect(attachment.getSnapshot()).toBeNull();
     expect(backend.puts.length + backend.deletes.length).toBe(mutations);
   });
+
+  it.each(["read", "publication"])(
+    "rejects an attachment if the store closes during its %s",
+    async (when) => {
+      const backend = new FakeKvBackend();
+      const kv = backend.client();
+      const store = new WorkspaceSessionStore(kv);
+      await store.start();
+      const created = await store.create({ id: id(1) });
+      const attachment = await store.attach(created.id);
+      // A direct attach can discover and publish a change before its watch.
+      backend.watches.clear();
+      const updated = { ...created, name: "Updated" };
+      backend.setRaw(
+        `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`,
+        document(updated),
+      );
+      if (when === "read") {
+        const fetch = kv.kvFetch;
+        vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+          const result = fetch(key);
+          store.close();
+          return result;
+        });
+      } else {
+        const unsubscribe = store.subscribe(() => {
+          unsubscribe();
+          store.close();
+        });
+      }
+      await expect(store.attach(created.id)).rejects.toThrow("closed");
+      expect(attachment.detached).toBe(true);
+      expect(store.get(created.id)).toEqual(
+        when === "read" ? created : updated,
+      );
+    },
+  );
 
   it("stays closed when a listener disposes the store during a catalogue update", async () => {
     const backend = new FakeKvBackend();

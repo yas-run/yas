@@ -1556,14 +1556,17 @@ export class WorkspaceSessionStore {
     assertSessionId(id);
     const kv = await this.operationalKv();
     return this.enqueueStateOperation(async () => {
+      this.assertOpen();
       const previous = this.entries.get(id) ?? null;
       const key = workspaceSessionKey(id);
       let indexed: IndexedSession | null;
       try {
         const fetched = await this.fetchIndexed(kv, id);
+        this.assertOpen();
         indexed = fetched && this.installFetched(fetched);
       } catch (error) {
         if (!(error instanceof WorkspaceSessionValidationError)) throw error;
+        this.assertOpen();
         this.quarantineLocal(key, error.message);
         if (!previous) throw error;
         indexed = previous;
@@ -1572,6 +1575,9 @@ export class WorkspaceSessionStore {
         this.removeLocal(id);
         throw new WorkspaceSessionNotFoundError(id);
       }
+      // Publishing the fetched record or a warning can synchronously close
+      // the store and detach every existing subscription.
+      this.assertOpen();
       const attachment = new WorkspaceSessionAttachment(this, indexed.record);
       let handles = this.attachments.get(id);
       if (!handles) this.attachments.set(id, (handles = new Set()));
@@ -1592,6 +1598,11 @@ export class WorkspaceSessionStore {
         this.rememberRemoval(attachment.id);
       }
     }
+  }
+
+  private assertOpen(): void {
+    if (this.snapshot.status === "closed")
+      throw new Error("Workspace store is closed");
   }
 
   private async operationalKv(): Promise<WorkspaceSessionKv> {
@@ -2114,13 +2125,14 @@ export class WorkspaceSessionStore {
   private removeLocal(id: string, deletedHash?: WorkspaceSessionHash): void {
     const key = workspaceSessionKey(id);
     // A missing point read may also have been overtaken by a restore.
-    // Fail that operation, but let the queued watch verify the current
-    // entry before detaching an existing subscriber. A successful CAS
-    // delete is definitive for this attachment.
+    // A reset clears even a queued restore. Let the next complete mirror
+    // verify the key before detaching an existing subscriber. A successful
+    // CAS delete is definitive for this attachment.
     if (
       !deletedHash &&
       this.attachments.has(id) &&
-      this.pendingReconcile?.mirror.live.has(key)
+      (!this.watch?.mirror.snapshotDone ||
+        this.pendingReconcile?.mirror.live.has(key))
     ) {
       this.pending.set(id, null);
       return;
