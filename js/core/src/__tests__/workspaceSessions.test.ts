@@ -769,6 +769,7 @@ describe("WorkspaceSessionStore", () => {
       const latest = await store.update(created.id, {
         workspace: { assignments: { "0": "terminal:dev:2" } },
       });
+      expect(store.getPresence(created.id)).toBe("available");
       const changed = vi.fn();
       attachment.subscribe(changed);
       // A watch event for another workspace reconciles the entire mirror.
@@ -822,6 +823,46 @@ describe("WorkspaceSessionStore", () => {
       expect(store.getPresence(created.id)).toBe("available");
     },
   );
+
+  it("keeps a pending attachment when a larger replacement cannot fit before the watch catches up", async () => {
+    const backend = new FakeKvBackend();
+    // Leave room for a small pending document but not its replacement.
+    const reportedSize =
+      (WORKSPACE_SESSION_MAX_RETAINED_BYTES / 16 - 4_096) / 4 - 256;
+    for (let i = 1; i <= 16; i++) {
+      const session = createDefaultStoredWorkspaceSession({ id: id(i) });
+      backend.setRaw(
+        `${WORKSPACE_SESSION_KEY_PREFIX}${session.id}`,
+        document(session),
+        reportedSize,
+      );
+    }
+    const store = new WorkspaceSessionStore(backend.client());
+    await store.start();
+    const [watch] = backend.watches;
+    backend.watches.delete(watch);
+    const created = await store.create({ id: id(17) });
+    const attachment = await store.attach(created.id);
+    const key = `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`;
+    backend.setRaw(
+      key,
+      document({
+        ...created,
+        workspace: workspace({ name: "Large", root: largeTree() }),
+      }),
+    );
+    watch.options.onUpdate?.(watch.mirror);
+    await settle();
+    expect(store.getPresence(created.id)).toBe("quarantined");
+    expect(attachment.getSnapshot()).toEqual(created);
+
+    backend.watches.add(watch);
+    const repaired = { ...created, name: "Repaired" };
+    backend.setRaw(key, document(repaired));
+    await settle();
+    expect(store.getPresence(created.id)).toBe("available");
+    expect(attachment.getSnapshot()).toEqual(repaired);
+  });
 
   it("reuses unchanged large workspaces when other layouts change", async () => {
     const backend = new FakeKvBackend();
@@ -918,6 +959,35 @@ describe("WorkspaceSessionStore", () => {
     expect(barrier.getSnapshot()?.name).toBe("Renamed");
     barrier.detach();
     expect(attachment.getSnapshot()).toEqual(latest);
+  });
+
+  it("reports confirmed absence to the attachment even when a delayed edit arrives during verification", async () => {
+    const backend = new FakeKvBackend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionStore(kv);
+    await store.start();
+    const created = await store.create({ id: id(1) });
+    const attachment = await store.attach(created.id);
+    const [watch] = backend.watches;
+    backend.watches.delete(watch);
+    const key = `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`;
+    await store.rename(created.id, "Pending");
+    const { hash, value, mtimeNs } = backend.entries.get(key)!;
+    backend.deleteRaw(key);
+
+    // The attachment receives just one deletion notification. Its listener
+    // must know whether to recover the selection or wait for a repair.
+    const presence: string[] = [];
+    attachment.subscribe(() => presence.push(store.getPresence(created.id)));
+    const fetch = kv.kvFetch;
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+      watch.mirror.live.set(key, { hash, value, mtimeNs, size: value.length });
+      watch.options.onUpdate?.(watch.mirror);
+      return fetch(key);
+    });
+    watch.options.onUpdate?.(watch.mirror);
+    await settle();
+    expect(presence).toEqual(["absent"]);
   });
 
   it("keeps a deleted workspace out of a mirror that predates its last edit", async () => {

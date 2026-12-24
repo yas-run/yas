@@ -1528,6 +1528,7 @@ export class WorkspaceSessionStore {
         .map(([key]) => key),
     );
     const next = new Map<string, IndexedSession>();
+    const confirmedDeletes = new Map<string, WorkspaceSessionHash>();
     const quarantined = new Map<string, WorkspaceSessionInvalidRecord>();
     let retainedBytes = 0;
     const preserveLastGood = (id: string): void => {
@@ -1602,7 +1603,7 @@ export class WorkspaceSessionStore {
           pending !== undefined || this.recentDeletes.has(id),
         );
         if (!loaded) {
-          this.rememberDelete(id, entry.hash);
+          confirmedDeletes.set(id, entry.hash);
           continue;
         }
         if (
@@ -1655,13 +1656,12 @@ export class WorkspaceSessionStore {
       try {
         const fetched = await this.fetchIndexed(kv, id);
         if (!fetched) {
-          this.rememberDelete(id, pending.indexed.hash);
+          confirmedDeletes.set(id, pending.indexed.hash);
           this.pending.delete(id);
           continue;
         }
         if (!workspaceSessionHashesEqual(fetched.hash, pending.indexed.hash)) {
           pending = { indexed: fetched, previousHash: null };
-          this.pending.set(id, pending);
         }
       } catch (error) {
         // As with an older inline entry, one failed verification leaves
@@ -1672,10 +1672,11 @@ export class WorkspaceSessionStore {
         retainedBytes + pending.indexed.retainedBytes >
         WORKSPACE_SESSION_MAX_RETAINED_BYTES
       ) {
-        this.pending.delete(id);
         quarantine(quarantined, key, "workspace retained-byte limit exceeded");
+        preserveLastGood(id);
         continue;
       }
+      this.pending.set(id, pending);
       retainedBytes += pending.indexed.retainedBytes;
       next.set(id, pending.indexed);
     }
@@ -1685,6 +1686,14 @@ export class WorkspaceSessionStore {
       if (!next.has(id)) this.pending.delete(id);
     }
     if (!this.started || generation !== this.openGeneration) return;
+    // A delayed edit can reach the live mirror during any fetch above.
+    // Mark that version absent before notifying the attachment of deletion.
+    for (const [id, hash] of confirmedDeletes) {
+      this.rememberDelete(
+        id,
+        mirror.live.get(workspaceSessionKey(id))?.hash ?? hash,
+      );
+    }
     this.commitCatalog(next, quarantined);
     if (mirror.snapshotDone) {
       this.retryAttempt = 0;
@@ -1763,6 +1772,12 @@ export class WorkspaceSessionStore {
   ): void {
     const id = indexed.record.id;
     this.recentDeletes.delete(id);
+    // Consecutive writes can all precede the same watch update. Keep the
+    // known lagging hash available to getPresence until the mirror advances.
+    const lagging = this.pending.get(id)?.previousHash;
+    const mirrored = this.watch?.mirror.live.get(workspaceSessionKey(id));
+    if (lagging && workspaceSessionHashesEqual(lagging, mirrored?.hash))
+      previousHash = lagging;
     this.pending.set(id, { indexed, previousHash });
     const next = new Map(this.entries);
     next.set(id, indexed);
