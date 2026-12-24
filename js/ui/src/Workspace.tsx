@@ -2181,25 +2181,36 @@ function WorkspaceScreen(props: {
   // Only the most recent cards render as live tiles (each live editor holds
   // a content sync of its parent dir); the rest are title-only.
   const LIVE_DOCK_PREVIEWS = 6;
-  function recordLocalTab(assignment: string, registered: boolean) {
+  function recordLocalTab(
+    assignment: string,
+    registered: boolean,
+    readRevision?: bigint,
+  ) {
     const tab = stripConn(assignment);
     if (!tab) return;
     const key = TAB_PREFIX + tabId(tab.bare);
     const known = untrack(() =>
-      openTabs.lastKnownRegistration(tab.connectionId, key),
+      openTabs.lastKnownRegistration(tab.connectionId, key, readRevision),
     );
     // A point read can finish after a peer already closed the tab.
     if (registered && known === false) return;
+    // Publishing the live pane after a GET must not replace its revision
+    // with an unversioned fallback while the registry is still catching up.
+    if (
+      registered &&
+      readRevision == null &&
+      untrack(localTabs).some((entry) => entry.assignment === assignment)
+    )
+      return;
     closingTabs.reopen(assignment);
     const entry: LocalTab = { assignment, connectionId: tab.connectionId, key };
+    const registration: TabRegistration = {
+      bootGeneration: untrack(() => connectionBootGeneration(tab.connectionId)),
+      seen: registered || known === true,
+      putRevision: registered ? (readRevision ?? null) : undefined,
+    };
+    registrations.set(entry, registration);
     if (!registered) {
-      const registration: TabRegistration = {
-        bootGeneration: untrack(() =>
-          connectionBootGeneration(tab.connectionId),
-        ),
-        seen: known === true,
-      };
-      registrations.set(entry, registration);
       void registerTab(workspace, assignment).then((revision) => {
         // A recovery snapshot can skip both this put and a peer's delete.
         // Match only the original open if the snapshot beats the reply.
@@ -6128,6 +6139,9 @@ function WorkspaceScreen(props: {
                     storedAssignments={storedPaneAssignments()}
                     openTabs={openTabs()}
                     closingTabRefs={closingTabRefs()}
+                    onTabRead={(assignment, revision) =>
+                      recordLocalTab(assignment, true, revision)
+                    }
                     tabMetadata={openTabs.tabMetadata}
                     storedFocusedPaneId={
                       clientFocusedPaneKey

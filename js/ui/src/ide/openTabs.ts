@@ -70,7 +70,7 @@ function readTabs(
     const assignment = withConn(textDecoder.decode(entry.value), connectionId);
     if (assignment) tabs.push({ assignment, mtimeNs: entry.mtimeNs });
   }
-  return { tabs, keys, metadata };
+  return { tabs, keys, metadata, revision: mirror.revision };
 }
 
 interface Watch {
@@ -228,9 +228,17 @@ export function createOpenTabs(
     lastKnownRegistration(
       connectionId: string,
       key: string,
+      readRevision?: bigint,
     ): boolean | undefined {
       version();
-      return snapshots.get(connectionId)?.keys.has(key);
+      const snapshot = snapshots.get(connectionId);
+      if (
+        readRevision != null &&
+        snapshot?.revision != null &&
+        snapshot.revision < readRevision
+      )
+        return undefined;
+      return snapshot?.keys.has(key);
     },
   });
 }

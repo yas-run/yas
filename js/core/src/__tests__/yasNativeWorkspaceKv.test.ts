@@ -101,6 +101,11 @@ describe("YasNativeWorkspaceKv", () => {
     let deliver!: (update: YasKvStateUpdate) => void;
     const namespace = {
       handle: namespaceHandle,
+      get: async () => ({
+        bytes: encoder.encode("abc"),
+        contentHash: hash(41),
+        modificationRevision: 1n,
+      }),
       delete: async () => ({ modificationRevision: 2n }),
       watch: vi.fn(async (listener: (update: YasKvStateUpdate) => void) => {
         deliver = listener;
@@ -151,6 +156,7 @@ describe("YasNativeWorkspaceKv", () => {
     });
     expect(watched.mirror.live.get("ui/session")?.hash).not.toBe(contentHash);
     expect(onUpdate).toHaveBeenCalledTimes(2);
+    expect((await kv.kvFetch("ui/session"))?.modificationRevision).toBe(1n);
 
     // Mutation replies and the watch can arrive in either order. The
     // facade exposes the store revision of each independently.

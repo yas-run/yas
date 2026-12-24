@@ -786,9 +786,7 @@ export class YasNativeWorkspaceConnection {
     return this.workspaceKv.kvDelete(key, options);
   }
 
-  kvFetch(
-    key: string,
-  ): Promise<{ hash: Uint8Array; value: Uint8Array } | null> {
+  kvFetch(key: string) {
     return this.workspaceKv.kvFetch(key);
   }
 

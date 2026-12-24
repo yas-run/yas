@@ -130,15 +130,18 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
     }
   }
 
-  async kvFetch(
-    key: string,
-  ): Promise<{ hash: Uint8Array; value: Uint8Array } | null> {
+  async kvFetch(key: string): Promise<{
+    hash: Uint8Array;
+    value: Uint8Array;
+    modificationRevision: bigint;
+  } | null> {
     const namespace = await this.namespace();
     const result = await namespace.get(encodeKey(key, false));
     return result
       ? {
           hash: copyWorkspaceSessionHash(result.contentHash),
           value: new Uint8Array(result.bytes),
+          modificationRevision: result.modificationRevision,
         }
       : null;
   }

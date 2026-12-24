@@ -152,8 +152,9 @@ export async function resolveTab(
   workspace: YasWorkspace,
   connectionId: ConnectionId,
   id: string,
-): Promise<string | null> {
+) {
   const res = await workspace.kvFetch(connectionId, tabKey(id));
   if (!res) return null;
-  return withConn(textDecoder.decode(res.value), connectionId);
+  const assignment = withConn(textDecoder.decode(res.value), connectionId);
+  return assignment ? { assignment, revision: res.modificationRevision } : null;
 }

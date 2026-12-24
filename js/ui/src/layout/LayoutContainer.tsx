@@ -237,6 +237,8 @@ export function LayoutContainer(props: {
   openTabs?: readonly OpenTab[];
   /** Locally closed tabs awaiting confirmation from the registry watch. */
   closingTabRefs?: ReadonlySet<string>;
+  /** A point read can see a registration before the watch does. */
+  onTabRead?: (assignment: string, revision: bigint) => void;
   tabMetadata?: (
     connectionId: string,
     id: string,
@@ -578,7 +580,7 @@ export function LayoutContainer(props: {
     connection: ReturnType<typeof workspace.getConnection>;
     generation: number;
     metadata?: WorkspaceSessionKvEntry;
-    assignment?: string | null;
+    result?: Awaited<ReturnType<typeof resolveTab>>;
   }
   let tabLookups = new Map<string, TabLookup>();
 
@@ -655,7 +657,7 @@ export function LayoutContainer(props: {
         !lookup ||
         lookup.connection !== connection ||
         lookup.generation !== conn.generation ||
-        (lookup.assignment === null && metadata && metadata !== lookup.metadata)
+        (lookup.result === null && metadata && metadata !== lookup.metadata)
       ) {
         const request: TabLookup = {
           connection,
@@ -663,9 +665,9 @@ export function LayoutContainer(props: {
           metadata,
         };
         lookup = request;
-        const settle = (assignment: string | null) => {
+        const settle = (result: TabLookup["result"]) => {
           if (tabLookups.get(ref) !== request) return;
-          request.assignment = assignment;
+          request.result = result;
           touchPendingRefs();
         };
         resolveTab(workspace, parsed.connectionId, parsed.tabId).then(
@@ -674,8 +676,12 @@ export function LayoutContainer(props: {
         );
       }
       tabLookups.set(ref, lookup);
-      if (lookup.assignment === undefined) waitingForInitialRemoteState = true;
-      else if (lookup.assignment) resolved[paneId] = lookup.assignment;
+      if (lookup.result === undefined) waitingForInitialRemoteState = true;
+      else if (lookup.result) {
+        const { assignment, revision } = lookup.result;
+        resolved[paneId] = assignment;
+        if (revision != null) props.onTabRead?.(assignment, revision);
+      }
     }
 
     if (Object.keys(resolved).length > 0) {

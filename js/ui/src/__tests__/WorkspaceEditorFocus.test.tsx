@@ -1057,6 +1057,54 @@ it.each([false, true])(
   },
 );
 
+it.each(["pending", "lagging", "caught up"])(
+  "compares the parked web preview's point read with a %s registry watch",
+  async (watchState) => {
+    const watch = vi.spyOn(state.workspace, "watchKv");
+    const bare = "web:localhost:8080";
+    const ref = tabWorkspaceRef("dev", tabId(bare));
+    const terminal = terminalWorkspaceRef("dev", 1n);
+    const { current, publish } = await mountWatchedPane(terminal);
+    const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+    const absent = (revision: bigint) =>
+      tabs.onUpdate!({ snapshotDone: true, revision, live: new Map() });
+    if (watchState === "lagging") absent(1n);
+    flush();
+    vi.spyOn(state.workspace, "kvFetch").mockImplementation(async (_, key) => {
+      if (key !== `tabs/${tabId(bare)}`) return null;
+      // A peer can close the tab while the read is in flight.
+      if (watchState === "caught up") absent(4n);
+      return {
+        value: new TextEncoder().encode(bare),
+        modificationRevision: 3n,
+      };
+    });
+    const show = (assignment: string) =>
+      publish({
+        ...current(),
+        workspace: { ...current().workspace, assignments: { "0": assignment } },
+      });
+    show(ref);
+    await vi.advanceTimersByTimeAsync(50);
+    const original = document.querySelector("iframe");
+    if (watchState !== "caught up") expect(original).toBeTruthy();
+    show(terminal);
+    await vi.advanceTimersByTimeAsync(50);
+    if (watchState === "caught up") {
+      expect(document.querySelector("iframe")).toBeNull();
+      return;
+    }
+    expect(document.querySelector("iframe")).toBe(original);
+
+    absent(2n);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelector("iframe")).toBe(original);
+    absent(4n);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelector("iframe")).toBeNull();
+  },
+);
+
 it("keeps a parked web pane alive until its registry resolves after a watched restore", async () => {
   const watch = vi.spyOn(state.workspace, "watchKv");
   const bare = "web:localhost:8080";
