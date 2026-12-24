@@ -544,19 +544,24 @@ function rebaseLayoutNode(
   if (base.type === "leaf") return sameLayoutTree(base, local) ? remote : local;
   const compatible = (node: LayoutNode): node is LayoutSplit =>
     node.type === "split" &&
-    node.direction === base.direction &&
+    (node.direction === "workspace") === (base.direction === "workspace") &&
     node.children.length === base.children.length &&
     node.children.every((child, i) => !!child.rect === !!base.children[i].rect);
   if (!compatible(local)) return local;
   if (!compatible(remote)) return remote;
 
-  // Keep the weights of each split together. Independent floating frames
-  // and nested splits can each have a separate pending resize.
-  const resized = local.children.some(
-    (child, i) => child.weight !== base.children[i].weight,
-  );
+  // Changing a tiled container's direction invalidates a resize of that
+  // split only. Its children can still have independent edits.
+  const changedDirection = local.direction !== base.direction;
+  const useLocalWeights =
+    local.direction !== remote.direction
+      ? changedDirection
+      : local.children.some(
+          (child, i) => child.weight !== base.children[i].weight,
+        );
   return {
     ...remote,
+    direction: changedDirection ? local.direction : remote.direction,
     children: remote.children.map((child, i) => {
       const before = base.children[i];
       const edited = local.children[i];
@@ -564,7 +569,7 @@ function rebaseLayoutNode(
         ...child,
         node: rebaseLayoutNode(before.node, edited.node, child.node),
       };
-      if (resized) next.weight = edited.weight;
+      if (useLocalWeights) next.weight = edited.weight;
       if (before.label !== edited.label) next.label = edited.label;
       if (!sameLayoutRect(before.rect, edited.rect)) next.rect = edited.rect;
       return next;
@@ -1592,7 +1597,6 @@ export class WorkspaceSessionStore {
         // and keep the pending guard until the result is usable.
         const loaded = await this.loadMirrorEntry(
           kv,
-          key,
           id,
           entry,
           pending !== undefined || this.recentDeletes.has(id),
@@ -1660,8 +1664,9 @@ export class WorkspaceSessionStore {
           this.pending.set(id, pending);
         }
       } catch (error) {
-        if (!(error instanceof WorkspaceSessionValidationError)) throw error;
-        quarantine(quarantined, key, error.message);
+        // As with an older inline entry, one failed verification leaves
+        // this write pending and the watch available for the next update.
+        quarantine(quarantined, key, asError(error).message);
       }
       if (
         retainedBytes + pending.indexed.retainedBytes >
@@ -1700,7 +1705,6 @@ export class WorkspaceSessionStore {
 
   private async loadMirrorEntry(
     kv: WorkspaceSessionKv,
-    key: string,
     id: string,
     entry: WorkspaceSessionKvEntry,
     verifyInline: boolean,
@@ -1710,28 +1714,22 @@ export class WorkspaceSessionStore {
   } | null> {
     if (entry.size > WORKSPACE_SESSION_MAX_DOCUMENT_BYTES)
       invalid("workspace document exceeds its byte limit");
-    let bytes: Uint8Array;
-    let hash = entry.hash;
-    let previousHash: WorkspaceSessionHash | undefined;
-    if (!verifyInline && entry.value !== null)
-      bytes = new Uint8Array(entry.value);
-    else {
-      const fetched = await kv.kvFetch(key);
-      if (!fetched) return null;
-      bytes = new Uint8Array(fetched.value);
-      hash = fetched.hash;
-      if (!workspaceSessionHashesEqual(hash, entry.hash))
-        previousHash = copyWorkspaceSessionHash(entry.hash);
+    if (verifyInline || entry.value === null) {
+      // A fetch can overtake the mirror. Index the fetched version with
+      // its own size so a smaller document will hit the cache on catch-up.
+      const indexed = await this.fetchIndexed(kv, id);
+      if (!indexed) return null;
+      return workspaceSessionHashesEqual(indexed.hash, entry.hash)
+        ? { indexed }
+        : { indexed, previousHash: copyWorkspaceSessionHash(entry.hash) };
     }
-    const record = decodeDocument(bytes, id);
     return {
       indexed: indexedSession(
-        record,
-        hash,
+        decodeDocument(entry.value, id),
+        entry.hash,
         entry.mtimeNs,
-        Math.max(entry.size, bytes.length),
+        Math.max(entry.size, entry.value.length),
       ),
-      previousHash,
     };
   }
 

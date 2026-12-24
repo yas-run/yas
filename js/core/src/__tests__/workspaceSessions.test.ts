@@ -788,35 +788,40 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
-  it("retries a failed check before accepting a stale inline layout", async () => {
-    const backend = new FakeKvBackend();
-    const kv = backend.client();
-    const store = new WorkspaceSessionStore(kv);
-    await store.start();
-    const created = await store.create({ id: id(1) });
-    await settle();
-    const [watch] = backend.watches;
-    backend.watches.delete(watch);
-    const attachment = await store.attach(created.id);
-    // The mirror now trails both the most recent write and its predecessor.
-    for (const ref of ["terminal:dev:1", "terminal:dev:2"]) {
-      await store.update(created.id, {
-        workspace: { assignments: { "0": ref } },
-      });
-    }
-    const latest = attachment.getSnapshot();
-    vi.spyOn(kv, "kvFetch").mockRejectedValueOnce(new Error("fetch failed"));
-    watch.options.onUpdate?.(watch.mirror);
-    await settle();
-    expect(store.getPresence(created.id)).toBe("quarantined");
-    expect(attachment.getSnapshot()).toBe(latest);
+  it.each(["absent", "older"])(
+    "retries a failed check when the watch has an %s record",
+    async (snapshot) => {
+      const backend = new FakeKvBackend();
+      const kv = backend.client();
+      const store = new WorkspaceSessionStore(kv);
+      await store.start();
+      const [watch] = backend.watches;
+      if (snapshot === "absent") backend.watches.delete(watch);
+      const created = await store.create({ id: id(1) });
+      await settle();
+      backend.watches.delete(watch);
+      const attachment = await store.attach(created.id);
+      // The mirror now trails both the most recent write and its predecessor.
+      for (const ref of ["terminal:dev:1", "terminal:dev:2"]) {
+        await store.update(created.id, {
+          workspace: { assignments: { "0": ref } },
+        });
+      }
+      const latest = attachment.getSnapshot();
+      vi.spyOn(kv, "kvFetch").mockRejectedValueOnce(new Error("fetch failed"));
+      watch.options.onUpdate?.(watch.mirror);
+      await settle();
+      expect(store.getSnapshot().status).toBe("ready");
+      expect(store.getPresence(created.id)).toBe("quarantined");
+      expect(attachment.getSnapshot()).toBe(latest);
 
-    // An unrelated watch notification still carries the old inline value.
-    watch.options.onUpdate?.(watch.mirror);
-    await settle();
-    expect(attachment.getSnapshot()).toBe(latest);
-    expect(store.getPresence(created.id)).toBe("available");
-  });
+      // An unrelated watch notification still carries the stale snapshot.
+      watch.options.onUpdate?.(watch.mirror);
+      await settle();
+      expect(attachment.getSnapshot()).toBe(latest);
+      expect(store.getPresence(created.id)).toBe("available");
+    },
+  );
 
   it("reuses unchanged large workspaces when other layouts change", async () => {
     const backend = new FakeKvBackend();
@@ -845,6 +850,35 @@ describe("WorkspaceSessionStore", () => {
     backend.setRaw(key, document(changed));
     await settle();
     expect(store.get(large.id)).toEqual(changed);
+    expect(backend.fetches).toBe(1);
+  });
+
+  it("caches a smaller workspace fetched ahead of its watch update", async () => {
+    const backend = new FakeKvBackend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionStore(kv);
+    await store.start();
+    const record = createDefaultStoredWorkspaceSession({
+      id: id(1),
+      workspace: workspace({ name: "Large", root: largeTree() }),
+    });
+    const key = `${WORKSPACE_SESSION_KEY_PREFIX}${record.id}`;
+    const fetch = kv.kvFetch;
+    // A rename shortens the value while the metadata-only watch entry is
+    // being read. Both versions are still too large to arrive inline.
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+      backend.setRaw(key, document(record));
+      return fetch(key);
+    });
+    backend.setRaw(key, document({ ...record, name: "Longer name" }));
+    await vi.waitFor(() => expect(store.get(record.id)).toEqual(record));
+
+    const other = createDefaultStoredWorkspaceSession({ id: id(2) });
+    backend.setRaw(
+      `${WORKSPACE_SESSION_KEY_PREFIX}${other.id}`,
+      document(other),
+    );
+    await vi.waitFor(() => expect(store.get(other.id)).toEqual(other));
     expect(backend.fetches).toBe(1);
   });
 
@@ -1134,21 +1168,56 @@ describe("WorkspaceSessionStore", () => {
     expect(backendRecord(backend, created.id)).toEqual(updated);
   });
 
-  it("does not revive a split resized before a peer converted it to tabs", async () => {
-    const backend = new FakeKvBackend();
-    const store = new WorkspaceSessionStore(backend.client());
-    await store.start();
-    const split = (direction: "horizontal" | "tabs", weight = 1) => ({
+  function split(direction: "horizontal" | "tabs" | "vertical", weight = 1) {
+    return {
       name: "Working",
       root: {
         type: "split" as const,
         direction,
         children: [weight, 2 - weight].map((weight) => ({
-          node: { type: "leaf" as const },
+          node: { type: "leaf" } as LayoutNode,
           weight,
         })),
       },
-    });
+    };
+  }
+
+  it.each(["local", "peer"])(
+    "keeps a nested resize across a %s change of the parent to tabs",
+    async (source) => {
+      const backend = new FakeKvBackend();
+      const store = new WorkspaceSessionStore(backend.client());
+      await store.start();
+      const nested = (
+        direction: "horizontal" | "tabs",
+        inner: number,
+        outer = 1,
+      ) => {
+        const layout = split(direction, outer);
+        layout.root.children[0].node = split("vertical", inner).root;
+        return layout;
+      };
+      const initial = workspace(nested("horizontal", 1));
+      const created = await store.create({ id: id(1), workspace: initial });
+      const tabs = nested("tabs", 1);
+      // Both splits were resized. Only the inner resize should survive.
+      const resized = nested("horizontal", 1.5, 1.25);
+      await store.update(created.id, {
+        workspace: { layout: source === "peer" ? tabs : resized },
+      });
+      const updated = await store.update(
+        created.id,
+        { workspace: { layout: source === "local" ? tabs : resized } },
+        { layout: initial.layout },
+      );
+      expect(updated.workspace.layout).toEqual(nested("tabs", 1.5));
+    },
+  );
+
+  it("does not revive a split resized before a peer converted it to tabs", async () => {
+    const backend = new FakeKvBackend();
+    const store = new WorkspaceSessionStore(backend.client());
+    await store.start();
     const initial = workspace(split("horizontal"));
     const created = await store.create({ id: id(1), workspace: initial });
     const peer = await store.update(created.id, {
