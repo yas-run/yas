@@ -757,3 +757,41 @@ it.each([false, true])(
       });
   },
 );
+
+it("returns focus to a reserved pane when a peer parks a new arrival", async () => {
+  const { arrive, session, current, publish } = await mountSurfacePair();
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      assignments: {
+        "0": surfaceWorkspaceRef("dev", 15n),
+        "1": surfaceWorkspaceRef("dev", 9n),
+      },
+    },
+  });
+  flush();
+  expect(
+    document
+      .querySelector("[data-yas-pane-focused]")
+      ?.getAttribute("data-yas-pane-id"),
+  ).toBe("0");
+  arrive(11n);
+  flush();
+  expect(windowIds("[data-yas-pane-focused]")).toEqual([11n]);
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      parkedPlacements: {
+        [surfaceWorkspaceRef("dev", 11n)]: { mode: "tiled" },
+      },
+    },
+  });
+  flush();
+  arrive(15n);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([15n, 9n]);
+  expect(windowIds("[data-yas-pane-focused]")).toEqual([15n]);
+  expect(session.patch).not.toHaveBeenCalled();
+});

@@ -2291,7 +2291,8 @@ function WorkspaceScreen(props: {
   // displayed set let that client delete a record another client's workspace
   // session points at, making its tile vanish on reload.
   //
-  // Gated on workspace-session reference resolution so boot churn never writes.
+  // Register each local open even while another pane awaits a tab lookup or
+  // terminal CREATE. It may already be parked when the layout can be saved.
   // Two tiles view "the same file" when their connection + path match —
   // the in-pane Edit⇄Staged⇄Unstaged switcher. Commits never match (their
   // identity is an oid, not a file).
@@ -2316,13 +2317,12 @@ function WorkspaceScreen(props: {
   let prevOpenTiles = new Set<string>();
   createTrackedEffect(() => {
     const la = layoutAssignments();
-    const resolved = assignmentsResolved();
     const next: Record<string, string | null | undefined> =
       la?.assignments ?? {};
     // A watched tree temporarily clears live aliases until LayoutContainer
     // remaps them. Keep the displayed set so a resize or move doesn't
     // re-register every surviving tab on the server.
-    if (!resolved || (!la && activeLayout())) return;
+    if (!la && activeLayout()) return;
     const shown = new Set<string>();
     // A tab resolved from a stable pane reference was opened elsewhere.
     // Replaying it must neither bump its registry mtime nor close a parked
@@ -4187,7 +4187,7 @@ function WorkspaceScreen(props: {
   const deferredRestoredSurfacePlacements = new Set<string>();
   const unpublishedSurfaceArrivals = new Map<
     string,
-    { focus: string | null; soloedPaneId: string | null }
+    { focusRef: string | null; soloedPaneId: string | null }
   >();
 
   function changedPlacements(
@@ -4240,18 +4240,18 @@ function WorkspaceScreen(props: {
       if (!changed || (!("layout" in changed) && !changed.assignments)) return;
     }
     function reapply(next: WorkspaceSessionWorkspace) {
-      const initialFocus = current.focusedPaneId && live[current.focusedPaneId];
+      // A focused pane may still be waiting for its live alias.
+      const initialFocus =
+        current.focusedPaneId && current.assignments[current.focusedPaneId];
       let focus = initialFocus;
       // Unwind automatic focus changes in reverse arrival order, independent
       // of how the panes are ordered in the tree.
-      for (const { ref, prior, assignment } of [...arrivals].reverse()) {
-        if (assignment === focus) focus = prior.focus;
+      for (const { ref, prior } of [...arrivals].reverse()) {
+        if (ref === focus) focus = prior.focusRef;
         if (placed.has(ref)) unpublishedSurfaceArrivals.delete(ref);
       }
       if (focus && focus !== initialFocus) {
-        const previousPane = Object.entries(live).find(
-          ([, occupant]) => occupant === focus,
-        )?.[0];
+        const previousPane = panes.get(focus);
         if (previousPane) focusPaneFn?.(previousPane);
       }
       // A locally inserted sibling is also a tree change. Reapply it to the
@@ -4259,7 +4259,7 @@ function WorkspaceScreen(props: {
       for (const { ref, prior, assignment } of arrivals) {
         if (placed.has(ref)) continue;
         prior.soloedPaneId = next.soloedPaneId ?? null;
-        prior.focus = focus;
+        prior.focusRef = focus;
         pendingManagedWindowPlacements.add(assignment);
       }
     }
@@ -4351,6 +4351,7 @@ function WorkspaceScreen(props: {
     const restoredAssignmentsResolved = assignmentsResolved();
     const readyConnections = readyConnIds();
     const liveTopLevels = new Set<string>();
+    let priorFocusRef: string | null | undefined;
     for (const surface of current) {
       const assignment = surfaceAssignment(
         surface.connectionId,
@@ -4392,8 +4393,13 @@ function WorkspaceScreen(props: {
           if (Object.values(untrack(unresolvedLayoutAssignments)).includes(ref))
             continue;
           if (props.workspaceSession && !restored) {
+            if (priorFocusRef === undefined) {
+              const focused = untrack(layoutFocusedPaneId);
+              priorFocusRef =
+                (focused && untrack(storedPaneAssignments)?.[focused]) ?? null;
+            }
             unpublishedSurfaceArrivals.set(ref, {
-              focus: untrack(focusedAssignment),
+              focusRef: priorFocusRef,
               soloedPaneId: untrack(layoutSoloedPaneId),
             });
           }

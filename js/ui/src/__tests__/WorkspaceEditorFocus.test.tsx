@@ -23,6 +23,7 @@ import {
   terminalWorkspaceRef,
 } from "../layout/store";
 import { tabId } from "../ide/tabRegistry";
+import { TILE_DND_MIME } from "../ide/tileDrag";
 import { LayoutContainer } from "../layout/LayoutContainer";
 
 const state = vi.hoisted(() => {
@@ -468,6 +469,60 @@ it.each(["miss", "delay"])("restores a split on tab read %s", async (read) => {
   expect(patch.mock.calls.map(([edit]) => edit)).toEqual([
     { workspace: { soloedPaneId: "0" } },
   ]);
+});
+
+it("registers and parks a local editor while another tab is loading", async () => {
+  const put = vi.spyOn(state.workspace, "kvPut");
+  const pending = tabId("editor:/src/pending.ts");
+  vi.spyOn(state.workspace, "kvFetch").mockImplementation(async (_, key) =>
+    key === `tabs/${pending}` ? new Promise<null>(() => {}) : null,
+  );
+  const { current, publish, patch } = await mountWatchedPane(
+    terminalWorkspaceRef("dev", 1n),
+  );
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      ...editorSplit(tabWorkspaceRef("dev", pending)),
+    },
+  });
+  flush();
+  put.mockClear();
+  const pane = document.querySelector<HTMLElement>('[data-yas-pane-id="0"]')!;
+  pane.getBoundingClientRect = () => new DOMRect(0, 0, 500, 300);
+  const event = new MouseEvent("drop", {
+    bubbles: true,
+    clientX: 1,
+    clientY: 150,
+  });
+  Object.defineProperty(event, "dataTransfer", {
+    value: {
+      getData: (type: string) =>
+        type === TILE_DND_MIME ? "editor:dev:/src/example.ts" : "",
+    },
+  });
+  pane.dispatchEvent(event);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(
+    document.querySelector("[data-yas-pane-focused] [data-editor]"),
+  ).toBeTruthy();
+  const bare = "editor:/src/example.ts";
+  expect(put).toHaveBeenCalledWith(
+    "dev",
+    `tabs/${tabId(bare)}`,
+    new TextEncoder().encode(bare),
+  );
+
+  key("b", true);
+  key("q");
+  await vi.advanceTimersByTimeAsync(50);
+  expect(
+    document.querySelector(
+      '[data-yas-preview-assignment="editor:dev:/src/example.ts"]',
+    ),
+  ).toBeTruthy();
+  expect(patch).not.toHaveBeenCalled();
 });
 
 it("keeps a pending tab lookup through a peer's pane move", async () => {
