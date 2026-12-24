@@ -1341,3 +1341,59 @@ it.each(["empty", "measured", "command"])(
     expect(mounted.assignments()).toEqual({ "0": "new", "1": "old" });
   },
 );
+
+it.each(["tiled", "floating"] as const)(
+  "parks a pending %s terminal without reopening its destination on CREATE",
+  async (mode) => {
+    const updateSession = addWatchedTerminal();
+    updateSession("closed");
+    const mounted = mountLayout(false);
+    mounted.arrive(2n);
+    const surface = surfaceAssignment("dev", 2n);
+    if (mode === "tiled") mounted.open(surface, "0");
+    else mounted.addFloating(surface);
+    flush();
+    const reservation = await mounted.reserve()("0");
+    expect(mounted.resolved()).toBe(false);
+    mounted.park("1");
+    flush();
+    expect(mounted.resolved()).toBe(true);
+    expect(mounted.assignments()).toEqual({ "0": surface });
+
+    updateSession("running");
+    expect(reservation?.commit("new")).toBe("removed");
+    flush();
+    expect(mounted.assignments()).toEqual({ "0": surface });
+    expect(mounted.parked()[terminalWorkspaceRef("dev", 2n)]).toEqual(
+      mode === "tiled" ? { mode } : { mode, rect: expect.any(Object) },
+    );
+  },
+);
+
+it("keeps a pending command launch when a peer changes its font size", async () => {
+  const mounted = mountLayout(true);
+  const layout = (size: number): WorkspaceLayout => ({
+    name: "Command",
+    root: {
+      type: "split",
+      direction: "horizontal",
+      children: [
+        { node: { type: "leaf" }, weight: 1 },
+        { node: { type: "leaf", command: "top", fontSize: size }, weight: 1 },
+      ],
+    },
+  });
+  const refs = { "0": terminalWorkspaceRef("dev", 1n) };
+  mounted.restore(refs, layout(12));
+  expect(mounted.create).toHaveBeenCalledExactlyOnceWith("1", "top");
+  const reservation = await mounted.reserve()("1");
+
+  mounted.restore(refs, layout(14));
+  mounted.restore(refs, layout(16));
+  expect(mounted.resolved()).toBe(false);
+  expect(mounted.create).toHaveBeenCalledTimes(1);
+  expect(reservation?.commit("new")).toBe(true);
+  flush();
+  expect(mounted.layout()).toEqual(layout(16));
+  expect(mounted.assignments()).toEqual({ "0": "old", "1": "new" });
+});

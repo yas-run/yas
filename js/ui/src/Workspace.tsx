@@ -4864,7 +4864,9 @@ function WorkspaceScreen(props: {
         ...terminalLaunch(fid, command, connectionId),
       });
       if (!showAsFloatingWindow(session.id)) {
-        if (reservation?.commit(session.id)) {
+        const result = reservation?.commit(session.id);
+        if (result === "removed") return;
+        if (result) {
           // The measured destination is already in the tree.
         } else if (inLayout()) {
           openAssignmentInPane(session.id, paneId);
@@ -4913,10 +4915,10 @@ function WorkspaceScreen(props: {
         cols: size.cols,
         cwd: path,
       });
-      focusSurfaceById(null);
-      setActiveTile(null);
       if (!showAsFloatingWindow(session.id)) {
-        if (reservation?.commit(session.id)) {
+        const result = reservation?.commit(session.id);
+        if (result === "removed") return;
+        if (result) {
           // The measured destination is already in the tree.
         } else if (inLayout()) {
           openAssignmentInPane(session.id, paneId);
@@ -4935,6 +4937,8 @@ function WorkspaceScreen(props: {
       } else {
         reservation?.cancel();
       }
+      focusSurfaceById(null);
+      setActiveTile(null);
       retainMainTerminalRef(session.id);
       workspace.focusSession(session.id);
     } catch {
@@ -4964,8 +4968,9 @@ function WorkspaceScreen(props: {
         ...terminalLaunch(fid, command, connectionId),
       });
       if (!showAsFloatingWindow(session.id)) {
-        if (!reservation?.commit(session.id))
-          openAssignmentInPane(session.id, paneId);
+        const result = reservation?.commit(session.id);
+        if (result === "removed") return;
+        if (!result) openAssignmentInPane(session.id, paneId);
       } else {
         reservation?.cancel();
       }
@@ -4994,7 +4999,9 @@ function WorkspaceScreen(props: {
         cols: size.cols,
         ...terminalLaunch(fid),
       });
-      if (reservation?.commit(session.id)) {
+      const result = reservation?.commit(session.id);
+      if (result === "removed") return;
+      if (result) {
         // The measured split is already in the tree.
       } else if (paneId && splitPaneFn) {
         splitPaneFn(session.id, paneId);

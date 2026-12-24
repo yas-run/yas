@@ -281,6 +281,9 @@ and terminal creation hold back incomplete layouts until their pane
 assignments are ready. Tiled and floating command panes reserve their
 destinations while launching, even when a hidden pane needs fallback
 dimensions. If creation fails, the browser removes the empty command pane.
+A font change during launch keeps the original request. Parking or closing
+a pending terminal releases its pane immediately. When the request completes,
+the browser parks or closes the terminal without moving focus.
 Swapping panes moves the command settings and any pending launch with each
 pane. Moving a running command into an empty pane leaves its old slot free
 without launching the command again.

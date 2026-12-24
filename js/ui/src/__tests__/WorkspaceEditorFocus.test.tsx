@@ -94,6 +94,7 @@ const state = vi.hoisted(() => {
       setSurfaceDiagnosticsEnabled: () => {},
       getConnectionDebugStats: () => null,
       focusSession: vi.fn(),
+      closeSession: vi.fn(async (_id: string) => {}),
       getSession: () => session,
       createSession: vi.fn(() => new Promise<YasSession>(() => {})),
       search: async () => [],
@@ -734,6 +735,57 @@ it("keeps a parked terminal mounted during a local terminal launch", async () =>
   expect(terminal()).toBe(preview);
   expect(patch).not.toHaveBeenCalled();
 });
+
+it.each(["q", "x"])(
+  "honors a pane removal with Ctrl+B %s before terminal creation completes",
+  async (action) => {
+    const { workspace } = state;
+    let finish!: (session: YasSession) => void;
+    workspace.createSession.mockReturnValueOnce(
+      new Promise<YasSession>((resolve) => (finish = resolve)),
+    );
+    const editor = tabWorkspaceRef("dev", tabId("editor:/src/example.ts"));
+    const { patch } = await mountWatchedPane(editor);
+    key("b", true);
+    key("Enter");
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(2);
+    key("b", true);
+    key(action);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(1);
+    workspace.focusSession.mockClear();
+
+    const sessions = workspace.getSnapshot().sessions;
+    const created = { ...sessions[0], id: "dev:2", ptyId: 2n };
+    sessions.push(created);
+    state.publish();
+    try {
+      finish(created);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(1);
+      expect(
+        document.querySelector("[data-yas-pane-id] [data-editor]"),
+      ).toBeTruthy();
+      expect(workspace.focusSession).not.toHaveBeenCalledWith(created.id);
+      if (action === "x") {
+        expect(workspace.closeSession).toHaveBeenCalledExactlyOnceWith(
+          created.id,
+        );
+      } else {
+        expect(workspace.closeSession).not.toHaveBeenCalled();
+        expect(
+          patch.mock.calls.at(-1)?.[0].workspace?.parkedPlacements,
+        ).toEqual({
+          [terminalWorkspaceRef("dev", 2n)]: { mode: "tiled" },
+        });
+      }
+    } finally {
+      workspace.getSnapshot().sessions.pop();
+      state.publish();
+    }
+  },
+);
 
 it("keeps a parked terminal mounted while a peer opens a pending tab", async () => {
   const editor = tabWorkspaceRef("dev", tabId("editor:/src/example.ts"));

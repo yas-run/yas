@@ -132,6 +132,7 @@ import {
   togglePaneFloating,
   type FloatingDragMode,
   type FloatingResizeEdge,
+  type PanePlacement,
 } from "./floatingWindow";
 import {
   pruneUnassignedPanes,
@@ -191,8 +192,9 @@ export interface TerminalPaneReservation {
   /** A hidden pane still owns its launch while the caller uses fallback dimensions. */
   size: { rows: number; cols: number } | null;
   /** Fill the reserved pane or focus an existing placement. Return false
-   * when the destination is no longer available and the caller must retry. */
-  commit: (assignment: string) => boolean;
+   * when the destination is no longer available and the caller must retry.
+   * An explicitly removed pane must not reopen or take focus. */
+  commit: (assignment: string) => boolean | "removed";
   /** Remove a failed command or inserted pane, or release an empty launcher. */
   cancel: () => void;
 }
@@ -416,7 +418,11 @@ export function LayoutContainer(props: {
   // A terminal is created only after its destination has real browser
   // geometry. Keep those deliberately empty leaves out of the ordinary empty
   // pane compactor until CREATE either commits the session or fails.
-  const pendingTerminalLeaves = new Set<LayoutLeaf>();
+  interface PendingTerminal {
+    leaf: LayoutLeaf;
+    removed?: PanePlacement | "closed";
+  }
+  const pendingTerminalLeaves = new Map<LayoutLeaf, PendingTerminal>();
   const [pendingTerminalRevision, setPendingTerminalRevision] = createSignal(0);
   const touchPendingTerminals = () =>
     setPendingTerminalRevision((revision) => revision + 1);
@@ -1020,17 +1026,26 @@ export function LayoutContainer(props: {
     }
     const ids = enumeratePanes(layout.root).map(({ id }) => id);
     const nextRefs = uniquePaneValues(props.storedAssignments ?? {}, ids);
+    // Until CREATE returns, a command has no ref. Its retained leaf still
+    // identifies the pane that owns local focus and tab selection.
+    const oldIds = new Map<string | LayoutLeaf, string>(
+      panes().map(({ id, leaf }) => [previousRefs[id] ?? leaf, id]),
+    );
     const nextRoot = retainAssignedLeaves(
       root(),
       previousRefs,
       layout.root,
       nextRefs,
-      pendingTerminalLeaves,
-    );
-    // Until CREATE returns, a command has no ref. Its retained leaf still
-    // identifies the pane that owns local focus and tab selection.
-    const oldIds = new Map<string | LayoutLeaf, string>(
-      panes().map(({ id, leaf }) => [previousRefs[id] ?? leaf, id]),
+      {
+        has: (leaf) => pendingTerminalLeaves.has(leaf),
+        reconfigure(from, to) {
+          const launch = pendingTerminalLeaves.get(from)!;
+          pendingTerminalLeaves.delete(from);
+          launch.leaf = to;
+          pendingTerminalLeaves.set(to, launch);
+          oldIds.set(to, oldIds.get(from)!);
+        },
+      },
     );
     const assignments: Record<string, string | null> = {};
     const paths = new Map<string, string>();
@@ -1152,7 +1167,7 @@ export function LayoutContainer(props: {
     const snapshots = workspaceState().connections;
     // Reserve only the affected leaves. One late catalogue must not leave
     // holes elsewhere when another terminal or surface closes.
-    const retained = new Set(pendingTerminalLeaves);
+    const retained = new Set(pendingTerminalLeaves.keys());
     for (const { id, leaf } of panes()) {
       const ref = pendingRefs[id];
       if (!ref || previous.assignments[id] != null) continue;
@@ -1642,10 +1657,10 @@ export function LayoutContainer(props: {
       requestedPaneId = moved.id;
     }
 
-    let leaf = target.leaf;
+    const launch: PendingTerminal = { leaf: target.leaf };
     let inserted = false;
     if (
-      pendingTerminalLeaves.has(leaf) ||
+      pendingTerminalLeaves.has(launch.leaf) ||
       !canCreateTerminal(requestedPaneId)
     ) {
       const marker = `yas-terminal-reservation:${++terminalReservationSequence}`;
@@ -1699,15 +1714,15 @@ export function LayoutContainer(props: {
         (pane) => mutation.assignments[pane.id] === marker,
       );
       if (!reserved) return null;
-      leaf = reserved.leaf;
+      launch.leaf = reserved.leaf;
       mutation.assignments[reserved.id] = null;
-      pendingTerminalLeaves.add(leaf);
+      pendingTerminalLeaves.set(launch.leaf, launch);
       touchPendingTerminals();
       setNextSplitDirection(null);
       applyLayoutMutation(mutation);
       inserted = true;
     } else {
-      pendingTerminalLeaves.add(leaf);
+      pendingTerminalLeaves.set(launch.leaf, launch);
       touchPendingTerminals();
     }
 
@@ -1725,16 +1740,19 @@ export function LayoutContainer(props: {
       // its assignments and the resulting paths together before using ours.
       flush();
       if (!layoutAlive) return null;
-      pendingTerminalLeaves.delete(leaf);
+      if (pendingTerminalLeaves.get(launch.leaf) !== launch) return null;
+      pendingTerminalLeaves.delete(launch.leaf);
       touchPendingTerminals();
-      return panes().find((candidate) => candidate.leaf === leaf)?.id ?? null;
+      return (
+        panes().find((candidate) => candidate.leaf === launch.leaf)?.id ?? null
+      );
     };
     const cancel = () => {
       const currentPaneId = release();
       // A command is already in the watched tree before CREATE. Leaving
       // it empty would keep its reservation and launch it again on reload.
       if (
-        (inserted || leaf.command) &&
+        (inserted || launch.leaf.command) &&
         currentPaneId &&
         !pendingRefs[currentPaneId] &&
         layoutState().assignments[currentPaneId] == null
@@ -1742,9 +1760,19 @@ export function LayoutContainer(props: {
         removePaneWithPlacement(currentPaneId, false);
     };
     return {
-      size: terminalPaneSize(leaf),
-      commit(assignment: string): boolean {
+      size: terminalPaneSize(launch.leaf),
+      commit(assignment: string) {
+        if (settled || !layoutAlive) return false;
         const currentPaneId = release();
+        if (launch.removed) {
+          if (launch.removed === "closed") closeAssignment(assignment);
+          else {
+            const ref = placementRef(assignment);
+            if (ref && !paneOwner(assignment))
+              rememberParkedPlacement(ref, launch.removed);
+          }
+          return "removed";
+        }
         if (
           currentPaneId == null ||
           layoutState().assignments[currentPaneId] != null ||
@@ -1755,7 +1783,7 @@ export function LayoutContainer(props: {
         // survived. Let compaction remove the reservation once focus has
         // moved, so it follows the actual terminal through the collapse.
         if (focusExistingPane(assignment)) {
-          if (leaf.command) retiredCommands.add(leaf);
+          if (launch.leaf.command) retiredCommands.add(launch.leaf);
         } else moveToPane(assignment, currentPaneId);
         return true;
       },
@@ -1903,6 +1931,17 @@ export function LayoutContainer(props: {
     removePaneWithPlacement(paneId, closeContent);
   }
 
+  function rememberParkedPlacement(ref: string, placement: PanePlacement) {
+    setParkedPlacements((previous) =>
+      Object.fromEntries(
+        [
+          ...Object.entries(previous).filter(([key]) => key !== ref),
+          [ref, placement],
+        ].slice(-LAYOUT_MAX_PANES),
+      ),
+    );
+  }
+
   function removePaneWithPlacement(paneId: string, closeContent: boolean) {
     const currentRoot = root();
     const currentPanes = enumeratePanes(currentRoot);
@@ -1917,7 +1956,9 @@ export function LayoutContainer(props: {
     // A watcher can reserve a pane before the live alias is available.
     // Parking it must preserve the frame and prevent automatic placement.
     const ref = pendingRefs[paneId] ?? (removed && placementRef(removed));
-    if (!closeContent && ref) {
+    const leaf = currentPanes.find(({ id }) => id === paneId)?.leaf;
+    const launch = leaf && pendingTerminalLeaves.get(leaf);
+    if (!closeContent && (ref || launch)) {
       const placement = panePlacement(currentRoot, paneId);
       const viewport = layoutElement?.getBoundingClientRect();
       if (
@@ -1928,14 +1969,15 @@ export function LayoutContainer(props: {
         const { left, top, width, height } = viewport;
         placement.viewport = { left, top, width, height };
       }
-      setParkedPlacements((previous) =>
-        Object.fromEntries(
-          [
-            ...Object.entries(previous).filter(([key]) => key !== ref),
-            [ref, placement],
-          ].slice(-LAYOUT_MAX_PANES),
-        ),
-      );
+      if (ref) rememberParkedPlacement(ref, placement);
+      else if (launch) launch.removed = placement;
+    }
+    if (launch && !ref) {
+      // Release the pane now. Only CREATE can supply the session to park
+      // or close, and a different launch may reuse the same empty leaf.
+      if (closeContent) launch.removed = "closed";
+      pendingTerminalLeaves.delete(launch.leaf);
+      touchPendingTerminals();
     }
 
     // Clear a floating frame before closing its resource. The compactor removes
@@ -1943,7 +1985,7 @@ export function LayoutContainer(props: {
     // transient reassignment during synchronous catalogue/focus updates.
     // Command leaves are deliberately retained by the compactor. Remove
     // them explicitly so a parked command cannot launch again on a peer.
-    const command = currentPanes.find(({ id }) => id === paneId)?.leaf.command;
+    const command = leaf?.command;
     if (paneIsFloating(currentRoot, paneId) && !command) {
       const retained = currentPanes.filter(
         ({ id }) => id !== paneId && paneOccupied(id),

@@ -16,7 +16,10 @@ export function retainAssignedLeaves(
   previousRefs: Readonly<Record<string, string | null>>,
   next: LayoutNode,
   nextRefs: Readonly<Record<string, string | null>>,
-  pendingTerminals?: ReadonlySet<LayoutLeaf>,
+  pendingTerminals?: {
+    has(leaf: LayoutLeaf): boolean;
+    reconfigure(from: LayoutLeaf, to: LayoutLeaf): void;
+  },
 ): LayoutNode {
   const available = new Map<string, LayoutLeaf>();
   const unassignedLaunches = new Map<string, LayoutLeaf>();
@@ -76,6 +79,14 @@ export function retainAssignedLeaves(
         break;
       }
     }
+    // Prefer exact matches (including moves of otherwise identical commands).
+    // Only then consider a font edit on a pane that already sent CREATE.
+    for (const { id, leaf } of destinations) {
+      if (retainedLaunches.has(id)) continue;
+      const old = unassignedLaunches.get(id);
+      if (old && pendingTerminals?.has(old) && old.command === leaf.command)
+        retainedLaunches.set(id, old);
+    }
   }
   let index = 0;
   function visit(node: LayoutNode): LayoutNode {
@@ -87,11 +98,14 @@ export function retainAssignedLeaves(
         if (ref) available.delete(ref);
         return retained;
       }
-      // An unchanged empty leaf can be reserved by an in-flight terminal
-      // CREATE. Its reservation follows the leaf object, not the pane path.
-      if (!ref && !oldLeaves.get(node)) return node;
       // An assignment-only edit can move this same leaf to another path.
-      return oldLeaves.has(node) ? { ...node } : node;
+      const replacement =
+        oldLeaves.has(node) && (ref || oldLeaves.get(node))
+          ? { ...node }
+          : node;
+      if (!ref && retained)
+        pendingTerminals?.reconfigure(retained, replacement);
+      return replacement;
     }
     const children = node.children.map((child) => {
       const updated = visit(child.node);
