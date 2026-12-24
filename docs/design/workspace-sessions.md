@@ -124,6 +124,10 @@ subsequent deletion. When an attach or update reads a repaired record directly,
 the store checks late watch updates against the server even if the repair
 restored the exact contents of the last good record.
 
+During reconnect, saves wait for the recovery watch to finish its snapshot.
+If the watch resets while the store fetches a large record, the store keeps
+the previous catalogue and subscriptions until a complete snapshot arrives.
+
 ## Concurrency
 
 Every local change is a semantic patch over the last authoritative document.
@@ -196,9 +200,10 @@ the other client's save preserves that move. Once the peer matches an
 independent assignment or divider position, later peer changes to it
 take effect even if another edit is still pending. A swap stays
 pending until both panes match. If a save fails, the next write still
-includes only the original edits and any later local changes. Parked
-placements merge by resource reference, so restoring one window keeps the
-saved frame of a window parked by a peer.
+includes only the original edits and any later local changes. A manual retry
+samples the current layout so an undo or a peer's subsequent placement can
+cancel the failed edit. Parked placements merge by resource reference, so
+restoring one window keeps the saved frame of a window parked by a peer.
 
 The store reuses cached documents when the watch reports the same content
 hash and size. It checks an unexpected or missing watch entry against the server
@@ -235,20 +240,25 @@ the tab is gone, even if a pending lookup returns the old entry later.
 The dock processes each complete registry update in order, so a close and
 reopen between browser renders leave the tab visible. If a reset obscures
 both changes, the dock checks the registration timestamp to distinguish
-a reopened tab from a stale copy of the closed tab.
+a reopened tab from a stale copy of the closed tab. If a local tab closes
+before its registration reaches the watch, the dock uses the timestamp
+returned by the original write to ignore its late arrival.
 
 For each compositor boot, a peer's placement or parking decision takes
 precedence over an automatic placement that the browser has yet to publish,
-including one queued behind an earlier save. An acknowledgement of that
-earlier save leaves the new window queued. If the user has since selected
-another pane, reapplying the automatic placement preserves that selection.
+including one queued behind an earlier save or awaiting retry after a
+failed save. An acknowledgement of the earlier save leaves the new window
+queued. If the user has since selected another pane, reapplying the
+automatic placement preserves that selection.
 
 Discrete edits publish after the current UI turn. During a resize, the
 browser sends the latest geometry at most once per 50 ms. Peer updates
 preserve the resize deadline while panes are remapped. Initial hydration
 and terminal creation hold back incomplete layouts until their pane
 assignments are ready. Tiled and floating command panes reserve their
-destinations while launching. A URL command opens in its reserved pane
+destinations while launching. Swapping panes during launch moves the
+reservation without running the command again, even if both panes use
+the same command. A URL command opens in its reserved pane
 without adding an empty tab. If a peer removes the destination, the
 remaining layout can be saved immediately. If the peer has already placed
 the new terminal, focus follows it as the unused reservation collapses.

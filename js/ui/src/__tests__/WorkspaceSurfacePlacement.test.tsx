@@ -898,3 +898,30 @@ it.each(["before", "after"])(
     ).toEqual({ "0": surfaceWorkspaceRef("dev", 7n) });
   },
 );
+
+it("honors a peer parking an automatic placement after its save failed", async () => {
+  const { arrive, session, current, publish } = await mountSurfacePair();
+  const patch = vi.mocked(session.patch);
+  patch.mockRejectedValueOnce(new Error("disconnected"));
+  arrive(11n);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 11n, 9n]);
+  expect(patch).toHaveBeenCalledOnce();
+
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      parkedPlacements: {
+        [surfaceWorkspaceRef("dev", 11n)]: { mode: "tiled" },
+      },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 9n]);
+  expect(windowIds("[data-yas-preview-assignment]")).toEqual([11n]);
+  const retry = patch.mock.calls[0][2];
+  expect(retry).toBeDefined();
+  await retry!();
+  expect(patch).toHaveBeenCalledOnce();
+});

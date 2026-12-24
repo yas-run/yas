@@ -304,6 +304,7 @@ import type {
 } from "./workspaceSession";
 import {
   WorkspaceSessionPatchSequencer,
+  type WorkspaceSessionPatchTarget,
   workspaceSessionPatch,
 } from "./workspaceSessionPersistence";
 import {
@@ -4223,7 +4224,7 @@ function WorkspaceScreen(props: {
   const deferredRestoredSurfacePlacements = new Set<string>();
   const unpublishedSurfaceArrivals = new Map<
     string,
-    { focusRef: string | null; soloedPaneId: string | null }
+    { focusRef: string | null; soloedPaneId: string | null; saving?: boolean }
   >();
 
   let focusAfterReplay: { assignment: string; ref: string } | undefined;
@@ -4265,6 +4266,7 @@ function WorkspaceScreen(props: {
     const panes = ownersOf(current);
     const live = layoutAssignments()?.assignments ?? {};
     const arrivals = [...unpublishedSurfaceArrivals].flatMap(([ref, prior]) => {
+      if (prior.saving) return [];
       const pane = panes.get(ref);
       const assignment = pane && live[pane];
       return assignment ? [{ ref, prior, assignment }] : [];
@@ -5388,18 +5390,41 @@ function WorkspaceScreen(props: {
   // Name and activeRemotes are deliberately absent, so concurrent CRUD and
   // remote management are not overwritten by a layout/panel update.
   let workspacePatchTimer: ReturnType<typeof setTimeout> | undefined;
-  const workspacePatchSequencer = new WorkspaceSessionPatchSequencer((sent) => {
-    if (!unpublishedSurfaceArrivals.size) return;
-    for (const ref of Object.values(sent.assignments))
-      unpublishedSurfaceArrivals.delete(ref);
-  });
-  let latestWorkspacePatchTarget: WorkspaceSessionBinding | null = null;
+  const workspacePatchSequencer = new WorkspaceSessionPatchSequencer(
+    (sent, write) => {
+      if (!unpublishedSurfaceArrivals.size) return;
+      for (const ref of Object.values(sent.assignments)) {
+        const arrival = unpublishedSurfaceArrivals.get(ref);
+        if (!arrival) continue;
+        // Ignore the watch echo during a save. On failure the placement
+        // is still automatic, so a peer can choose a different location.
+        arrival.saving = true;
+        void write.then(
+          () => {
+            if (unpublishedSurfaceArrivals.get(ref) === arrival)
+              unpublishedSurfaceArrivals.delete(ref);
+          },
+          () => {
+            arrival.saving = false;
+          },
+        );
+      }
+    },
+  );
+  const sessionBinding = props.workspaceSession;
+  const patchTarget: WorkspaceSessionPatchTarget | null = sessionBinding
+    ? {
+        patch: (patch, base) =>
+          sessionBinding.patch(patch, base, flushPendingWorkspacePatch),
+      }
+    : null;
+  let latestWorkspacePatchTarget: WorkspaceSessionPatchTarget | null = null;
   let latestUiWorkspace = untrack(currentStoredWorkspace);
   // Hydration may complete before the persistence effect's first run. Seed
   // the queue from the saved document now, before the first edit arrives:
   // otherwise that edit becomes the baseline and is never sent to the server.
   workspacePatchSequencer.reset(
-    props.workspaceSession ?? null,
+    patchTarget,
     initialSessionWorkspace ?? latestUiWorkspace,
   );
   createEffect(
@@ -5441,27 +5466,24 @@ function WorkspaceScreen(props: {
   );
   createEffect(
     () => {
-      const binding = props.workspaceSession;
-      const previous = binding?.restoring()
-        ? binding.current().workspace
+      const previous = sessionBinding?.restoring()
+        ? sessionBinding.current().workspace
         : null;
       return {
-        binding,
         previous,
         resolved: assignmentsResolved(),
         next: currentStoredWorkspace(),
         layout: activeLayout(),
       };
     },
-    ({ binding, previous, resolved, next, layout }) => {
+    ({ previous, resolved, next, layout }) => {
       // A watch can briefly suspend writes while live aliases are remapped.
       // Keep the timer running through that handoff, but only flush a
       // resolved snapshot. Ordinary catalogue updates also keep the deadline.
-      const wasReady = latestWorkspacePatchTarget === binding;
-      latestWorkspacePatchTarget =
-        binding && resolved && !previous ? binding : null;
+      const wasReady = latestWorkspacePatchTarget === patchTarget;
+      latestWorkspacePatchTarget = resolved && !previous ? patchTarget : null;
       if (
-        binding &&
+        patchTarget &&
         !previous &&
         (workspacePatchTimer !== undefined || (resolved && wasReady)) &&
         !workspaceSessionPatch(latestUiWorkspace, next)
@@ -5480,7 +5502,7 @@ function WorkspaceScreen(props: {
         return;
       clearTimeout(workspacePatchTimer);
       workspacePatchTimer = undefined;
-      if (!binding) {
+      if (!patchTarget) {
         if (layout) {
           saveActiveLayoutState(
             layout,
@@ -5496,7 +5518,7 @@ function WorkspaceScreen(props: {
         // Cleanup drains staged writes even if the workspace is detached
         // before its initial reference lookup or terminal CREATE completes.
         workspacePatchSequencer.stage(
-          binding,
+          patchTarget,
           previous,
           resolved ? next : null,
         );
@@ -5520,26 +5542,27 @@ function WorkspaceScreen(props: {
         for (const ref of unpublishedSurfaceArrivals.keys())
           if (!visible.has(ref)) unpublishedSurfaceArrivals.delete(ref);
       }
-      workspacePatchSequencer.submit(
+      return workspacePatchSequencer.submit(
         latestWorkspacePatchTarget,
         latestUiWorkspace,
       );
     }
   }
-  const flushBeforePageHide = () => {
-    // Commit any edits queued in this turn before reading the layout snapshot.
+  // A retry or page hide can beat a resize timer or follow a peer's
+  // layout change. Sample the live UI before submitting outstanding edits.
+  function flushPendingWorkspacePatch(): Promise<void> {
     flush();
-    flushWorkspacePatch();
-  };
+    return flushWorkspacePatch() ?? Promise.resolve();
+  }
   const flushHiddenWorkspace = () => {
-    if (document.visibilityState === "hidden") flushBeforePageHide();
+    if (document.visibilityState === "hidden") flushPendingWorkspacePatch();
   };
   // A browser refresh does not dispose Solid owners. Send the latest edit
   // before the page goes away, ahead of any pending timer or cleanup.
-  window.addEventListener("pagehide", flushBeforePageHide);
+  window.addEventListener("pagehide", flushPendingWorkspacePatch);
   document.addEventListener("visibilitychange", flushHiddenWorkspace);
   onCleanup(() => {
-    window.removeEventListener("pagehide", flushBeforePageHide);
+    window.removeEventListener("pagehide", flushPendingWorkspacePatch);
     document.removeEventListener("visibilitychange", flushHiddenWorkspace);
     flushWorkspacePatch();
     workspacePatchSequencer.finishAfterDrain();

@@ -332,7 +332,10 @@ export class WorkspaceSessionPatchSequencer {
   private finishing = false;
 
   constructor(
-    private readonly onWrite?: (sent: WorkspaceSessionWorkspace) => void,
+    private readonly onWrite?: (
+      sent: WorkspaceSessionWorkspace,
+      write: Promise<void>,
+    ) => void,
   ) {}
 
   reset(
@@ -418,7 +421,7 @@ export class WorkspaceSessionPatchSequencer {
   submit(
     target: WorkspaceSessionPatchTarget,
     workspace: WorkspaceSessionWorkspace,
-  ): void {
+  ): Promise<void> | undefined {
     if (this.disposed) return;
     if (this.target !== target || !this.committed) {
       // A newly attached workspace starts from its restored UI. Never compare
@@ -427,7 +430,7 @@ export class WorkspaceSessionPatchSequencer {
       return;
     }
     this.setDesired(workspace);
-    this.drain();
+    return this.drain();
   }
 
   private setDesired(workspace: WorkspaceSessionWorkspace): void {
@@ -475,7 +478,7 @@ export class WorkspaceSessionPatchSequencer {
       : null;
   }
 
-  private drain(): void {
+  private drain(): Promise<void> | undefined {
     const target = this.target;
     const committed = this.committed;
     const desired = this.desired;
@@ -501,10 +504,10 @@ export class WorkspaceSessionPatchSequencer {
     }
     const pending = { expected: desired, intent: { base, edit } };
     this.inFlight = pending;
-    this.onWrite?.(desired);
     const write = Object.keys(base).length
       ? target.patch(patch, base)
       : target.patch(patch);
+    this.onWrite?.(desired, write);
     void write.then(
       () => {
         if (this.disposed || generation !== this.generation) return;
@@ -545,5 +548,6 @@ export class WorkspaceSessionPatchSequencer {
         }
       },
     );
+    return write;
   }
 }

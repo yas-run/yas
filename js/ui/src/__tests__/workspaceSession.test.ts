@@ -472,6 +472,34 @@ describe("workspace controller", () => {
     dispose();
   });
 
+  it("retries the live workspace queue instead of replaying a superseded patch", async () => {
+    const store = new FakeStore([record(A, "Backend", 10)]);
+    const { controller, dispose } = setup(store, `#session=${A}`);
+    await controller.start();
+    const binding = controller.binding()!;
+    const retry = vi.fn(async () => {});
+    store.updateFailure = new Error("offline");
+    await expect(
+      binding.patch(
+        { workspace: { assignments: { "0": "surface:dev:7" } } },
+        undefined,
+        retry,
+      ),
+    ).rejects.toThrow("offline");
+
+    // A peer occupied the pane and the failed automatic placement is gone.
+    await store.update(A, {
+      workspace: { assignments: { "0": "surface:dev:9" } },
+    });
+    await controller.retry();
+    expect(controller.current()?.workspace.assignments).toEqual({
+      "0": "surface:dev:9",
+    });
+    expect(retry).toHaveBeenCalledOnce();
+    expect(controller.error()).toBeNull();
+    dispose();
+  });
+
   it.each(["patch", "rename", "remote"])(
     "keeps a newer watched layout when a %s response arrives late",
     async (operation) => {

@@ -215,7 +215,7 @@ function mountSplit(restoring: boolean, startEmpty = false) {
     workspace: { ...initial.workspace, layout: startEmpty ? null : resize(1) },
   };
   const [current, publish] = createSignal(record);
-  const patch = vi.fn(async (_patch: WorkspaceSessionPatch) => {});
+  const patch = vi.fn<WorkspaceSessionBinding["patch"]>(async () => {});
   const binding: WorkspaceSessionBinding = {
     id: record.id,
     current,
@@ -335,6 +335,7 @@ it.each([true, false])(
         workspace: { layout: resize(6) },
       },
       { layout: record.workspace.layout },
+      expect.any(Function),
     );
   },
 );
@@ -362,6 +363,30 @@ it.each([true, false])(
     expect(patch).toHaveBeenCalledExactlyOnceWith(
       { workspace: { layout: resize(2) } },
       { layout: record.workspace.layout },
+      expect.any(Function),
     );
+  },
+);
+
+it.each([1, 2, 3])(
+  "retries a failed resize with the current divider weight %s",
+  async (weight) => {
+    const { resize, patch } = mountSplit(false);
+    await vi.advanceTimersByTimeAsync(100);
+    patch.mockClear();
+    patch.mockRejectedValueOnce(new Error("offline"));
+    state.layoutProps!.onLayoutChange(resize(2), { debounceHistory: true });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(patch).toHaveBeenCalledOnce();
+    const retry = patch.mock.calls[0][2]!;
+    // Retry can beat the next resize timer, including an undo.
+    state.layoutProps!.onLayoutChange(resize(weight), {
+      debounceHistory: true,
+    });
+    await retry();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(patch).toHaveBeenCalledTimes(weight === 1 ? 1 : 2);
+    if (weight !== 1)
+      expect(patch.mock.calls[1][0].workspace?.layout).toEqual(resize(weight));
   },
 );

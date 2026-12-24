@@ -23,6 +23,7 @@ export interface WorkspaceSessionBinding {
   patch(
     patch: WorkspaceSessionPatch,
     base?: WorkspaceSessionPatchBase,
+    retry?: () => Promise<void>,
   ): Promise<void>;
   setRemoteActive(name: string, active: boolean): Promise<void>;
   /** Workspace calls after its first stable-reference resolution pass. */
@@ -437,14 +438,20 @@ export function createWorkspaceSessionController(
     id: string,
     value: WorkspaceSessionPatch,
     base?: WorkspaceSessionPatchBase,
+    retry?: () => Promise<void>,
   ) => {
+    const owner = attachment;
     setActionError(null);
     try {
       await runMutation(() => options.store.update(id, value, base));
       failedAction = null;
     } catch (cause) {
       setActionError(message(cause));
-      failedAction = () => patchSession(id, value, base);
+      // The live queue may undo or rebase a failed edit before Retry.
+      failedAction =
+        retry && owner === attachment
+          ? retry
+          : () => patchSession(id, value, base);
       throw cause;
     }
   };
@@ -577,7 +584,13 @@ export function createWorkspaceSessionController(
           return lastValue;
         },
         restoring: () => attachment === next && restoring(),
-        patch: (patchValue, base) => patchSession(id, patchValue, base),
+        patch: (patchValue, base, retry) =>
+          patchSession(
+            id,
+            patchValue,
+            base,
+            attachment === next ? retry : undefined,
+          ),
         setRemoteActive: (name, active) =>
           enqueueRemoteActiveFor(id, name, active),
         finishRestoring: () => {
@@ -808,12 +821,12 @@ export function createWorkspaceSessionController(
 
   const retry = async () => {
     const action = failedAction;
+    setActionError(null);
     if (action) {
       failedAction = null;
       await action();
       return;
     }
-    setActionError(null);
     if (!started) {
       // An explicit retry happens inside the workspace manager. Keep that
       // context on screen while the stores reconnect instead of replacing the

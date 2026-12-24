@@ -947,6 +947,7 @@ it.each([false, true])(
         },
       },
       expect.anything(),
+      expect.any(Function),
     );
   },
 );
