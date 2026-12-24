@@ -124,7 +124,9 @@ subsequent deletion. When an attach or update reads a repaired record directly,
 the store checks late watch updates against the server even if the repair
 restored the exact contents of the last good record.
 
-During reconnect, saves wait for the recovery watch to finish its snapshot.
+During reconnect or a watch reset, new saves wait for the complete snapshot.
+Closing the store stops queued writes and prevents new requests after a
+pending read. A write already sent can still commit on the server.
 If the watch resets while the store fetches a large record, the store keeps
 the previous catalogue and subscriptions until a complete snapshot arrives.
 It discards all reads and deletion checks from the interrupted snapshot,
@@ -166,7 +168,8 @@ The store checks this on every CAS attempt so unrelated edits such as
 panel toggles can still commit. Resizes of separate splits and moves of
 different floating frames merge independently. If a floating window is
 replaced in its slot, a pending drag of the old window leaves the new
-window in place, even when the same save tiles another window. Reordering
+window in place, even if it reused the old bounds or the same save tiles
+another window. Switching modes preserves concurrent font changes. Reordering
 tabs within a floating group preserves the drag. Replacing the whole group
 discards it. If two clients float opposite sides of a split, the frame
 follows the window that ends up floating. When clients restore the same
@@ -233,12 +236,12 @@ move focus out of a reserved pane and skip other unresolved panes.
 A center drop on a reserved pane groups the new view with the pending one.
 A missing tab keeps its pane until the registry entry arrives or the pane is
 reassigned or removed. A pending lookup follows the tab as it moves.
-If the lookup misses a large web tab,
-the browser reads it again when the registry reports its metadata. Replacing
-a connection starts a fresh lookup even if the remote name and generation
-match. If the registry watch fails to open or closes, the browser retries
-up to five times. A complete snapshot or a new connection resets the retry
-count. Once the watch supplies the tab, the browser can save edits without
+If the lookup misses a large web tab, the browser reads it again when the
+registry reports its metadata. Replacing a connection starts a fresh lookup
+even if the remote name and generation match. If the registry watch fails
+to open or closes, the browser retries up to five times. A complete snapshot
+or a new connection resets the retry count. Once the watch supplies the tab,
+the browser can save edits without
 waiting for the lookup. Resolving a tab from the registry leaves its recency
 and other open views unchanged.
 Parked previews stay mounted during peer resizes, pane moves and local
@@ -259,11 +262,12 @@ The dock and pane resolver keep a locally closed tab hidden until a complete
 registry snapshot or delta reaches the KV revision of the delete. A delayed
 layout or registration cannot bring back the closed tab. A peer can reopen the
 tab even if a watch reset hides the intervening delete and both
-registrations have the same timestamp. For a local open, the dock compares
-the registration revision with the watch revision. This prevents a delayed
-delete from hiding a reopened tab and removes a closed preview even when
-the watch missed both its registration and deletion. After a server restart, the
-first complete snapshot takes precedence over the old revision.
+registrations have the same timestamp. The dock compares the watch revision
+with the registration revision from a local open or a successful lookup.
+An older snapshot or delayed delete cannot hide a restored preview. A newer
+snapshot removes a closed preview even when the watch missed both its
+registration and deletion. After a server restart, the first complete
+snapshot takes precedence over the old revision.
 
 For each compositor boot, a peer's placement or parking decision takes
 precedence over an automatic placement that the browser has yet to publish,
@@ -281,9 +285,10 @@ and terminal creation hold back incomplete layouts until their pane
 assignments are ready. Tiled and floating command panes reserve their
 destinations while launching, even when a hidden pane needs fallback
 dimensions. If creation fails, the browser removes the empty command pane.
-A font change during launch keeps the original request. Parking or closing
-a pending terminal releases its pane immediately. When the request completes,
-the browser parks or closes the terminal without moving focus.
+A font change during launch keeps the original request even if a split
+collapses and the command moves. Parking or closing a pending terminal
+releases its pane immediately. When the request completes, the browser
+parks or closes the terminal without moving focus.
 Swapping panes moves the command settings and any pending launch with each
 pane. Moving a running command into an empty pane leaves its old slot free
 without launching the command again.
