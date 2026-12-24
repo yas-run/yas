@@ -4175,9 +4175,9 @@ function WorkspaceScreen(props: {
     { focus: string | null; soloedPaneId: string | null }
   >();
 
-  // A local automatic split can precede the peer's explicit placement by one
-  // turn. Remove just that insertion before merging, otherwise a speculative
-  // tree change takes precedence over the peer's entire layout.
+  // Automatic splits can precede a peer's explicit placement by one turn.
+  // Remove those insertions before merging, otherwise a speculative tree
+  // change takes precedence over the peer's entire layout.
   function beforeSurfacePlacements(
     current: WorkspaceSessionWorkspace,
     stored: WorkspaceSessionWorkspace,
@@ -4194,23 +4194,41 @@ function WorkspaceScreen(props: {
     for (const ref of Object.keys(previous?.parkedPlacements ?? {}))
       placed.delete(ref);
     const assignments = { ...current.assignments };
-    let changed = false;
+    const panes = new Map(
+      Object.entries(assignments).map(([pane, ref]) => [ref, pane]),
+    );
+    const live = layoutAssignments()?.assignments ?? {};
+    const arrivals = [...unpublishedSurfaceArrivals].flatMap(([ref, prior]) => {
+      const pane = panes.get(ref);
+      const assignment = pane && live[pane];
+      return pane && assignment ? [{ ref, prior, pane, assignment }] : [];
+    });
+    if (!arrivals.some(({ ref }) => placed.has(ref))) return current;
+    const initialFocus = current.focusedPaneId && live[current.focusedPaneId];
+    let focus = initialFocus;
     let previousSolo: string | null = null;
-    for (const [pane, ref] of Object.entries(assignments)) {
-      const prior = unpublishedSurfaceArrivals.get(ref);
-      if (!prior || !placed.has(ref)) continue;
+    // A single watch can cover several consecutive launches. Unwind the
+    // automatic focus changes in reverse arrival order, independent of how
+    // the panes are ordered in the tree.
+    for (const { ref, prior, pane, assignment } of [...arrivals].reverse()) {
       previousSolo ??= prior.soloedPaneId;
-      if (prior.focus && current.focusedPaneId === pane) {
-        const previousPane = Object.entries(
-          layoutAssignments()?.assignments ?? {},
-        ).find(([, occupant]) => occupant === prior.focus)?.[0];
-        if (previousPane) focusPaneFn?.(previousPane);
-      }
-      unpublishedSurfaceArrivals.delete(ref);
+      if (assignment === focus) focus = prior.focus;
       delete assignments[pane];
-      changed = true;
+      if (placed.has(ref)) unpublishedSurfaceArrivals.delete(ref);
     }
-    if (!changed) return current;
+    if (focus && focus !== initialFocus) {
+      const previousPane = Object.entries(live).find(
+        ([, occupant]) => occupant === focus,
+      )?.[0];
+      if (previousPane) focusPaneFn?.(previousPane);
+    }
+    // A locally inserted sibling is also a tree change. Reapply it to the
+    // peer's tree instead of letting it override the incoming placement.
+    for (const { ref, prior, assignment } of arrivals) {
+      if (placed.has(ref)) continue;
+      prior.focus = focus;
+      pendingManagedWindowPlacements.add(assignment);
+    }
     // A terminal CREATE may already own another empty leaf.
     const retained = new Set(
       enumeratePanes(current.layout.root)

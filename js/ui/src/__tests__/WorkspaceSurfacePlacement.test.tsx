@@ -408,3 +408,61 @@ it("respects a parked surface that arrives after initial restore", async () => {
   flush();
   expect(windowIds("[data-yas-pane-id]")).toEqual([11n]);
 });
+
+it.each([true, false])(
+  "respects a peer's layout across consecutive surface arrivals (both placed: %s)",
+  async (both) => {
+    const { select, arrive } = mount();
+    arrive(7n);
+    const session = binding(7n);
+    const [current, publish] = createSignal(session.current());
+    select({ ...session, current });
+    await vi.advanceTimersByTimeAsync(300);
+    vi.mocked(session.patch).mockClear();
+
+    // Two independent catalogue updates can precede a single layout watch.
+    for (const id of [11n, 13n]) {
+      arrive(id);
+      flush();
+    }
+    expect(windowIds("[data-yas-pane-focused]")).toEqual([13n]);
+    const placed = both ? [11n, 7n, 13n] : [11n, 7n];
+    publish({
+      ...current(),
+      workspace: {
+        ...current().workspace,
+        layout: {
+          name: "Split",
+          root: {
+            type: "split",
+            direction: "vertical",
+            children: placed.map(() => ({
+              node: { type: "leaf" as const },
+              weight: 1,
+            })),
+          },
+        },
+        assignments: Object.fromEntries(
+          placed.map((id, index) => [index, surfaceWorkspaceRef("dev", id)]),
+        ),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(windowIds("[data-yas-pane-id]")).toEqual([11n, 7n, 13n]);
+    expect(windowIds("[data-yas-pane-focused]")).toEqual([both ? 7n : 13n]);
+    if (both) expect(session.patch).not.toHaveBeenCalled();
+    else {
+      expect(session.patch).toHaveBeenCalledOnce();
+      expect(vi.mocked(session.patch).mock.calls[0][0].workspace).toMatchObject(
+        {
+          layout: { root: { direction: "vertical" } },
+          assignments: {
+            "0": surfaceWorkspaceRef("dev", 11n),
+            "1": surfaceWorkspaceRef("dev", 7n),
+            "2": surfaceWorkspaceRef("dev", 13n),
+          },
+        },
+      );
+    }
+  },
+);
