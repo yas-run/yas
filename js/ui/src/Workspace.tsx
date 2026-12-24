@@ -303,6 +303,7 @@ import type {
   WorkspaceSessionController,
 } from "./workspaceSession";
 import {
+  layoutPatch,
   WorkspaceSessionPatchSequencer,
   type WorkspaceSessionPatchTarget,
   workspaceSessionPatch,
@@ -4273,7 +4274,11 @@ function WorkspaceScreen(props: {
   const deferredRestoredSurfacePlacements = new Set<string>();
   const unpublishedSurfaceArrivals = new Map<
     string,
-    { focusRef: string | null; soloedPaneId: string | null; saving?: boolean }
+    {
+      focusRef: string | null;
+      soloedPaneId: string | null;
+      saving?: "automatic" | "mixed";
+    }
   >();
 
   let focusAfterReplay: { assignment: string; ref: string } | undefined;
@@ -4314,8 +4319,10 @@ function WorkspaceScreen(props: {
       );
     const panes = ownersOf(current);
     const live = layoutAssignments()?.assignments ?? {};
+    // A CAS read can supersede an entire batch of automatic insertions.
+    // Replay the unplaced siblings just as for an earlier watch update.
     const arrivals = [...unpublishedSurfaceArrivals].flatMap(([ref, prior]) => {
-      if (prior.saving) return [];
+      if (prior.saving === "mixed") return [];
       const pane = panes.get(ref);
       const assignment = pane && live[pane];
       return assignment ? [{ ref, prior, assignment }] : [];
@@ -4324,8 +4331,7 @@ function WorkspaceScreen(props: {
     // A peer may split for a different surface or park an existing window.
     // Reapply our automatic insertions to that layout too.
     if (!arrivals.some(({ ref }) => placed.has(ref))) {
-      const changed =
-        previous && workspaceSessionPatch(previous, stored)?.workspace;
+      const changed = previous && layoutPatch(previous, stored);
       if (!changed || (!("layout" in changed) && !changed.assignments)) return;
     }
     function reapply(next: WorkspaceSessionWorkspace) {
@@ -4355,10 +4361,12 @@ function WorkspaceScreen(props: {
       }
       // A locally inserted sibling is also a tree change. Reapply it to the
       // peer's tree instead of letting it override the incoming placement.
-      for (const { ref, prior, assignment } of arrivals) {
+      for (const { ref, assignment } of arrivals) {
         if (placed.has(ref)) continue;
-        prior.soloedPaneId = next.soloedPaneId ?? null;
-        prior.focusRef = focus;
+        unpublishedSurfaceArrivals.set(ref, {
+          soloedPaneId: next.soloedPaneId ?? null,
+          focusRef: focus,
+        });
         pendingManagedWindowPlacements.add(assignment);
       }
     }
@@ -4373,6 +4381,8 @@ function WorkspaceScreen(props: {
       let removed = false;
       let previousSolo: string | null = null;
       for (const { ref, prior } of arrivals) {
+        // The sequencer already compares these against the sent layout.
+        if (prior.saving) continue;
         const pane = owners.get(ref);
         if (!pane) continue;
         removed = true;
@@ -5446,27 +5456,40 @@ function WorkspaceScreen(props: {
   // Name and activeRemotes are deliberately absent, so concurrent CRUD and
   // remote management are not overwritten by a layout/panel update.
   let workspacePatchTimer: ReturnType<typeof setTimeout> | undefined;
-  const workspacePatchSequencer = new WorkspaceSessionPatchSequencer((sent) => {
-    if (!unpublishedSurfaceArrivals.size) return;
-    const visible = new Set(Object.values(sent.assignments));
-    const saving = [...unpublishedSurfaceArrivals].filter(([ref]) =>
-      visible.has(ref),
-    );
-    if (!saving.length) return;
-    // The store publishes its own echo before the save resolves.
-    for (const [, arrival] of saving) arrival.saving = true;
-    return (failure) => {
-      for (const [ref, arrival] of saving) {
-        if (unpublishedSurfaceArrivals.get(ref) !== arrival) continue;
-        if (failure) arrival.saving = false;
-        else unpublishedSurfaceArrivals.delete(ref);
-      }
-      // A watch seen during a failed save came from a peer. Give its
-      // placements priority over our automatic splits before retrying.
-      if (failure && failure.before !== failure.latest)
-        applyWatchedLayout(failure.latest, failure.before, true);
-    };
-  });
+  const workspacePatchSequencer = new WorkspaceSessionPatchSequencer(
+    (sent, committed) => {
+      if (!unpublishedSurfaceArrivals.size) return;
+      const visible = new Set(Object.values(sent.assignments));
+      const saving = [...unpublishedSurfaceArrivals].filter(([ref]) =>
+        visible.has(ref),
+      );
+      if (!saving.length) return;
+      // Only guard a purely automatic placement. An explicit concurrent
+      // edit must retain the usual merge rules for its panes and dividers.
+      const before = untrack(() =>
+        pendingSurfacePlacements(sent, sent, committed)?.before(sent),
+      );
+      const autoPlace =
+        !!before && !Object.keys(layoutPatch(committed, before)).length;
+      // The store publishes its own echo before the save resolves.
+      for (const [, arrival] of saving)
+        arrival.saving = autoPlace ? "automatic" : "mixed";
+      return {
+        autoPlace,
+        settle(failure) {
+          for (const [ref, arrival] of saving) {
+            if (unpublishedSurfaceArrivals.get(ref) !== arrival) continue;
+            if (failure) delete arrival.saving;
+            else unpublishedSurfaceArrivals.delete(ref);
+          }
+          // A watch seen during a failed save came from a peer. Give its
+          // placements priority over our automatic splits before retrying.
+          if (failure && failure.before !== failure.latest)
+            applyWatchedLayout(failure.latest, failure.before, true);
+        },
+      };
+    },
+  );
   const sessionBinding = props.workspaceSession;
   const patchTarget: WorkspaceSessionPatchTarget | null = sessionBinding
     ? {

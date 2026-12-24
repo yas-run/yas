@@ -3,6 +3,7 @@ import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   createDefaultStoredWorkspaceSession,
+  rebaseWorkspacePatch,
   SurfaceStore,
   type YasWasmModule,
   type YasWorkspaceConnection,
@@ -968,6 +969,64 @@ it.each(["before", "after"])(
     expect(
       vi.mocked(session.patch).mock.calls[0][0].workspace?.assignments,
     ).toEqual({ "0": surfaceWorkspaceRef("dev", 7n) });
+  },
+);
+
+it.each([
+  { decision: "park", another: false },
+  { decision: "place", another: false },
+  { decision: "park", another: true },
+  { decision: "place", another: true },
+  { decision: "swap", another: false },
+])(
+  "honors the store's earlier surface placement before the watch (%j)",
+  async ({ decision, another }) => {
+    const { arrive, session, current, publish } = await mountSurfacePair();
+    const ref = surfaceWorkspaceRef("dev", 11n);
+    const initial = current().workspace;
+    const peer = { ...initial };
+    if (decision === "park")
+      peer.parkedPlacements = { [ref]: { mode: "tiled" } };
+    else if (decision === "swap")
+      peer.assignments = {
+        "0": initial.assignments["1"],
+        "1": initial.assignments["0"],
+      };
+    else peer.assignments = { ...initial.assignments, "1": ref };
+    const patch = vi.mocked(session.patch);
+    patch.mockImplementationOnce(async ({ workspace }, base) => {
+      // The store fetches the latest document and publishes the rebased
+      // result to the attachment before the write promise settles.
+      publish({
+        ...current(),
+        workspace: {
+          ...peer,
+          ...rebaseWorkspacePatch(base ?? {}, workspace!, peer),
+          panels: peer.panels,
+        },
+      });
+      flush();
+    });
+    arrive(11n);
+    if (another) arrive(13n);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(current().workspace).toEqual(peer);
+    const last = decision === "park" ? 9n : 11n;
+    const expected =
+      decision === "swap"
+        ? [9n, 7n, 11n]
+        : another
+          ? [7n, 13n, last]
+          : [7n, last];
+    expect(windowIds("[data-yas-pane-id]")).toEqual(expected);
+    const replay = another || decision === "swap";
+    expect(patch).toHaveBeenCalledTimes(replay ? 2 : 1);
+    if (replay)
+      expect(patch.mock.calls[1][0].workspace?.assignments).toEqual(
+        Object.fromEntries(
+          expected.map((id, i) => [i, surfaceWorkspaceRef("dev", id)]),
+        ),
+      );
   },
 );
 

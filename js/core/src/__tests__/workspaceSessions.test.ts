@@ -1587,6 +1587,58 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
+  it.each(["arriving", "unrelated"])(
+    "rebases an automatic split when a peer parks the %s window during CAS",
+    async (which) => {
+      const backend = new FakeKvBackend();
+      const local = new WorkspaceSessionStore(backend.client());
+      const peer = new WorkspaceSessionStore(backend.client());
+      await Promise.all([local.start(), peer.start()]);
+      const initial = workspace({ name: "Working", root: { type: "leaf" } });
+      initial.assignments = { "0": "terminal:dev:1" };
+      const ref = "surface:dev:2";
+      const sameWindow = which === "arriving";
+      // A previous boot can leave a frame under the new window's handle.
+      const tiled = { mode: "tiled" as const };
+      initial.parkedPlacements = sameWindow ? {} : { [ref]: tiled };
+      const created = await local.create({ id: id(1), workspace: initial });
+      const parked = { [sameWindow ? ref : "surface:dev:3"]: tiled };
+      backend.beforeCasPut = async () => {
+        await peer.update(created.id, {
+          workspace: {
+            parkedPlacements: { ...initial.parkedPlacements, ...parked },
+          },
+        });
+      };
+      const inserted = {
+        layout: split("horizontal"),
+        assignments: { ...initial.assignments, "1": ref },
+      };
+      const updated = await local.update(
+        created.id,
+        {
+          workspace: {
+            ...inserted,
+            parkedPlacements: {},
+            panels: { debugOpen: true },
+          },
+        },
+        {
+          autoPlace: true,
+          layout: initial.layout,
+          assignments: initial.assignments,
+          parkedPlacements: initial.parkedPlacements,
+        },
+      );
+      expect(backend.conflicts).toBe(1);
+      const expected = sameWindow ? initial : inserted;
+      expect(updated.workspace.layout).toEqual(expected.layout);
+      expect(updated.workspace.assignments).toEqual(expected.assignments);
+      expect(updated.workspace.parkedPlacements).toEqual(parked);
+      expect(updated.workspace.panels.debugOpen).toBe(true);
+    },
+  );
+
   it("does not apply a stale resize to a peer's new pane paths on CAS retry", async () => {
     const backend = new FakeKvBackend();
     const local = new WorkspaceSessionStore(backend.client());

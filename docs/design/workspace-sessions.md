@@ -275,11 +275,13 @@ until the first complete snapshot arrives.
 For each compositor boot, a peer's placement or parking decision takes
 precedence over an automatic placement that the browser has yet to publish,
 including one queued behind an earlier save or awaiting retry after a
-failed save. If the watch delivers a peer change during the failed save,
-the browser reapplies that change before sending queued edits. An
-acknowledgement of the earlier save leaves the new window queued. If the
-user has since selected another pane, reapplying the automatic placement
-preserves that selection.
+failed save. If the save reads a peer's layout change before the watch
+arrives, the browser keeps that layout and places only the remaining new
+windows. Independent panel edits still commit. If the watch delivers a peer
+change during a failed save, the browser reapplies that change before
+sending queued edits. An acknowledgement of the earlier save leaves the new
+window queued. If the user has since selected another pane, reapplying the
+automatic placement preserves that selection.
 
 Discrete edits publish after the current UI turn. During a resize, the
 browser sends the latest geometry at most once per 50 ms. Peer updates

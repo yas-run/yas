@@ -157,6 +157,8 @@ export type WorkspaceSessionPatchBase = Partial<
 > & {
   /** Initial occupant still pending after the launcher itself was saved. */
   autoFill?: string;
+  /** Automatic insertions can be replayed against a peer's layout. */
+  autoPlace?: boolean;
 };
 
 export interface CreateStoredWorkspaceSessionOptions {
@@ -846,6 +848,36 @@ function rebaseWorkspacePlacements(
   );
 }
 
+// The CAS read can beat the watch. A peer can swap or resize existing
+// panes without changing their paths, or park one of the arriving windows.
+function placementChanged(
+  base: WorkspaceSessionPatchBase,
+  desired: WorkspaceSessionWorkspace["assignments"],
+  current: WorkspaceSessionWorkspace,
+): boolean {
+  const before = base.assignments;
+  if (!before) return true;
+  if (
+    base.layout !== current.layout &&
+    (!base.layout ||
+      !current.layout ||
+      base.layout.name !== current.layout.name ||
+      !sameLayoutTree(base.layout.root, current.layout.root))
+  )
+    return true;
+  const panes = Object.keys(before);
+  return (
+    panes.length !== Object.keys(current.assignments).length ||
+    panes.some((id) => before[id] !== current.assignments[id]) ||
+    Object.values(desired).some(
+      (ref) =>
+        current.parkedPlacements?.[ref] &&
+        JSON.stringify(current.parkedPlacements[ref]) !==
+          JSON.stringify(base.parkedPlacements?.[ref]),
+    )
+  );
+}
+
 /** Use the same conflict rules for a watched layout and each CAS attempt.
  * Changes to pane paths invalidate relative edits, including a park paired
  * with a now-stale assignment. Unrelated panel edits can still commit. */
@@ -856,8 +888,11 @@ export function rebaseWorkspacePatch(
 ): WorkspaceSessionWorkspacePatch {
   const workspace = { ...edit };
   if (
-    base.layout !== undefined &&
-    !samePanePaths(base.layout, current.layout)
+    (base.layout !== undefined &&
+      !samePanePaths(base.layout, current.layout)) ||
+    (base.autoPlace &&
+      workspace.assignments &&
+      placementChanged(base, workspace.assignments, current))
   ) {
     if (workspace.assignments) delete workspace.parkedPlacements;
     delete workspace.layout;
@@ -1470,6 +1505,7 @@ export class WorkspaceSessionStore {
     const original: WorkspaceSessionPatchBase = {};
     if (base?.autoFill && base.autoFill === patch.workspace?.assignments?.["0"])
       original.autoFill = base.autoFill;
+    if (base?.autoPlace === true) original.autoPlace = true;
     if (base?.layout !== undefined) original.layout = layout(base.layout);
     if (base?.assignments) original.assignments = assignments(base.assignments);
     if (base?.parkedPlacements)

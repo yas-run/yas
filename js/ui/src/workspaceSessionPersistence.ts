@@ -35,7 +35,10 @@ type LayoutState = Pick<
 >;
 type LayoutPatch = Partial<LayoutState>;
 
-function layoutPatch(stored: LayoutState, current: LayoutState): LayoutPatch {
+export function layoutPatch(
+  stored: LayoutState,
+  current: LayoutState,
+): LayoutPatch {
   const workspace: LayoutPatch = {};
   if (stored === current) return workspace;
   if (
@@ -386,7 +389,8 @@ export class WorkspaceSessionPatchSequencer {
   constructor(
     private readonly onWrite?: (
       sent: WorkspaceSessionWorkspace,
-    ) => SettleLayoutWrite | void,
+      committed: WorkspaceSessionWorkspace,
+    ) => { autoPlace: boolean; settle: SettleLayoutWrite } | undefined,
   ) {}
 
   reset(
@@ -565,18 +569,25 @@ export class WorkspaceSessionPatchSequencer {
       if ("layout" in sent) this.unsentBase.layout = sent.layout;
     }
     this.queuedBase = undefined;
+    const placements = this.onWrite?.(desired, committed);
+    // Unlike a deliberate structural edit, automatic insertions can be
+    // replayed by the UI if the store sees a newer layout before the watch.
+    if (placements?.autoPlace) {
+      base.autoPlace = true;
+      base.layout = committed.layout;
+      base.assignments = committed.assignments;
+    }
     const pending = { expected: desired, intent: { base, edit } };
     this.inFlight = pending;
     const write = Object.keys(base).length
       ? target.patch(patch, base)
       : target.patch(patch);
-    const settle = this.onWrite?.(desired);
     void write.then(
       () => {
         if (this.disposed || generation !== this.generation) return;
         this.committed = pending.expected;
         this.inFlight = null;
-        settle?.();
+        placements?.settle();
         this.drain();
       },
       () => {
@@ -600,7 +611,7 @@ export class WorkspaceSessionPatchSequencer {
           this.unsentBase = recover(this.unsentBase);
         }
         if (!this.finishing && this.committed)
-          settle?.(
+          placements?.settle(
             pending.intent
               ? { before: committed, latest: this.committed }
               : undefined,
