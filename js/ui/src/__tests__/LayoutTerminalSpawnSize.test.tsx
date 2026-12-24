@@ -594,15 +594,65 @@ it("preserves a terminal destination when a dock item becomes a tab", async () =
   });
 });
 
-it("reserves separate destinations for concurrent terminal creates", async () => {
-  const mounted = mountLayout(false);
-  const first = await mounted.reserve()("0");
-  const second = await mounted.reserve()("0");
-  expect(second?.commit("second")).toBe(true);
-  expect(first?.commit("first")).toBe(true);
+it.each([
+  { occupied: false, simultaneous: false },
+  { occupied: false, simultaneous: true },
+  { occupied: true, simultaneous: true },
+])(
+  "reserves separate terminal destinations (occupied: $occupied, simultaneous: $simultaneous)",
+  async ({ occupied, simultaneous }) => {
+    const mounted = mountLayout(occupied);
+    const pending = mounted.reserve()("0");
+    if (!simultaneous) await pending;
+    const [first, second] = await Promise.all([
+      pending,
+      mounted.reserve()("0"),
+    ]);
+    expect(second?.commit("second")).toBe(true);
+    expect(first?.commit("first")).toBe(true);
+    flush();
+    expect(mounted.assignments()).toEqual(
+      occupied
+        ? { "0": "old", "1": "second", "2": "first" }
+        : { "0": "first", "1": "second" },
+    );
+  },
+);
+
+it("follows a sibling moved by a simultaneous terminal split", async () => {
+  const mounted = mountLayout(true);
+  mounted.arrive(2n);
+  const surface = surfaceAssignment("dev", 2n);
+  mounted.open(surface, "0");
   flush();
-  expect(mounted.assignments()).toEqual({ "0": "first", "1": "second" });
+  const [first, second] = await Promise.all([
+    mounted.reserve()("0"),
+    mounted.reserve()("1"),
+  ]);
+  expect(first?.commit("first")).toBe(true);
+  expect(second?.commit("second")).toBe(true);
+  flush();
+  expect(mounted.assignments()).toEqual({
+    "0": "old",
+    "1": "first",
+    "2": surface,
+    "3": "second",
+  });
 });
+
+it.each(["before", "after"])(
+  "commits a reserved pane when a sibling CREATE fails %s it in the same turn",
+  async (order) => {
+    const mounted = mountLayout(true);
+    const first = await mounted.reserve()("0");
+    const second = await mounted.reserve()("0");
+    if (order === "before") second?.cancel();
+    expect(first?.commit("first")).toBe(true);
+    if (order === "after") second?.cancel();
+    flush();
+    expect(mounted.assignments()).toEqual({ "0": "old", "1": "first" });
+  },
+);
 
 it.each(["close", "park"])(
   "retains an unresolved pane in place during a sibling %s",
@@ -813,7 +863,7 @@ it.each(["tiled", "floating"] as const)(
   },
 );
 
-function mountWatchedTabs() {
+function mountWatchedFrame(direction: "tabs" | "horizontal" = "tabs") {
   const mounted = mountLayout(false);
   mounted.arrive(1n);
   mounted.arrive(3n);
@@ -832,7 +882,7 @@ function mountWatchedTabs() {
         {
           node: {
             type: "split",
-            direction: "tabs",
+            direction,
             children: [
               { node: { type: "leaf" }, weight: 1 },
               { node: { type: "leaf" }, weight: 1 },
@@ -848,7 +898,7 @@ function mountWatchedTabs() {
 }
 
 it("focuses a floating group's visible reserved tab before its surface arrives", () => {
-  const { mounted } = mountWatchedTabs();
+  const { mounted } = mountWatchedFrame();
   const selected = document.querySelector('[data-yas-pane-id="1.0"]')!;
   expect(selected.closest('[style*="display: none"]')).toBeNull();
   const frame = selected.closest("[data-yas-floating-frame-index]")!;
@@ -860,7 +910,7 @@ it("focuses a floating group's visible reserved tab before its surface arrives",
 });
 
 it("keeps a reserved tab focused when a floating sibling is parked", async () => {
-  const { mounted } = mountWatchedTabs();
+  const { mounted } = mountWatchedFrame();
   await Promise.resolve();
   const selected = document.querySelector('[data-yas-pane-id="1.0"]')!;
   const frame = selected.closest("[data-yas-floating-frame-index]")!;
@@ -875,7 +925,7 @@ it("keeps a reserved tab focused when a floating sibling is parked", async () =>
 });
 
 it("remembers a peer replacement at the focused path when focus leaves the group", () => {
-  const { mounted, refs } = mountWatchedTabs();
+  const { mounted, refs } = mountWatchedFrame();
   mounted.arrive(2n);
   mounted.arrive(4n);
   mounted.open(surfaceAssignment("dev", 3n), "0");
@@ -886,4 +936,13 @@ it("remembers a peer replacement at the focused path when focus leaves the group
   mounted.open(surfaceAssignment("dev", 1n), "0");
   flush();
   expect(selected.closest('[style*="display: none"]')).toBeNull();
+});
+
+it("focuses the clicked pane inside a watched split floating frame", () => {
+  const { mounted } = mountWatchedFrame("horizontal");
+  mounted.arrive(2n);
+  const selected = document.querySelector('[data-yas-pane-id="1.1"]')!;
+  selected.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  flush();
+  expect(selected.hasAttribute("data-yas-pane-focused")).toBe(true);
 });

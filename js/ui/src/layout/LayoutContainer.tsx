@@ -10,6 +10,7 @@ import {
   createSignal,
   createEffect,
   createMemo,
+  flush,
   onSettled,
   onCleanup,
   untrack,
@@ -1472,6 +1473,7 @@ export function LayoutContainer(props: {
   );
 
   let terminalReservationSequence = 0;
+  let insertingTerminalPane = false;
 
   function terminalPaneSize(leaf: LayoutLeaf): {
     rows: number;
@@ -1513,13 +1515,24 @@ export function LayoutContainer(props: {
     requestedPaneId: string,
     placement: "container" | "split" = "container",
   ): Promise<TerminalPaneReservation | null> {
-    const currentPanes = enumeratePanes(root());
-    const target = currentPanes.find((pane) => pane.id === requestedPaneId);
+    const target = panes().find(({ id }) => id === requestedPaneId);
     if (!target) return null;
+    // A preceding split in this turn can change the target's path. Wait
+    // just for Solid to mount the new tree, never for a CREATE reply.
+    while (insertingTerminalPane) {
+      await Promise.resolve();
+      if (!layoutAlive) return null;
+      const moved = panes().find(({ leaf }) => leaf === target.leaf);
+      if (!moved) return null;
+      requestedPaneId = moved.id;
+    }
 
     let leaf = target.leaf;
     let inserted = false;
-    if (!canCreateTerminal(requestedPaneId)) {
+    if (
+      pendingTerminalLeaves.has(leaf) ||
+      !canCreateTerminal(requestedPaneId)
+    ) {
       const marker = `yas-terminal-reservation:${++terminalReservationSequence}`;
       const targetElement = layoutElement?.querySelector<HTMLElement>(
         `[data-yas-pane-id="${requestedPaneId}"]`,
@@ -1585,19 +1598,24 @@ export function LayoutContainer(props: {
 
     // Let Solid flush the new leaf before forcing browser layout through the
     // clientWidth/clientHeight reads above.
+    if (inserted) insertingTerminalPane = true;
     await Promise.resolve();
+    if (inserted) insertingTerminalPane = false;
 
     let settled = false;
-    const paneId = () =>
-      enumeratePanes(root()).find((candidate) => candidate.leaf === leaf)?.id ??
-      null;
-    const cancel = () => {
-      if (settled) return;
+    const release = () => {
+      if (settled || !layoutAlive) return null;
       settled = true;
-      if (!layoutAlive) return;
-      const currentPaneId = paneId();
+      // A sibling CREATE can commit or roll back in this same turn. Read
+      // its assignments and the resulting paths together before using ours.
+      flush();
+      if (!layoutAlive) return null;
       pendingTerminalLeaves.delete(leaf);
       touchPendingTerminals();
+      return panes().find((candidate) => candidate.leaf === leaf)?.id ?? null;
+    };
+    const cancel = () => {
+      const currentPaneId = release();
       if (
         inserted &&
         currentPaneId &&
@@ -1614,11 +1632,7 @@ export function LayoutContainer(props: {
     return {
       ...size,
       commit(assignment: string): boolean {
-        if (settled || !layoutAlive) return false;
-        settled = true;
-        const currentPaneId = paneId();
-        pendingTerminalLeaves.delete(leaf);
-        touchPendingTerminals();
+        const currentPaneId = release();
         if (
           currentPaneId == null ||
           layoutState().assignments[currentPaneId] != null ||
@@ -3923,9 +3937,12 @@ function WorkspaceScene(props: {
                 onContextMenu={(event) => {
                   if (event.altKey) event.preventDefault();
                 }}
-                onPointerDown={() => {
+                onPointerDown={(event) => {
                   ctx.onRaisePane(paneIdAt(index()));
-                  ctx.onFocusPane(paneId());
+                  // LeafPane already requested focus. The frame still sees
+                  // the old selection until the pointer event finishes.
+                  if (!event.target.closest("[data-yas-pane-id]"))
+                    ctx.onFocusPane(paneId());
                 }}
               >
                 <div
