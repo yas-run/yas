@@ -1132,7 +1132,9 @@ export class WorkspaceSessionStore {
     Set<WorkspaceSessionAttachment>
   >();
   private entries = new Map<string, IndexedSession>();
-  private pending = new Map<string, PendingSession>();
+  // A null marker keeps an evicted attachment under verification without
+  // retaining its document outside the catalogue's byte and entry budgets.
+  private pending = new Map<string, PendingSession | null>();
   private readonly recentDeletes = new Map<
     string,
     WorkspaceSessionHash | null
@@ -1204,7 +1206,8 @@ export class WorkspaceSessionStore {
   getPresence(id: string): WorkspaceSessionPresence {
     assertSessionId(id);
     const key = workspaceSessionKey(id);
-    if (this.invalidRecords.has(key)) return "quarantined";
+    if (this.invalidRecords.has(key) || this.pending.get(id) === null)
+      return "quarantined";
     const indexed = this.entries.get(id);
     const mirrored = this.watch?.mirror.live.get(key);
     if (indexed) {
@@ -1502,7 +1505,11 @@ export class WorkspaceSessionStore {
     const handles = this.attachments.get(attachment.id);
     if (!handles) return;
     handles.delete(attachment);
-    if (handles.size === 0) this.attachments.delete(attachment.id);
+    if (handles.size === 0) {
+      this.attachments.delete(attachment.id);
+      if (this.pending.get(attachment.id) === null)
+        this.pending.delete(attachment.id);
+    }
   }
 
   private async operationalKv(): Promise<WorkspaceSessionKv> {
@@ -1832,12 +1839,15 @@ export class WorkspaceSessionStore {
           preserveLastGood(id);
       }
     }
-    // Optimistic records excluded from the bounded next catalogue must not be
-    // retained out-of-band in `pending` after their visible entry is removed.
-    for (const id of this.pending.keys()) {
-      if (!next.has(id)) this.pending.delete(id);
-    }
     if (!this.started || generation !== this.openGeneration) return;
+    // The mirror can still predate an evicted write. Verify its next inline
+    // value before readmission, even if the warning list was also full.
+    for (const id of this.pending.keys()) {
+      if (next.has(id)) continue;
+      if (this.attachments.has(id) && !confirmedDeletes.has(id))
+        this.pending.set(id, null);
+      else this.pending.delete(id);
+    }
     // A delayed edit can reach the live mirror during any fetch above.
     // Mark that version absent before notifying the attachment of deletion.
     for (const [id, hash] of confirmedDeletes) {

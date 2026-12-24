@@ -115,7 +115,9 @@ retained-byte budgets as watch reconciliation; it cannot install an over-cap
 record or evict an existing entry. If a previously valid exact record becomes
 malformed or over-budget, the store quarantines it and retains the last-good
 attachment when that record still fits. If the record no longer fits, the
-attachment releases its snapshot and stays subscribed. `getPresence(id)`
+attachment releases its snapshot and stays subscribed. If a local write
+is still ahead of the watch, the store checks the server before restoring
+the snapshot, even when the warning list is full. `getPresence(id)`
 distinguishes quarantine from deletion. The same attachment receives the
 repaired record or a subsequent deletion.
 
