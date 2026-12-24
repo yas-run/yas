@@ -191,6 +191,8 @@ separate pairs of panes. If the pairs overlap, the local drag wins on
 both sides of the divider. When several adjacent dividers move together,
 the group stays intact even if a middle pane keeps its original width.
 A temporary conflict does not turn a neighboring pane into a local edit.
+When both clients switch a row to a column or vice versa, pending resizes
+of that split and its children survive the change.
 Changing a split to tabs discards a pending resize of that split while
 preserving resizes inside its children.
 

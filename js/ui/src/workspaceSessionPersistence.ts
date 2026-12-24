@@ -4,7 +4,11 @@ import {
   type WorkspaceSessionPatchBase,
   type WorkspaceSessionWorkspace,
 } from "@yas-run/core";
-import { sameLayoutTree, samePanePaths } from "@yas-run/core/layout";
+import {
+  type LayoutNode,
+  sameLayoutTree,
+  samePanePaths,
+} from "@yas-run/core/layout";
 import { sameAssignments } from "./layout/assignmentOwnership";
 
 function json(value: unknown): string {
@@ -143,6 +147,47 @@ function rebaseLayout(
   };
 }
 
+// Once both clients choose the same split direction, replay outstanding
+// divider drags in that direction. Replaying against the old axis would
+// discard a resize as stale and count its weights as already committed.
+function withMatchedDirections(
+  before: LayoutNode,
+  local: LayoutNode,
+  peer: LayoutNode,
+): LayoutNode {
+  if (
+    before === local ||
+    before === peer ||
+    before.type === "leaf" ||
+    local.type === "leaf" ||
+    peer.type === "leaf" ||
+    before.children.length !== local.children.length ||
+    before.children.length !== peer.children.length
+  )
+    return before;
+  const direction =
+    before.direction !== "workspace" &&
+    local.direction !== "workspace" &&
+    local.direction === peer.direction
+      ? local.direction
+      : before.direction;
+  let children = before.children;
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    const node = withMatchedDirections(
+      child.node,
+      local.children[i].node,
+      peer.children[i].node,
+    );
+    if (node === child.node) continue;
+    if (children === before.children) children = [...children];
+    children[i] = { ...child, node };
+  }
+  return direction === before.direction && children === before.children
+    ? before
+    : { ...before, direction, children };
+}
+
 function rebaseLayoutEdit(
   original: WorkspaceSessionPatchBase,
   edits: LayoutPatch,
@@ -238,8 +283,13 @@ function rebaseLayoutEdit(
     original.layout !== remote.layout &&
     !sameLayoutTree(rebased.layout.root, remote.layout.root)
   ) {
+    const root = withMatchedDirections(
+      original.layout.root,
+      edits.layout.root,
+      remote.layout.root,
+    );
     nextBase.layout = recoverBase(
-      { layout: original.layout },
+      { layout: { ...original.layout, root } },
       { layout: rebased.layout },
     ).layout;
   }

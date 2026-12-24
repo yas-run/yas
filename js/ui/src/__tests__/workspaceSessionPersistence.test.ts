@@ -741,6 +741,51 @@ describe("workspace semantic persistence", () => {
     },
   );
 
+  it.each(["watch", "save"])(
+    "keeps both pending resizes after a peer matches the new split direction on %s",
+    (timing) => {
+      const nested = (
+        direction: "horizontal" | "vertical",
+        outer: number,
+        inner: number,
+      ): WorkspaceSessionWorkspace => {
+        const layout = row(outer, 2 - outer).layout!;
+        if (layout.root.type !== "split") throw new Error("expected a row");
+        layout.root.direction = direction;
+        layout.root.children[0].node = row(inner, 2 - inner).layout!.root;
+        return {
+          ...state(),
+          layout,
+          assignments: { "0.0": "a", "0.1": "b", "1": "c" },
+        };
+      };
+      const target = {
+        patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
+      };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, nested("horizontal", 1, 1));
+      const local = nested("vertical", 1.25, 1.5);
+      const peer = nested("vertical", 1, 1);
+      expect(sequencer.receiveLayout(peer, local)).toBeNull();
+
+      // The peer changed only the direction. An unrelated solo toggle
+      // must not acknowledge either of our two divider drags.
+      const latest = { ...peer, soloedPaneId: "1" };
+      if (timing === "watch") {
+        expect(sequencer.receiveLayout(latest, local)).toEqual({
+          ...local,
+          soloedPaneId: "1",
+        });
+      } else {
+        sequencer.submit(target, local);
+        const [{ workspace }, base] = target.patch.mock.calls[0];
+        expect(rebaseWorkspacePatch(base!, workspace!, latest).layout).toEqual(
+          local.layout,
+        );
+      }
+    },
+  );
+
   it("merges nested resizes while a newer local drag position is queued", async () => {
     const split = (
       outer: number,
