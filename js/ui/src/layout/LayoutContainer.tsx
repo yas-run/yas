@@ -193,7 +193,7 @@ export interface TerminalPaneReservation {
   size: { rows: number; cols: number } | null;
   /** Fill the reserved pane or focus an existing placement. Return false
    * when the destination is no longer available and the caller must retry.
-   * An explicitly removed pane must not reopen or take focus. */
+   * A removed pane or disposed layout must not reopen or take focus. */
   commit: (assignment: string) => boolean | "removed";
   /** Remove a failed command or inserted pane, or release an empty launcher. */
   cancel: () => void;
@@ -1740,8 +1740,9 @@ export function LayoutContainer(props: {
 
     let settled = false;
     const release = () => {
-      if (settled || !layoutAlive) return null;
+      if (settled) return null;
       settled = true;
+      if (!layoutAlive) return null;
       // A sibling CREATE can commit or roll back in this same turn. Read
       // its assignments and the resulting paths together before using ours.
       flush();
@@ -1768,15 +1769,21 @@ export function LayoutContainer(props: {
     return {
       size: terminalPaneSize(launch.leaf),
       commit(assignment: string) {
-        if (settled || !layoutAlive) return false;
+        if (settled) return false;
         const currentPaneId = release();
+        // Switching workspaces disposes this layout while CREATE can still
+        // finish. Honor an explicit close via the shared protocol workspace.
+        if (launch.removed === "closed") {
+          const session = workspace.getSession(assignment);
+          if (session && session.state !== "closed")
+            void workspace.closeSession(assignment);
+          return "removed";
+        }
+        if (!layoutAlive) return "removed";
         if (launch.removed) {
-          if (launch.removed === "closed") closeAssignment(assignment);
-          else {
-            const ref = placementRef(assignment);
-            if (ref && !paneOwner(assignment))
-              rememberParkedPlacement(ref, launch.removed);
-          }
+          const ref = placementRef(assignment);
+          if (ref && !paneOwner(assignment))
+            rememberParkedPlacement(ref, launch.removed);
           return "removed";
         }
         if (

@@ -15,6 +15,9 @@ import {
   webAssignment,
 } from "../layout/store";
 import { tabId } from "../ide/tabRegistry";
+import { handlePrefixKey } from "../keyPrefix";
+
+const closeSession = vi.hoisted(() => vi.fn());
 
 const snapshot = vi.hoisted(() => ({
   sessions: [] as Array<{
@@ -33,6 +36,9 @@ const snapshot = vi.hoisted(() => ({
 vi.mock("@yas-run/solid", () => {
   const workspace = {
     getConnection: () => null,
+    getSession: (id: string) =>
+      snapshot.sessions.find((session) => session.id === id),
+    closeSession,
     setVisibleSessions: () => {},
     focusSession: () => {},
   };
@@ -49,6 +55,7 @@ let dispose: (() => void) | undefined;
 
 beforeEach(() => {
   snapshot.sessions.splice(0);
+  closeSession.mockClear();
   snapshot.connections[0].bootGeneration = 1n;
   snapshot.focusedSessionId = null;
   vi.stubGlobal(
@@ -1420,3 +1427,29 @@ it("keeps a pending command when a peer changes its font and collapses the split
   expect(mounted.assignments()).toEqual({ "0": "new" });
   expect(mounted.layout().root).toMatchObject({ fontSize: 16 });
 });
+
+it.each(["pending", "q", "x"])(
+  "honors the terminal action after switching workspaces before CREATE completes (%s)",
+  async (action) => {
+    const mounted = mountLayout(true);
+    const reservation = await mounted.reserve()("0");
+    if (action !== "pending") {
+      handlePrefixKey(
+        new KeyboardEvent("keydown", { key: "b", ctrlKey: true }),
+      );
+      handlePrefixKey(new KeyboardEvent("keydown", { key: action }));
+      flush();
+    }
+
+    // Changing the selected workspace disposes the pane tree while the
+    // protocol workspace and the CREATE request remain alive.
+    dispose!();
+    dispose = undefined;
+    addWatchedTerminal();
+    const result = reservation?.commit("new");
+    if (action === "x")
+      expect(closeSession).toHaveBeenCalledExactlyOnceWith("new");
+    else expect(closeSession).not.toHaveBeenCalled();
+    expect(result).toBe("removed");
+  },
+);
