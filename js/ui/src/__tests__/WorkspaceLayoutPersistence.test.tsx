@@ -28,7 +28,10 @@ const state = vi.hoisted(() => {
   return {
     layoutProps: null as {
       layout: WorkspaceLayout;
-      onLayoutChange: (layout: WorkspaceLayout) => void;
+      onLayoutChange: (
+        layout: WorkspaceLayout,
+        options?: { debounceHistory?: boolean },
+      ) => void;
     } | null,
     workspace: {
       activities: { getSnapshot: () => [], subscribe: () => () => {} },
@@ -182,7 +185,7 @@ it.each([
     else if (flush === "hidden") {
       vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
       document.dispatchEvent(new Event("visibilitychange"));
-    } else await vi.advanceTimersByTimeAsync(300);
+    } else await vi.advanceTimersByTimeAsync(1);
     await Promise.resolve();
     expect(record.workspace.layout?.root).toEqual({ type: "leaf" });
     dispose();
@@ -192,3 +195,51 @@ it.each([
     expect(state.layoutProps!.layout.root).toEqual({ type: "leaf" });
   },
 );
+
+it("publishes the latest resize while edits keep arriving", async () => {
+  const record = createDefaultStoredWorkspaceSession({
+    id: "00000000-0000-4000-8000-000000000001",
+  });
+  const patch = vi.fn(async (_patch: WorkspaceSessionPatch) => {});
+  const binding: WorkspaceSessionBinding = {
+    id: record.id,
+    current: () => record,
+    restoring: () => false,
+    finishRestoring: () => {},
+    patch,
+    setRemoteActive: async () => {},
+  };
+  dispose = render(
+    () => (
+      <Workspace
+        connections={[{ id: "dev", label: "Development" }]}
+        wasm={{} as YasWasmModule}
+        workspaceSession={binding}
+        onAuthError={() => {}}
+      />
+    ),
+    document.body,
+  );
+  await vi.advanceTimersByTimeAsync(300);
+  patch.mockClear();
+  const resize = (weight: number): WorkspaceLayout => ({
+    name: "Split",
+    root: {
+      type: "split",
+      direction: "horizontal",
+      children: [
+        { node: { type: "leaf" }, weight },
+        { node: { type: "leaf" }, weight: 1 },
+      ],
+    },
+  });
+  for (const weight of [1, 2, 3, 4, 5]) {
+    state.layoutProps!.onLayoutChange(resize(weight), {
+      debounceHistory: true,
+    });
+    await vi.advanceTimersByTimeAsync(10);
+  }
+  expect(patch).toHaveBeenCalledExactlyOnceWith({
+    workspace: { layout: resize(5) },
+  });
+});

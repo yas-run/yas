@@ -1,5 +1,46 @@
-import { enumeratePanes } from "@yas-run/core/layout";
-import type { LayoutChild, LayoutLeaf } from "@yas-run/core/layout";
+import { enumeratePanes, sameLayoutTree } from "@yas-run/core/layout";
+import type { LayoutChild, LayoutLeaf, LayoutNode } from "@yas-run/core/layout";
+
+/** Reconnect deserialized leaves to their mounted content by stable resource
+ * reference. Pane paths can change as other devices edit the tree. */
+export function retainAssignedLeaves(
+  previous: LayoutNode,
+  previousRefs: Readonly<Record<string, string>>,
+  next: LayoutNode,
+  nextRefs: Readonly<Record<string, string>>,
+): LayoutNode {
+  const available = new Map<string, LayoutLeaf>();
+  const oldLeaves = new Set<LayoutLeaf>();
+  for (const { id, leaf } of enumeratePanes(previous)) {
+    const ref = previousRefs[id];
+    if (ref && !available.has(ref) && !oldLeaves.has(leaf))
+      available.set(ref, leaf);
+    oldLeaves.add(leaf);
+  }
+
+  const panes = enumeratePanes(next);
+  let index = 0;
+  function visit(node: LayoutNode): LayoutNode {
+    if (node.type === "leaf") {
+      const ref = nextRefs[panes[index++].id];
+      const retained = available.get(ref);
+      if (retained && sameLayoutTree(retained, node)) {
+        available.delete(ref);
+        return retained;
+      }
+      // An assignment-only edit can move this same leaf to another path.
+      return oldLeaves.has(node) ? { ...node } : node;
+    }
+    const children = node.children.map((child) => {
+      const updated = visit(child.node);
+      return updated === child.node ? child : { ...child, node: updated };
+    });
+    return children.every((child, i) => child === node.children[i])
+      ? node
+      : { ...node, children };
+  }
+  return visit(next);
+}
 
 export interface IdentifiedLayoutChild {
   key: object;

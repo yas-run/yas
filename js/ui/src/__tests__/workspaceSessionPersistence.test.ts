@@ -129,6 +129,73 @@ describe("workspace semantic persistence", () => {
     expect(workspaceSessionPatch(stored, current)).toBeNull();
   });
 
+  it("rebases a queued panel edit on a peer layout included in a write response", async () => {
+    const baseline = state();
+    const first = state();
+    first.panels.leftOpen = true;
+    const latest = structuredClone(first);
+    latest.panels.debugOpen = true;
+    const gate = deferred();
+    const target = { patch: vi.fn(() => gate.promise) };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+    sequencer.submit(target, first);
+    sequencer.submit(target, latest);
+
+    const watched = structuredClone(first);
+    watched.assignments = { "0": "terminal:dev:7" };
+    watched.focusedPaneId = "0";
+    const merged = sequencer.receiveLayout(watched, latest);
+    expect(merged).toEqual({ ...latest, assignments: watched.assignments });
+    gate.resolve();
+    await gate.promise;
+    expect(target.patch).toHaveBeenNthCalledWith(2, {
+      workspace: { panels: { debugOpen: true } },
+    });
+    sequencer.submit(target, merged!);
+    await Promise.resolve();
+    expect(target.patch).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores the echo of a write when the user has already undone it", async () => {
+    const baseline = state();
+    const sent = { ...baseline, soloedPaneId: "1" };
+    const gate = deferred();
+    const target = { patch: vi.fn(() => gate.promise) };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+    sequencer.submit(target, sent);
+    expect(sequencer.receiveLayout(structuredClone(sent), baseline)).toBeNull();
+    sequencer.submit(target, baseline);
+    gate.resolve();
+    await gate.promise;
+    expect(target.patch).toHaveBeenNthCalledWith(2, {
+      workspace: { soloedPaneId: null },
+    });
+  });
+
+  it("keeps an unsent local change while applying unrelated watched fields", () => {
+    const baseline = state();
+    const local = { ...baseline, assignments: { "0": "terminal:dev:2" } };
+    const peer = {
+      ...baseline,
+      assignments: { "0": "terminal:dev:3" },
+      parkedPlacements: { "terminal:dev:1": { mode: "tiled" as const } },
+    };
+    const target = { patch: vi.fn(async () => {}) };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+    const merged = sequencer.receiveLayout(peer, local);
+    expect(merged).toEqual({
+      ...local,
+      parkedPlacements: peer.parkedPlacements,
+    });
+    sequencer.submit(target, merged!);
+    expect(target.patch).toHaveBeenCalledExactlyOnceWith({
+      workspace: { assignments: local.assignments },
+    });
+  });
+
   it("serializes same-field changes so an older CAS cannot land last", async () => {
     const baseline = state();
     const first = state();

@@ -95,6 +95,7 @@ import {
 } from "./PersistentPanes";
 import {
   identifyLayoutChildren,
+  retainAssignedLeaves,
   type IdentifiedLayoutChild,
 } from "./childIdentity";
 import {
@@ -243,7 +244,7 @@ export function LayoutContainer(props: {
   storedFocusedPaneId?: string | null;
   storedSoloedPaneId?: string | null;
   onSoloedPaneChange?: (paneId: string | null) => void;
-  /** Changes when another backend workspace is attached. */
+  /** Changes when a new backend layout snapshot should replace local state. */
   restoreKey?: string;
   /** Authoritative stable refs are reported intact, including after resolve. */
   onUnresolvedAssignmentsChange?: (
@@ -421,6 +422,9 @@ export function LayoutContainer(props: {
     untrack(paneIds),
   );
   const [pendingRefsRevision, setPendingRefsRevision] = createSignal(0);
+  // The KV watch and the terminal/surface catalogues are independent. A
+  // live edit can name a new window before this client sees its creation.
+  const awaitingCatalogue = new Set<string>();
   const [resolvingRefs, setResolvingRefs] = createSignal(
     Object.keys(pendingRefs).length > 0,
   );
@@ -473,10 +477,19 @@ export function LayoutContainer(props: {
   );
 
   let lastLayout = untrack(() => props.layout);
+  let lastRestoreKey = untrack(() => props.restoreKey);
 
-  // React to external layout changes.
+  // A watched snapshot brings its own assignments. Only a locally selected
+  // layout should carry the old occupants over in pane order.
   createTrackedEffect(() => {
     const layout = props.layout;
+    const restoreKey = props.restoreKey;
+    if (restoreKey !== lastRestoreKey) {
+      lastRestoreKey = restoreKey;
+      lastLayout = layout;
+      untrack(() => restoreLayout(layout));
+      return;
+    }
     if (layout === lastLayout) return;
 
     const currentPanes = enumeratePanes(root());
@@ -589,10 +602,12 @@ export function LayoutContainer(props: {
         waitingForInitialRemoteState = true;
         resolveTab(workspace, parsed.connectionId, parsed.tabId)
           .then((assignment) => {
+            if (generation !== restoreGeneration) return;
             settledTabLookups.set(paneId, lookupKey);
             applyResolvedTab(paneId, ref, generation, assignment);
           })
           .catch(() => {
+            if (generation !== restoreGeneration) return;
             // A reconnect will change the workspace snapshot and retry. The
             // stable ref remains authoritative meanwhile.
             settledTabLookups.set(paneId, lookupKey);
@@ -606,6 +621,9 @@ export function LayoutContainer(props: {
     }
 
     if (Object.keys(resolved).length > 0) {
+      for (const id of Object.keys(resolved)) {
+        awaitingCatalogue.delete(pendingRefs[id]);
+      }
       setLayoutState((prev) => ({
         assignments: mergeUniquePaneAssignments(
           prev.assignments,
@@ -757,9 +775,8 @@ export function LayoutContainer(props: {
   );
 
   // focusedPaneId is the single source of truth for which pane is active.
-  function restoredSoloedPaneId(): string | null {
+  function restoredSoloedPaneId(ids = paneIds()): string | null {
     const stored = props.storedSoloedPaneId;
-    const ids = paneIds();
     return stored && ids.length > 1 && ids.includes(stored) ? stored : null;
   }
   const [focusedPaneId, setFocusedPaneId] = createSignal<string | null>(
@@ -847,32 +864,67 @@ export function LayoutContainer(props: {
     ];
   });
 
-  // A new attached workspace can reuse the same component instance.
-  // Reset its ephemeral assignments atomically and begin a fresh resolution
-  // generation so a late tab lookup from the previous session cannot land.
-  let lastRestoreKey = untrack(() => props.restoreKey);
-  createTrackedEffect(() => {
-    const restoreKey = props.restoreKey;
-    if (restoreKey === lastRestoreKey) return;
-    lastRestoreKey = restoreKey;
-    pendingTerminalLeaves.clear();
-    touchPendingTerminals();
-    setParkedPlacements(props.storedParkedPlacements ?? {});
-    restoreGeneration += 1;
-    tabFetchesInFlight.clear();
-    settledTabLookups.clear();
-    pendingRefs = uniquePaneValues(props.storedAssignments ?? {}, paneIds());
-    touchPendingRefs();
-    setResolvingRefs(Object.keys(pendingRefs).length > 0);
-    const ids = paneIds();
-    const assignments: Record<string, null> = {};
-    for (const id of ids) assignments[id] = null;
+  function restoreLayout(layout: WorkspaceLayout) {
+    // Keep each surviving view mounted, even if a split changed its path.
+    // Locally opened editor/web tabs may not have a pending ref yet.
+    const previousRefs = { ...pendingRefs };
+    const previous = layoutState().assignments;
+    for (const [id, value] of Object.entries(previous)) {
+      if (!value || previousRefs[id]) continue;
+      const ref = placementRef(value);
+      if (ref) previousRefs[id] = ref;
+    }
+    const ids = enumeratePanes(layout.root).map(({ id }) => id);
+    const nextRefs = uniquePaneValues(props.storedAssignments ?? {}, ids);
+    const nextRoot = retainAssignedLeaves(
+      root(),
+      previousRefs,
+      layout.root,
+      nextRefs,
+    );
+    const oldIds = new Map(
+      Object.entries(previousRefs).map(([id, ref]) => [ref, id]),
+    );
+    const assignments: Record<string, string | null> = {};
+    const focused = focusedPaneId();
+    let localFocus = focused;
+    awaitingCatalogue.clear();
+    for (const id of ids) {
+      const ref = nextRefs[id];
+      const oldId = oldIds.get(ref);
+      if (oldId === focused) localFocus = id;
+      assignments[id] = oldId ? (previous[oldId] ?? null) : null;
+      if (!assignments[id] && ref) {
+        const kind = parseWorkspaceRef(ref)?.kind;
+        if (kind === "terminal" || kind === "surface")
+          awaitingCatalogue.add(ref);
+      }
+    }
+    setRoot(nextRoot);
     setLayoutState({ assignments });
-    const storedFocus = restoredSoloedPaneId() ?? props.storedFocusedPaneId;
+    setParkedPlacements(props.storedParkedPlacements ?? {});
+    // Resizing and soloing leave the reference map intact. Avoid restarting
+    // tab fetches or waiting for catalogue resolution on every mouse move.
+    if (
+      !sameAssignments({ assignments: pendingRefs }, { assignments: nextRefs })
+    ) {
+      pendingRefs = nextRefs;
+      restoreGeneration += 1;
+      tabFetchesInFlight.clear();
+      settledTabLookups.clear();
+      touchPendingRefs();
+      setResolvingRefs(Object.keys(pendingRefs).length > 0);
+    }
+    // The solo path belongs to the incoming tree. Install them together so
+    // the local tree-change effect cannot clear a freshly received solo.
+    const solo = restoredSoloedPaneId(ids);
+    soloRoot = nextRoot;
+    setSoloedPaneId(solo);
+    const storedFocus = solo ?? localFocus ?? props.storedFocusedPaneId;
     setFocusedPaneId(
       storedFocus && ids.includes(storedFocus) ? storedFocus : (ids[0] ?? null),
     );
-  });
+  }
 
   /**
    * The soloed pane: rendered filling the workspace, siblings hidden.
@@ -907,18 +959,12 @@ export function LayoutContainer(props: {
   // change of shape drops the solo rather than soloing whatever now sits at
   // that path.
   let soloRoot = untrack(root);
-  let soloRestoreKey = untrack(() => props.restoreKey);
   createEffect(
-    () => [root(), paneIds(), props.restoreKey] as const,
-    ([currentRoot, ids, restoreKey]) => {
+    () => [root(), paneIds()] as const,
+    ([currentRoot, ids]) => {
       const solo = untrack(soloedPaneId);
       const treeChanged = currentRoot !== soloRoot;
       soloRoot = currentRoot;
-      if (restoreKey !== soloRestoreKey) {
-        soloRestoreKey = restoreKey;
-        setSoloedPaneId(untrack(restoredSoloedPaneId));
-        return;
-      }
       if (solo && (treeChanged || !ids.includes(solo) || ids.length < 2)) {
         setSoloedPaneId(null);
       }
@@ -940,6 +986,7 @@ export function LayoutContainer(props: {
     const snapshots = workspaceState().connections;
     const unavailableRef = Object.entries(pendingRefs).some(([paneId, ref]) => {
       if (previous.assignments[paneId] != null) return false;
+      if (awaitingCatalogue.has(ref)) return true;
       const parsed = parseWorkspaceRef(ref);
       if (!parsed) return true;
       return !snapshots.find(
@@ -2305,7 +2352,12 @@ export function LayoutContainer(props: {
   });
 
   createEffect(
-    () => !resolvingRefs(),
+    () => {
+      // Do not publish a split reserved for a terminal until CREATE has
+      // supplied its assignment. A peer would compact the empty branch.
+      pendingTerminalRevision();
+      return !resolvingRefs() && pendingTerminalLeaves.size === 0;
+    },
     (value) => {
       props.onAssignmentsResolved?.(value);
     },

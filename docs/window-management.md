@@ -26,7 +26,7 @@ A workspace contains:
 - a durable workspace identity and attached Relay routes;
 - one recursive container tree for visible work;
 - a shelf of live, parked views in the right sidebar;
-- client-local focus, fullscreen state, and responsive presentation.
+- shared pane solo state, client-local focus, and responsive presentation.
 
 A leaf container owns one terminal, Wayland toplevel, editor, diff, commit,
 management view, or web view. Interior containers use one of four layouts:
@@ -62,7 +62,7 @@ reversed foreground/background colors.
 | --------------------------------- | -------------------------------------- |
 | Container tree and ratios         | Focused container                      |
 | Visible and parked view ownership | Active tab/stack child                 |
-| Workspace name and routes         | Fullscreen presentation                |
+| Workspace name, routes, pane solo | Browser fullscreen                     |
 | Resource lifecycle                | Attached-tab order and selected tab    |
 | Failed/reconnecting placeholders  | Responsive folding and physical chrome |
 

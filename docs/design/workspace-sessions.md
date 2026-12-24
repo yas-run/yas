@@ -131,9 +131,17 @@ detach, and reorder operations likewise rebase their intent, preserving
 unrelated concurrent tab changes. Deleted-ID pruning confirms each session key
 is absent and aborts conservatively if the device record races.
 
-Layout resize updates are debounced, and hydration has an explicit restoring
-barrier. Until remote references and pane assignments have resolved, the
-browser cannot persist a partial workspace over the complete backend record.
+Attached browsers apply layout changes from the catalogue watch in place.
+They match surviving panes by stable resource reference, so moving a pane
+preserves its content and local focus. The browser advances its persistence
+baseline for incoming changes while keeping pending local edits. A new
+terminal or surface can reach the workspace watch before its own catalogue.
+The receiving browser reserves its pane until the resource arrives.
+
+Discrete edits publish after the current UI turn. During a resize, the
+browser sends the latest geometry at most once per 50 ms. Initial hydration
+and terminal creation hold back incomplete layouts until their pane
+assignments are ready.
 
 ## Bootstrap
 

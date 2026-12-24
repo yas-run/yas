@@ -299,7 +299,10 @@ import type {
   WorkspaceSessionBinding,
   WorkspaceSessionController,
 } from "./workspaceSession";
-import { WorkspaceSessionPatchSequencer } from "./workspaceSessionPersistence";
+import {
+  WorkspaceSessionPatchSequencer,
+  workspaceSessionPatch,
+} from "./workspaceSessionPersistence";
 import {
   addStoredRemote,
   ensureStoredRemotes,
@@ -336,7 +339,7 @@ export type Overlay =
   | "link"
   | null;
 
-const WORKSPACE_SESSION_PATCH_DEBOUNCE_MS = 250;
+const WORKSPACE_RESIZE_INTERVAL_MS = 50;
 const UI_SESSION_HISTORY_MAX_ITEMS = 4_096;
 const UI_SESSION_HISTORY_MAX_ENTRY_CHARS = 8_192;
 const UI_SESSION_HISTORY_MAX_BYTES = 16 * 1024 * 1024;
@@ -2027,6 +2030,8 @@ function WorkspaceScreen(props: {
         : (localLayoutState?.assignments ?? {});
   const [activeLayout, setActiveLayoutSignal] =
     createSignal<WorkspaceLayout | null>(initialLayout);
+  const [layoutRevision, setLayoutRevision] = createSignal(0);
+  let resizingLayout: WorkspaceLayout | null = null;
   const freshTilingLayout = (): WorkspaceLayout => ({
     root: { type: "leaf" },
     name: t("layout.defaultName"),
@@ -2036,8 +2041,9 @@ function WorkspaceScreen(props: {
   }
   function setWorkspaceLayout(
     layout: WorkspaceLayout | null,
-    _options?: { debounceHistory?: boolean },
+    options?: { debounceHistory?: boolean },
   ) {
+    resizingLayout = options?.debounceHistory ? layout : null;
     setActiveLayoutSignal(layout ?? freshTilingLayout());
   }
   // Hot updates and an already-open pre-unification client can retain the old
@@ -2060,7 +2066,7 @@ function WorkspaceScreen(props: {
       localLayoutState?.parkedPlacements ??
       {},
   );
-  /** True once LayoutContainer's initial stable-reference pass has settled. */
+  /** False while resolving references or reserving a new terminal pane. */
   const [assignmentsResolved, setAssignmentsResolved] = createSignal(
     Object.keys(initialPaneAssignments).length === 0,
   );
@@ -5142,6 +5148,16 @@ function WorkspaceScreen(props: {
     };
   }
 
+  function storedPaneAssignments() {
+    if (layoutAssignments()) return currentStoredWorkspace().assignments;
+    if (layoutRevision() > 0) return unresolvedLayoutAssignments();
+    return Object.keys(initialPaneAssignments).length > 0 ||
+      initialSessionWorkspace?.layout ||
+      localLayoutState
+      ? initialPaneAssignments
+      : undefined;
+  }
+
   // The controller keeps `restoring` asserted after attach. Release it only
   // once the layout and the single-pane main ref have completed their first remote
   // resolution pass; unresolved refs are already retained in the snapshot.
@@ -5155,7 +5171,7 @@ function WorkspaceScreen(props: {
     },
   );
 
-  // Persist one debounced, field-semantic workspace patch after the UI settles.
+  // Persist one field-semantic workspace patch after the UI settles.
   // Name and activeRemotes are deliberately absent, so concurrent CRUD and
   // remote management are not overwritten by a layout/panel update.
   let workspacePatchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -5163,11 +5179,30 @@ function WorkspaceScreen(props: {
   let latestWorkspacePatchTarget: WorkspaceSessionBinding | null = null;
   let latestUiWorkspace = untrack(currentStoredWorkspace);
   // Hydration may complete before the persistence effect's first run. Seed
-  // the queue from the saved document now, not from the first debounced edit:
+  // the queue from the saved document now, before the first edit arrives:
   // otherwise that edit becomes the baseline and is never sent to the server.
   workspacePatchSequencer.reset(
     props.workspaceSession ?? null,
     initialSessionWorkspace ?? latestUiWorkspace,
+  );
+  createEffect(
+    () => props.workspaceSession?.current().workspace,
+    (stored) => {
+      if (!stored) return;
+      const next = workspacePatchSequencer.receiveLayout(
+        stored,
+        untrack(currentStoredWorkspace),
+      );
+      if (!next) return;
+      // Publish the tree and its stable references together. The old live
+      // aliases refer to paths in the previous tree and cannot fill any gaps.
+      setActiveLayout(next.layout);
+      setLayoutAssignments(null);
+      setUnresolvedLayoutAssignments(next.assignments);
+      setParkedPlacements(next.parkedPlacements ?? {});
+      setLayoutSoloedPaneId(next.soloedPaneId ?? null);
+      setLayoutRevision((revision) => revision + 1);
+    },
   );
   createEffect(
     () => {
@@ -5178,13 +5213,34 @@ function WorkspaceScreen(props: {
       return {
         binding,
         previous,
+        resolved: assignmentsResolved(),
         next: currentStoredWorkspace(),
         layout: activeLayout(),
       };
     },
-    ({ binding, previous, next, layout }) => {
-      latestWorkspacePatchTarget = binding ?? null;
+    ({ binding, previous, resolved, next, layout }) => {
+      // Frequent terminal and surface updates must never postpone an edit.
+      if (
+        binding &&
+        !previous &&
+        resolved &&
+        latestWorkspacePatchTarget === binding &&
+        !workspaceSessionPatch(latestUiWorkspace, next)
+      )
+        return;
+      latestWorkspacePatchTarget =
+        binding && resolved && !previous ? binding : null;
       latestUiWorkspace = next;
+      const resizing = layout === resizingLayout;
+      resizingLayout = null;
+      // Sample the latest geometry during a drag, even if the pointer
+      // never pauses. A discrete edit should still go out next turn.
+      if (
+        resizing &&
+        latestWorkspacePatchTarget &&
+        workspacePatchTimer !== undefined
+      )
+        return;
       clearTimeout(workspacePatchTimer);
       workspacePatchTimer = undefined;
       if (!binding) {
@@ -5203,13 +5259,14 @@ function WorkspaceScreen(props: {
         workspacePatchSequencer.stage(binding, previous, next);
         return;
       }
-      workspacePatchTimer = setTimeout(() => {
-        workspacePatchTimer = undefined;
-        workspacePatchSequencer.submit(binding, next);
-      }, WORKSPACE_SESSION_PATCH_DEBOUNCE_MS);
+      if (!resolved) return;
+      workspacePatchTimer = setTimeout(
+        flushWorkspacePatch,
+        resizing ? WORKSPACE_RESIZE_INTERVAL_MS : 0,
+      );
     },
   );
-  const flushWorkspacePatch = () => {
+  function flushWorkspacePatch() {
     clearTimeout(workspacePatchTimer);
     workspacePatchTimer = undefined;
     if (latestWorkspacePatchTarget) {
@@ -5218,7 +5275,7 @@ function WorkspaceScreen(props: {
         latestUiWorkspace,
       );
     }
-  };
+  }
   const flushBeforePageHide = () => {
     // Commit any edits queued in this turn before reading the layout snapshot.
     flush();
@@ -5228,7 +5285,7 @@ function WorkspaceScreen(props: {
     if (document.visibilityState === "hidden") flushBeforePageHide();
   };
   // A browser refresh does not dispose Solid owners. Send the latest edit
-  // before the page goes away rather than relying on the debounce or cleanup.
+  // before the page goes away, ahead of any pending timer or cleanup.
   window.addEventListener("pagehide", flushBeforePageHide);
   document.addEventListener("visibilitychange", flushHiddenWorkspace);
   onCleanup(() => {
@@ -5751,21 +5808,13 @@ function WorkspaceScreen(props: {
                     onAssignmentsChange={setLayoutAssignments}
                     storedParkedPlacements={parkedPlacements()}
                     onParkedPlacementsChange={setParkedPlacements}
-                    storedAssignments={
-                      layoutAssignments()
-                        ? currentStoredWorkspace().assignments
-                        : Object.keys(initialPaneAssignments).length > 0 ||
-                            initialSessionWorkspace?.layout ||
-                            localLayoutState
-                          ? initialPaneAssignments
-                          : undefined
-                    }
+                    storedAssignments={storedPaneAssignments()}
                     storedFocusedPaneId={
                       clientFocusedPaneKey
                         ? readStorage(clientFocusedPaneKey)
                         : (localLayoutState?.focusedPaneId ?? null)
                     }
-                    restoreKey={props.workspaceSession?.id}
+                    restoreKey={`${props.workspaceSession?.id}:${layoutRevision()}`}
                     storedSoloedPaneId={layoutSoloedPaneId()}
                     onSoloedPaneChange={setLayoutSoloedPaneId}
                     onUnresolvedAssignmentsChange={

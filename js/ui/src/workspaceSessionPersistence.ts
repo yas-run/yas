@@ -2,6 +2,7 @@ import type {
   WorkspaceSessionPatch,
   WorkspaceSessionWorkspace,
 } from "@yas-run/core";
+import { sameLayoutTree } from "@yas-run/core/layout";
 
 function json(value: unknown): string {
   return JSON.stringify(value);
@@ -21,17 +22,26 @@ function stringSetJson(value: readonly string[]): string {
   return json([...new Set(value)].sort());
 }
 
-/**
- * Field-semantic patch from a stored snapshot to the current UI. Unchanged
- * workspace fields are absent, allowing the store's CAS retry to merge a
- * concurrent layout edit with a panel edit instead of replacing either one.
- */
-export function workspaceSessionPatch(
+type LayoutPatch = Partial<
+  Pick<
+    WorkspaceSessionWorkspace,
+    "layout" | "assignments" | "parkedPlacements" | "soloedPaneId"
+  >
+>;
+
+function layoutPatch(
   stored: WorkspaceSessionWorkspace,
   current: WorkspaceSessionWorkspace,
-): WorkspaceSessionPatch | null {
-  const workspace: NonNullable<WorkspaceSessionPatch["workspace"]> = {};
-  if (json(stored.layout) !== json(current.layout)) {
+): LayoutPatch {
+  const workspace: LayoutPatch = {};
+  if (stored === current) return workspace;
+  if (
+    stored.layout !== current.layout &&
+    (!stored.layout ||
+      !current.layout ||
+      stored.layout.name !== current.layout.name ||
+      !sameLayoutTree(stored.layout.root, current.layout.root))
+  ) {
     workspace.layout = current.layout;
   }
   if (recordJson(stored.assignments) !== recordJson(current.assignments)) {
@@ -46,6 +56,20 @@ export function workspaceSessionPatch(
   if ((stored.soloedPaneId ?? null) !== (current.soloedPaneId ?? null)) {
     workspace.soloedPaneId = current.soloedPaneId ?? null;
   }
+  return workspace;
+}
+
+/**
+ * Field-semantic patch from a stored snapshot to the current UI. Unchanged
+ * workspace fields are absent, allowing the store's CAS retry to merge a
+ * concurrent layout edit with a panel edit instead of replacing either one.
+ */
+export function workspaceSessionPatch(
+  stored: WorkspaceSessionWorkspace,
+  current: WorkspaceSessionWorkspace,
+): WorkspaceSessionPatch | null {
+  const workspace: NonNullable<WorkspaceSessionPatch["workspace"]> =
+    layoutPatch(stored, current);
   // Focus and the active view tab are client-local. Keep accepting the legacy
   // field in records, but never publish this client's navigation into the
   // shared workspace document.
@@ -95,7 +119,7 @@ export class WorkspaceSessionPatchSequencer {
   private target: WorkspaceSessionPatchTarget | null = null;
   private committed: WorkspaceSessionWorkspace | null = null;
   private desired: WorkspaceSessionWorkspace | null = null;
-  private inFlight = false;
+  private inFlight: WorkspaceSessionWorkspace | null = null;
   private generation = 0;
   private disposed = false;
   private finishing = false;
@@ -110,7 +134,37 @@ export class WorkspaceSessionPatchSequencer {
     this.target = target;
     this.committed = baseline;
     this.desired = baseline;
-    this.inFlight = false;
+    this.inFlight = null;
+  }
+
+  /** Apply watched layout fields without echoing them through the write queue.
+   * A write can include a concurrent peer edit from its CAS retry. Advance
+   * even the in-flight baseline for those fields, keeping newer UI edits. */
+  receiveLayout(
+    stored: WorkspaceSessionWorkspace,
+    current: WorkspaceSessionWorkspace,
+  ): WorkspaceSessionWorkspace | null {
+    if (!this.committed || !this.desired) return null;
+    const incoming = layoutPatch(this.committed, stored);
+    if (Object.keys(incoming).length === 0) return null;
+
+    const base = this.inFlight ?? this.committed;
+    const sending = layoutPatch(this.committed, base);
+    this.committed = { ...this.committed, ...incoming };
+    for (const key of Object.keys(sending) as (keyof LayoutPatch)[]) {
+      // The store notifies attachments before the write promise settles.
+      // Its acknowledgement must never undo a subsequent local edit.
+      delete incoming[key];
+    }
+    if (Object.keys(incoming).length === 0) return null;
+    const local = layoutPatch(base, current);
+    const queued = layoutPatch(base, this.desired);
+    if (this.inFlight) this.inFlight = { ...this.inFlight, ...incoming };
+    this.desired = { ...this.desired, ...incoming, ...queued };
+    for (const key of Object.keys(local) as (keyof LayoutPatch)[]) {
+      delete incoming[key];
+    }
+    return Object.keys(incoming).length ? { ...current, ...incoming } : null;
   }
 
   /** Hold UI changes behind hydration while retaining the stored baseline. */
@@ -147,7 +201,7 @@ export class WorkspaceSessionPatchSequencer {
     this.target = null;
     this.committed = null;
     this.desired = null;
-    this.inFlight = false;
+    this.inFlight = null;
   }
 
   /** Flush the latest desired state, then release this queue after it drains. */
@@ -178,22 +232,23 @@ export class WorkspaceSessionPatchSequencer {
     }
 
     const generation = this.generation;
-    const submitted = desired;
-    this.inFlight = true;
+    this.inFlight = desired;
     void target.patch(patch).then(
       () => {
         if (this.disposed || generation !== this.generation) return;
-        this.committed = submitted;
-        this.inFlight = false;
+        this.committed = this.inFlight;
+        this.inFlight = null;
         this.drain();
       },
       () => {
         if (this.disposed || generation !== this.generation) return;
-        this.inFlight = false;
+        const submitted = this.inFlight;
+        this.inFlight = null;
         // Avoid an unbounded retry loop for one failed snapshot. If the UI
         // changed while it was pending, however, send one coalesced latest
         // patch from the still-authoritative successful baseline.
         if (
+          submitted &&
           this.desired &&
           workspaceSessionPatch(submitted, this.desired) !== null
         ) {

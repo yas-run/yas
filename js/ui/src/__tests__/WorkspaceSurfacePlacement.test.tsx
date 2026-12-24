@@ -169,3 +169,70 @@ it("keeps all existing windows parked for a saved layout with no assignments", (
   expect(windowIds("[data-yas-pane-id]")).toEqual([]);
   expect(windowIds("[data-yas-preview-assignment]")).toEqual([7n]);
 });
+
+it("applies watched splits, moves and parking without remounting or writing back", async () => {
+  const { select, arrive } = mount();
+  arrive(7n);
+  arrive(9n);
+  const session = binding(7n, 9n);
+  const [current, publish] = createSignal(session.current());
+  select({ ...session, current });
+  await vi.advanceTimersByTimeAsync(300);
+  vi.mocked(session.patch).mockClear();
+  const pane = "[data-yas-pane-id]";
+  const survivor = document.querySelector(`${pane} [data-surface-id="7"]`);
+  expect(survivor).toBeTruthy();
+  const first = surfaceWorkspaceRef("dev", 7n);
+  const second = surfaceWorkspaceRef("dev", 9n);
+  const initial = current().workspace;
+  const update = (workspace: typeof initial) => {
+    publish({ ...current(), workspace: structuredClone(workspace) });
+    flush();
+    expect(document.querySelector(`${pane} [data-surface-id="7"]`)).toBe(
+      survivor,
+    );
+  };
+  update({
+    ...initial,
+    layout: {
+      name: "Split",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: [
+          { node: { type: "leaf" }, weight: 1 },
+          { node: { type: "leaf" }, weight: 2 },
+        ],
+      },
+    },
+    assignments: { "0": second, "1": first },
+    parkedPlacements: {},
+  });
+  expect(windowIds(pane)).toEqual([9n, 7n]);
+  expect(windowIds("[data-yas-pane-focused]")).toEqual([7n]);
+  update({ ...current().workspace, assignments: { "0": first, "1": second } });
+  expect(windowIds(pane)).toEqual([7n, 9n]);
+  expect(windowIds("[data-yas-pane-focused]")).toEqual([7n]);
+  update({ ...current().workspace, soloedPaneId: "1" });
+  expect(survivor!.closest('[style*="display: none"]')).toBeTruthy();
+  await vi.advanceTimersByTimeAsync(300);
+  update({ ...current().workspace, soloedPaneId: null });
+  expect(survivor!.closest('[style*="display: none"]')).toBeNull();
+  // The KV update can precede a newly opened window's catalogue entry.
+  update({
+    ...current().workspace,
+    assignments: { "0": surfaceWorkspaceRef("dev", 11n), "1": first },
+  });
+  await vi.advanceTimersByTimeAsync(300);
+  expect(document.querySelectorAll(pane)).toHaveLength(2);
+  expect(session.patch).not.toHaveBeenCalled();
+  arrive(11n);
+  flush();
+  expect(windowIds(pane)).toEqual([11n, 7n]);
+  update(initial);
+  expect(windowIds(pane)).toEqual([7n]);
+  expect(windowIds("[data-yas-preview-assignment]")).toContain(9n);
+  await vi.advanceTimersByTimeAsync(300);
+  window.dispatchEvent(new Event("pagehide"));
+  expect(session.patch).not.toHaveBeenCalled();
+});
