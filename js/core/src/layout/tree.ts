@@ -562,17 +562,18 @@ export function adjustWeights(
   indexB: number,
   fraction: number,
 ): LayoutSplit {
-  const totalWeight =
-    split.children[indexA].weight + split.children[indexB].weight;
-  const delta = fraction * totalWeight;
+  // Only transfer weight within this pair. Growing one child after its
+  // neighbor reaches the minimum would move every divider in the split.
+  const [shrink, grow] = fraction > 0 ? [indexB, indexA] : [indexA, indexB];
+  const weight = split.children[shrink].weight;
   const minWeight = 0.1;
-
-  const newA = Math.max(minWeight, split.children[indexA].weight + delta);
-  const newB = Math.max(minWeight, split.children[indexB].weight - delta);
+  if (fraction === 0 || weight <= minWeight) return split;
+  const total = weight + split.children[grow].weight;
+  const remaining = Math.max(minWeight, weight - Math.abs(fraction) * total);
 
   const children: LayoutChild[] = split.children.map((c, i) => {
-    if (i === indexA) return { ...c, weight: newA };
-    if (i === indexB) return { ...c, weight: newB };
+    if (i === shrink) return { ...c, weight: remaining };
+    if (i === grow) return { ...c, weight: total - remaining };
     return c;
   });
 

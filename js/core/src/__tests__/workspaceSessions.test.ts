@@ -1375,6 +1375,13 @@ describe("WorkspaceSessionStore", () => {
 
   it.each([
     { peer: [1, 1, 1, 0.75, 1.25], expected: [1.5, 0.5, 1, 0.75, 1.25] },
+    // Six one-pixel moves of the first divider on a 1440px row can
+    // accumulate enough roundoff to look like a drag of the next divider.
+    {
+      local: [1.020833333333334, 0.9791666666666667, 1, 1, 1],
+      peer: [1, 1, 0.75, 1.25, 1],
+      expected: [1.020833333333334, 0.9791666666666667, 0.75, 1.25, 1],
+    },
     { peer: [1, 0.75, 1.25, 1, 1], expected: [1.5, 0.5, 1, 1, 1] },
     // Two adjacent dividers moving together leave the middle pane's
     // weight unchanged. A conflict at one end must not resize the other.
@@ -1473,6 +1480,26 @@ describe("WorkspaceSessionStore", () => {
     expect(backend.conflicts).toBe(1);
     expect(updated.workspace.assignments).toEqual({ "1": b, "2": a, "3": d });
     expect(backendRecord(backend, created.id)).toEqual(updated);
+  });
+
+  it("retains one owner when two clients repair duplicate pane assignments", async () => {
+    const backend = new FakeKvBackend();
+    const store = new WorkspaceSessionStore(backend.client());
+    await store.start();
+    const ref = "terminal:dev:1";
+    const initial = workspace(split("horizontal"));
+    initial.assignments = { "0": ref, "1": ref };
+    const created = await store.create({ id: id(1), workspace: initial });
+    // The local restore keeps the first pane, the peer kept the second.
+    await store.update(created.id, {
+      workspace: { assignments: { "1": ref } },
+    });
+    const updated = await store.update(
+      created.id,
+      { workspace: { assignments: { "0": ref } } },
+      initial,
+    );
+    expect(updated.workspace.assignments).toEqual({ "0": ref });
   });
 
   it("discards a peer's park when a conflicting local move keeps the window visible", async () => {

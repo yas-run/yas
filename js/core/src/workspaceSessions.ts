@@ -545,13 +545,15 @@ function resizedRanges(
 ): [number, number][] {
   const total = (split: LayoutSplit) =>
     split.children.reduce((sum, child) => sum + child.weight, 0);
+  // Repeated pointer events can accumulate several rounding errors. A
+  // tiny residual must not extend a drag into the next pair of panes.
   const equal = (a: number, b: number) =>
-    Math.abs(a - b) <= Number.EPSILON * Math.max(a, b);
-  // Clamping at the minimum weight can change the total. In that case
-  // an unchanged pane still separates unrelated runs of changed weights.
+    Math.abs(a - b) <= 1e-12 * Math.max(a, b);
+  // Balancing a split or clamping in older clients can change the total.
+  // An unchanged pane then separates unrelated runs of changed weights.
   const balanced = equal(total(base), total(next));
   const changed = (i: number) =>
-    base.children[i].weight !== next.children[i].weight;
+    !equal(base.children[i].weight, next.children[i].weight);
   const ranges: [number, number][] = [];
   for (let i = 0; i < next.children.length; ) {
     if (!changed(i)) {
@@ -646,18 +648,25 @@ function rebaseWorkspaceAssignments(
       (id) => base[id] !== local[id],
     ),
   );
-  const owners = (map: Record<string, string>) =>
-    new Map(Object.entries(map).map(([id, ref]) => [ref, id]));
-  const before = owners(base);
-  const after = owners(remote);
-  // Set iteration also visits any pane added while following a peer swap.
+  // Legacy records can contain the same ref in multiple panes. Keep all
+  // owners in the conflict so two clients removing different duplicates
+  // cannot accidentally remove the last copy.
+  const owners = new Map<string, string[]>();
+  for (const assignments of [base, remote]) {
+    for (const [id, ref] of Object.entries(assignments)) {
+      const ids = owners.get(ref);
+      if (ids) ids.push(id);
+      else owners.set(ref, [id]);
+    }
+  }
+  // Set iteration follows a peer swap through every affected pane. Visit
+  // each reference only once, even when many panes point at the same view.
   for (const id of localPanes) {
-    for (const other of [
-      after.get(local[id]),
-      after.get(base[id]),
-      before.get(remote[id]),
-    ]) {
-      if (other !== undefined) localPanes.add(other);
+    for (const ref of [local[id], base[id], remote[id]]) {
+      const ids = owners.get(ref);
+      if (!ids) continue;
+      owners.delete(ref);
+      for (const other of ids) localPanes.add(other);
     }
   }
 
