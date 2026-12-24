@@ -2185,15 +2185,23 @@ function WorkspaceScreen(props: {
     assignment: string,
     registered: boolean,
     readRevision?: bigint,
-  ) {
+  ): boolean {
     const tab = stripConn(assignment);
-    if (!tab) return;
+    if (!tab) return false;
     const key = TAB_PREFIX + tabId(tab.bare);
+    const bootGeneration = untrack(() =>
+      connectionBootGeneration(tab.connectionId),
+    );
     const known = untrack(() =>
-      openTabs.lastKnownRegistration(tab.connectionId, key, readRevision),
+      openTabs.lastKnownRegistration(
+        tab.connectionId,
+        key,
+        readRevision,
+        bootGeneration,
+      ),
     );
     // A point read can finish after a peer already closed the tab.
-    if (registered && known === false) return;
+    if (registered && known === false) return false;
     // Publishing the live pane after a GET must not replace its revision
     // with an unversioned fallback while the registry is still catching up.
     if (
@@ -2201,11 +2209,11 @@ function WorkspaceScreen(props: {
       readRevision == null &&
       untrack(localTabs).some((entry) => entry.assignment === assignment)
     )
-      return;
+      return true;
     closingTabs.reopen(assignment);
     const entry: LocalTab = { assignment, connectionId: tab.connectionId, key };
     const registration: TabRegistration = {
-      bootGeneration: untrack(() => connectionBootGeneration(tab.connectionId)),
+      bootGeneration,
       seen: registered || known === true,
       putRevision: registered ? (readRevision ?? null) : undefined,
     };
@@ -2225,6 +2233,7 @@ function WorkspaceScreen(props: {
         BACKGROUND_TILES_MAX,
       ),
     );
+    return true;
   }
   /** Close a tab everywhere: drop the server registry record and the local
    *  fallback entry. The counterpart to `registerTab`, and now the ONLY thing
@@ -6139,7 +6148,7 @@ function WorkspaceScreen(props: {
                     storedAssignments={storedPaneAssignments()}
                     openTabs={openTabs()}
                     closingTabRefs={closingTabRefs()}
-                    onTabRead={(assignment, revision) =>
+                    acceptTabRead={(assignment, revision) =>
                       recordLocalTab(assignment, true, revision)
                     }
                     tabMetadata={openTabs.tabMetadata}

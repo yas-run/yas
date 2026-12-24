@@ -1057,18 +1057,35 @@ it.each([false, true])(
   },
 );
 
-it.each(["pending", "lagging", "caught up"])(
-  "compares the parked web preview's point read with a %s registry watch",
+it.each(["pending", "lagging", "caught up", "restarted"])(
+  "checks web tab reads against the registry before restoring or parking (%s)",
   async (watchState) => {
+    const snapshot = state.workspace.getSnapshot;
+    let generation = 1;
+    vi.spyOn(state.workspace, "getSnapshot").mockImplementation(() => ({
+      ...snapshot(),
+      connections: snapshot().connections.map((connection) => ({
+        ...connection,
+        generation,
+        bootGeneration: BigInt(generation),
+      })),
+    }));
     const watch = vi.spyOn(state.workspace, "watchKv");
     const bare = "web:localhost:8080";
     const ref = tabWorkspaceRef("dev", tabId(bare));
     const terminal = terminalWorkspaceRef("dev", 1n);
     const { current, publish } = await mountWatchedPane(terminal);
-    const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+    const tabs = () =>
+      watch.mock.calls.filter(([, prefix]) => prefix === "tabs/").at(-1)![2]!;
     const absent = (revision: bigint) =>
-      tabs.onUpdate!({ snapshotDone: true, revision, live: new Map() });
+      tabs().onUpdate!({ snapshotDone: true, revision, live: new Map() });
     if (watchState === "lagging") absent(1n);
+    if (watchState === "restarted") {
+      // The old watch saw a higher revision before the store restarted.
+      absent(10n);
+      generation++;
+      state.publish();
+    }
     flush();
     vi.spyOn(state.workspace, "kvFetch").mockImplementation(async (_, key) => {
       if (key !== `tabs/${tabId(bare)}`) return null;
@@ -1087,13 +1104,23 @@ it.each(["pending", "lagging", "caught up"])(
     show(ref);
     await vi.advanceTimersByTimeAsync(50);
     const original = document.querySelector("iframe");
-    if (watchState !== "caught up") expect(original).toBeTruthy();
-    show(terminal);
-    await vi.advanceTimersByTimeAsync(50);
     if (watchState === "caught up") {
-      expect(document.querySelector("iframe")).toBeNull();
+      expect(original).toBeNull();
+      // The pane remains reserved for a later reopen.
+      tabs().onUpdate!({
+        snapshotDone: true,
+        revision: 5n,
+        live: tabSnapshot(bare),
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(
+        document.querySelector('[data-yas-web-pane-host="pane:0"]'),
+      ).toBeTruthy();
       return;
     }
+    expect(original).toBeTruthy();
+    show(terminal);
+    await vi.advanceTimersByTimeAsync(50);
     expect(document.querySelector("iframe")).toBe(original);
 
     absent(2n);

@@ -268,8 +268,9 @@ registrations have the same timestamp. The dock compares the watch revision
 with the registration revision from a local open or a successful lookup.
 An older snapshot or delayed delete cannot hide a restored preview. A newer
 snapshot removes a closed preview even when the watch missed both its
-registration and deletion. After a server restart, the first complete
-snapshot takes precedence over the old revision.
+registration and deletion. Only revisions from the same server boot can
+invalidate a lookup. After a restart, the dock retains its previous snapshot
+until the first complete snapshot arrives.
 
 For each compositor boot, a peer's placement or parking decision takes
 precedence over an automatic placement that the browser has yet to publish,

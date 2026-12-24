@@ -45,6 +45,7 @@ interface ConnectionInfo {
   readonly ready: boolean;
   readonly supportsKv: boolean;
   readonly generation?: number;
+  readonly bootGeneration?: bigint | null;
 }
 
 /** A native KV watch close (for example a resource limit) is worth
@@ -55,6 +56,7 @@ const MAX_REOPEN_ATTEMPTS = 5;
 function readTabs(
   connectionId: ConnectionId,
   mirror: WorkspaceSessionKvMirror,
+  bootGeneration?: bigint | null,
 ) {
   const tabs: OpenTab[] = [];
   const keys = new Set<string>();
@@ -70,7 +72,7 @@ function readTabs(
     const assignment = withConn(textDecoder.decode(entry.value), connectionId);
     if (assignment) tabs.push({ assignment, mtimeNs: entry.mtimeNs });
   }
-  return { tabs, keys, metadata, revision: mirror.revision };
+  return { tabs, keys, metadata, revision: mirror.revision, bootGeneration };
 }
 
 interface Watch {
@@ -99,7 +101,8 @@ export function createOpenTabs(
   // its web previews before the new registry snapshot arrives.
   const snapshots = new Map<string, ReturnType<typeof readTabs>>();
 
-  function open(id: string, generation?: number, attempts = 0) {
+  function open(host: ConnectionInfo, attempts = 0) {
+    const { id, generation, bootGeneration } = host;
     const watch: Watch = {
       generation,
       connection: workspace.getConnection(id as ConnectionId),
@@ -116,7 +119,7 @@ export function createOpenTabs(
         attempts = 0;
         // Capture the last complete state here. The native mirror is mutated
         // in place and may reset after a deletion before Solid renders.
-        const snapshot = readTabs(id as ConnectionId, mirror);
+        const snapshot = readTabs(id as ConnectionId, mirror, bootGeneration);
         snapshots.set(id, snapshot);
         onSnapshot?.(id, snapshot.keys, mirror.revision);
       }
@@ -131,10 +134,7 @@ export function createOpenTabs(
       watch.handle = null;
       watch.current = false;
       if (++attempts <= MAX_REOPEN_ATTEMPTS) {
-        watch.retry = setTimeout(
-          () => open(id, generation, attempts),
-          250 * attempts,
-        );
+        watch.retry = setTimeout(() => open(host, attempts), 250 * attempts);
       }
       // Exhausting retries says nothing about which tabs were closed.
       // Keep the dock snapshot until the host leaves or its watch recovers.
@@ -183,8 +183,7 @@ export function createOpenTabs(
       bump();
     }
     for (const c of current) {
-      if (c.ready && c.supportsKv && !watches.has(c.id))
-        open(c.id, c.generation);
+      if (c.ready && c.supportsKv && !watches.has(c.id)) open(c);
     }
   });
 
@@ -229,9 +228,18 @@ export function createOpenTabs(
       connectionId: string,
       key: string,
       readRevision?: bigint,
+      bootGeneration?: bigint | null,
     ): boolean | undefined {
       version();
       const snapshot = snapshots.get(connectionId);
+      // A retained dock snapshot from a previous boot cannot order a
+      // new read: the restarted store may have recovered an older revision.
+      if (
+        bootGeneration != null &&
+        snapshot?.bootGeneration != null &&
+        snapshot.bootGeneration !== bootGeneration
+      )
+        return undefined;
       if (
         readRevision != null &&
         snapshot?.revision != null &&

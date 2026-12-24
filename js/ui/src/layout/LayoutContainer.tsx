@@ -237,8 +237,8 @@ export function LayoutContainer(props: {
   openTabs?: readonly OpenTab[];
   /** Locally closed tabs awaiting confirmation from the registry watch. */
   closingTabRefs?: ReadonlySet<string>;
-  /** A point read can see a registration before the watch does. */
-  onTabRead?: (assignment: string, revision: bigint) => void;
+  /** A newer registry snapshot can invalidate a point read during restore. */
+  acceptTabRead?: (assignment: string, revision: bigint) => boolean;
   tabMetadata?: (
     connectionId: string,
     id: string,
@@ -679,8 +679,14 @@ export function LayoutContainer(props: {
       if (lookup.result === undefined) waitingForInitialRemoteState = true;
       else if (lookup.result) {
         const { assignment, revision } = lookup.result;
+        if (
+          revision != null &&
+          props.acceptTabRead?.(assignment, revision) === false
+        ) {
+          lookup.result = null;
+          continue;
+        }
         resolved[paneId] = assignment;
-        if (revision != null) props.onTabRead?.(assignment, revision);
       }
     }
 
