@@ -48,6 +48,16 @@ describe("retainAssignedLeaves", () => {
     expect(panes[1].leaf).toBe(command);
   });
 
+  it("reserves same-path commands before matching identical moved commands", () => {
+    const first = { type: "leaf" as const, command: "top" };
+    const second = { ...first };
+    const previous = split({ type: "leaf" }, first, second);
+    const next = split({ ...first }, { ...first });
+    const panes = enumeratePanes(retainAssignedLeaves(previous, {}, next, {}));
+    expect(panes[0].leaf).toBe(second);
+    expect(panes[1].leaf).toBe(first);
+  });
+
   it("never gives two panes the same mounted leaf", () => {
     const tree = split({ type: "leaf" }, { type: "leaf" });
     const original = enumeratePanes(tree)[1].leaf;

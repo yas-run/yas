@@ -78,7 +78,10 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-function mountLayout(occupied: boolean) {
+function mountLayout(
+  occupied: boolean,
+  initial?: { layout: WorkspaceLayout; refs: Record<string, string> },
+) {
   if (occupied) {
     snapshot.sessions.push({
       id: "old",
@@ -88,11 +91,15 @@ function mountLayout(occupied: boolean) {
     });
     snapshot.focusedSessionId = "old";
   }
-  const [layout, setLayout] = createSignal<WorkspaceLayout>({
-    name: "Spawn sizing",
-    root: { type: "leaf" },
-  });
-  const [stored, setStored] = createSignal<Record<string, string>>();
+  const [layout, setLayout] = createSignal<WorkspaceLayout>(
+    initial?.layout ?? {
+      name: "Spawn sizing",
+      root: { type: "leaf" },
+    },
+  );
+  const [stored, setStored] = createSignal<Record<string, string> | undefined>(
+    initial?.refs,
+  );
   const [revision, setRevision] = createSignal(0);
   const [surfaces, setSurfaces] = createSignal<string[]>([]);
   const create = vi.fn();
@@ -216,6 +223,19 @@ it("commits the created terminal into the pane that was measured", async () => {
   expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(2);
 });
 
+it("measures a new floating terminal before its assignment arrives", async () => {
+  const mounted = mountLayout(false);
+  mounted.arrive(2n);
+  const surface = surfaceAssignment("dev", 2n);
+  mounted.addFloating(surface);
+  flush();
+  const reservation = await mounted.reserve()("0");
+  expect(reservation).toMatchObject({ rows: 20, cols: 40 });
+  expect(reservation?.commit("new")).toBe(true);
+  flush();
+  expect(mounted.assignments()).toEqual({ "0": surface, "1": "new" });
+});
+
 it("keeps a measured split through a watched update while CREATE is pending", async () => {
   const mounted = mountLayout(true);
   const reservation = await mounted.reserve()("0", "split");
@@ -249,30 +269,40 @@ it("splits beside the survivor when a peer removes the CREATE target", async () 
   expect(mounted.refs()).toEqual({ "0": terminal });
 });
 
-it("keeps a pending command launch through a watched resize", async () => {
-  const mounted = mountLayout(true);
-  const layout = (weight: number): WorkspaceLayout => ({
-    name: "Command",
-    root: {
-      type: "split",
-      direction: "horizontal",
-      children: [
-        { node: { type: "leaf" }, weight: 1 },
-        { node: { type: "leaf", command: "top" }, weight },
-      ],
-    },
-  });
-  const refs = { "0": terminalWorkspaceRef("dev", 1n) };
-  mounted.restore(refs, layout(1));
-  expect(mounted.create).toHaveBeenCalledExactlyOnceWith("1", "top");
-  const reservation = await mounted.reserve()("1");
+it.each(["resize", "collapse"])(
+  "keeps a pending command launch through a watched %s",
+  async (edit) => {
+    const mounted = mountLayout(true);
+    const layout = (weight: number): WorkspaceLayout => ({
+      name: "Command",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: [
+          { node: { type: "leaf" }, weight: 1 },
+          { node: { type: "leaf", command: "top" }, weight },
+        ],
+      },
+    });
+    const refs = { "0": terminalWorkspaceRef("dev", 1n) };
+    mounted.restore(refs, layout(1));
+    expect(mounted.create).toHaveBeenCalledExactlyOnceWith("1", "top");
+    const reservation = await mounted.reserve()("1");
 
-  mounted.restore(refs, layout(2));
-  expect(mounted.create).toHaveBeenCalledTimes(1);
-  expect(reservation?.commit("new")).toBe(true);
-  flush();
-  expect(mounted.assignments()).toEqual({ "0": "old", "1": "new" });
-});
+    if (edit === "resize") mounted.restore(refs, layout(2));
+    else
+      mounted.restore(
+        {},
+        { name: "Command", root: { type: "leaf", command: "top" } },
+      );
+    expect(mounted.create).toHaveBeenCalledTimes(1);
+    expect(reservation?.commit("new")).toBe(true);
+    flush();
+    expect(mounted.assignments()).toEqual(
+      edit === "resize" ? { "0": "old", "1": "new" } : { "0": "new" },
+    );
+  },
+);
 
 it("does not launch a watched pane's command ahead of its assigned terminal", () => {
   const mounted = mountLayout(false);
@@ -284,6 +314,17 @@ it("does not launch a watched pane's command ahead of its assigned terminal", ()
   expect(mounted.create).not.toHaveBeenCalled();
 
   mounted.restore({}, layout);
+  expect(mounted.create).toHaveBeenCalledExactlyOnceWith("0", "top");
+});
+
+it("releases a command pane when its saved terminal is absent on initial restore", async () => {
+  const mounted = mountLayout(false, {
+    layout: { name: "Command", root: { type: "leaf", command: "top" } },
+    refs: { "0": terminalWorkspaceRef("dev", 2n) },
+  });
+  await Promise.resolve();
+  flush();
+  expect(mounted.refs()).toEqual({});
   expect(mounted.create).toHaveBeenCalledExactlyOnceWith("0", "top");
 });
 

@@ -102,8 +102,10 @@ it becomes a tab only when the user has explicitly made that container tabbed.
 
 `Ctrl+B Shift+Enter` opens a terminal in a new container. It consumes explicit
 split intent when present; otherwise it chooses the trailing side of the
-focused container's longer axis. Resource creation completes before the tree
-changes, so a failed terminal start never leaves an empty structural pane.
+focused container's longer axis. YAS reserves and measures the destination
+pane locally so the terminal starts at the correct size. It shares the split
+once the terminal arrives and releases the reservation if creation fails.
+Moving a command pane while the terminal starts keeps its pending launch.
 
 Ordinary file, web, terminal, and toplevel opens inherit the focused container's
 layout. Starting from the standalone view creates a horizontal split, never an

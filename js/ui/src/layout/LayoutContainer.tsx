@@ -1071,9 +1071,9 @@ export function LayoutContainer(props: {
         !snapshots.some((c) => c.id === parsed.connectionId && c.ready)
       ) {
         retained.add(leaf);
-      } else if (!leaf.command) {
-        // The last window leaves a launcher, so pruning may keep the tree
-        // intact. Release its dead native ref even in that case.
+      } else {
+        // Pruning keeps launchers and command leaves. A dead native ref
+        // would reserve either one indefinitely and suppress its command.
         forgetPendingRef(id);
       }
     }
@@ -2653,6 +2653,7 @@ export function LayoutContainer(props: {
     floatingDepth,
     onRaisePane: raisePane,
     isFloatingPane: (paneId) => paneIsFloating(root(), paneId),
+    isPaneOccupied: paneOccupied,
     onAddFloatingWindow: addFloatingWindow,
   };
   return (
@@ -2668,12 +2669,7 @@ export function LayoutContainer(props: {
       >
         <PersistentPanes
           leaves={panes().map((pane) => pane.leaf)}
-          render={(current) => (
-            <LeafPane
-              {...current}
-              reserved={reservedPaneIds().has(current.paneId)}
-            />
-          )}
+          render={(current) => <LeafPane {...current} />}
         >
           <PaneNode
             node={root()}
@@ -3102,7 +3098,7 @@ function PaneNode(props: {
   );
 }
 
-function LeafPane(props: PaneContentProps & { reserved: boolean }) {
+function LeafPane(props: PaneContentProps) {
   const ctx = useLayoutTree();
   const theme = () => themeFor(ctx.palette);
   const scale = () => uiScale(ctx.fontSize);
@@ -3186,7 +3182,7 @@ function LeafPane(props: PaneContentProps & { reserved: boolean }) {
     if (props.sessionId || !props.leaf.command || autoCreated) return;
     // The workspace watch can report this command's terminal before the
     // local catalogue does. An assigned pane must not launch it again.
-    if (props.reserved) return;
+    if (ctx.isPaneOccupied(props.paneId)) return;
     if (connection()?.status !== "connected") return;
     autoCreated = true;
     ctx.onCreateInPane?.(props.paneId, props.leaf.command);
@@ -3799,8 +3795,9 @@ function WorkspaceScene(props: {
             );
           };
           const assignment = () => props.assignments[paneId()] ?? null;
-          const occupied = () =>
-            paneIds().some((id) => props.assignments[id] != null);
+          // A reserved frame needs to mount before CREATE so we can
+          // measure the terminal at its final size.
+          const occupied = () => paneIds().some(ctx.isPaneOccupied);
           const soloed = () =>
             ctx.soloedPaneId != null && paneIds().includes(ctx.soloedPaneId);
           const hidden = () =>

@@ -36,20 +36,39 @@ export function retainAssignedLeaves(
   indexGroups(previous);
 
   const panes = enumeratePanes(next);
-  // A command has no stable ref until CREATE returns. A resize at the same
-  // path must preserve its reservation and the mounted pane's launch flag.
-  // Leave an existing leaf alone if the tree already moved it elsewhere.
+  // A command has no stable ref until CREATE returns. Keep its reservation
+  // and launch flag across both resizes and path changes. Match existing
+  // leaf objects first, then identical paths, then remaining commands in order.
+  const retainedCommands = new Map<string, LayoutLeaf>();
   if (unassignedCommands.size) {
     const incomingLeaves = new Set(panes.map(({ leaf }) => leaf));
     for (const [id, leaf] of unassignedCommands)
       if (incomingLeaves.has(leaf)) unassignedCommands.delete(id);
+    const commands = panes.filter(
+      ({ id, leaf }) => !nextRefs[id] && leaf.command && !oldLeaves.has(leaf),
+    );
+    for (const { id, leaf } of commands) {
+      const old = unassignedCommands.get(id);
+      if (!old || !sameLayoutTree(old, leaf)) continue;
+      retainedCommands.set(id, old);
+      unassignedCommands.delete(id);
+    }
+    for (const { id, leaf } of commands) {
+      if (retainedCommands.has(id)) continue;
+      for (const [oldId, old] of unassignedCommands) {
+        if (!sameLayoutTree(old, leaf)) continue;
+        retainedCommands.set(id, old);
+        unassignedCommands.delete(oldId);
+        break;
+      }
+    }
   }
   let index = 0;
   function visit(node: LayoutNode): LayoutNode {
     if (node.type === "leaf") {
       const id = panes[index++].id;
       const ref = nextRefs[id];
-      const retained = ref ? available.get(ref) : unassignedCommands.get(id);
+      const retained = ref ? available.get(ref) : retainedCommands.get(id);
       if (retained && sameLayoutTree(retained, node)) {
         if (ref) available.delete(ref);
         return retained;
