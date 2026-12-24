@@ -604,6 +604,7 @@ function rebaseLayoutNode(
   local: LayoutNode,
   remote: LayoutNode,
   owners?: {
+    base?: Record<string, string>;
     local: Record<string, string>;
     remote: Record<string, string>;
     merged: Record<string, string>;
@@ -646,12 +647,34 @@ function rebaseLayoutNode(
   // window shifts its predecessors, even when their frames are identical.
   // Take displaced frames from the client that supplied their occupants.
   let moved: Map<number, LayoutSplit> | undefined;
-  if ((localMode || remoteMode) && owners) {
+  let shared: Map<number, number> | undefined;
+  if (owners && (localMode || remoteMode || base.direction === "workspace")) {
+    const origins = new Map<string, number>();
+    if ((localMode || remoteMode) && owners.base) {
+      for (const [pane, ref] of Object.entries(owners.base))
+        origins.set(ref, Number.parseInt(pane, 10));
+      shared = new Map();
+    }
     moved = new Map();
     for (const [pane, ref] of Object.entries(owners.merged)) {
       const index = Number.parseInt(pane, 10);
+      // A parked window's slot can be reused without a mode change.
+      if (!shared && (!base.children[index]?.rect || pane.includes(".")))
+        continue;
       if (owners.local[pane] !== ref) moved.set(index, remote);
       else if (owners.remote[pane] !== ref) moved.set(index, local);
+      else {
+        // Both clients kept this window, possibly at a new index.
+        // Compare drags with its own former geometry. Replacing another
+        // pane in the group still leaves its dividers available to merge.
+        const origin = origins.get(ref);
+        if (
+          origin != null &&
+          base.children[origin] &&
+          (origin === index || (localMode && remoteMode))
+        )
+          shared?.set(index, origin);
+      }
     }
   }
 
@@ -665,9 +688,11 @@ function rebaseLayoutNode(
       layer?.direction ??
       (changedDirection ? local.direction : remote.direction),
     children: remote.children.map((child, i) => {
-      const before = base.children[i];
+      const origin = shared?.get(i);
+      const before = base.children[origin ?? i];
       const placed = placement?.children[i];
-      const movedFrame = moved?.get(i)?.children[i];
+      const movedFrame =
+        origin == null ? moved?.get(i)?.children[i] : undefined;
       const frame =
         placed && (layer || !sameLayoutRect(before.rect, placed.rect))
           ? placed
@@ -806,6 +831,7 @@ export function rebaseWorkspacePatch(
           workspace.layout.root,
           current.layout.root,
           localAssignments && {
+            base: base.assignments,
             local: localAssignments,
             remote: current.assignments,
             merged: workspace.assignments ?? current.assignments,
@@ -1147,7 +1173,7 @@ export class WorkspaceSessionStore {
   // A null marker keeps an evicted attachment under verification without
   // retaining its document outside the catalogue's byte and entry budgets.
   private pending = new Map<string, PendingSession | null>();
-  private readonly recentDeletes = new Map<
+  private readonly verifyOnReturn = new Map<
     string,
     WorkspaceSessionHash | null
   >();
@@ -1238,7 +1264,7 @@ export class WorkspaceSessionStore {
     }
     if (
       mirrored &&
-      workspaceSessionHashesEqual(mirrored.hash, this.recentDeletes.get(id))
+      workspaceSessionHashesEqual(mirrored.hash, this.verifyOnReturn.get(id))
     )
       return "absent";
     return mirrored ? "quarantined" : "absent";
@@ -1519,8 +1545,10 @@ export class WorkspaceSessionStore {
     handles.delete(attachment);
     if (handles.size === 0) {
       this.attachments.delete(attachment.id);
-      if (this.pending.get(attachment.id) === null)
+      if (this.pending.get(attachment.id) === null) {
         this.pending.delete(attachment.id);
+        this.rememberRemoval(attachment.id);
+      }
     }
   }
 
@@ -1752,7 +1780,7 @@ export class WorkspaceSessionStore {
           kv,
           id,
           entry,
-          pending !== undefined || this.recentDeletes.has(id),
+          pending !== undefined || this.verifyOnReturn.has(id),
         );
         if (!loaded) {
           confirmedDeletes.set(id, entry.hash);
@@ -1778,7 +1806,7 @@ export class WorkspaceSessionStore {
             ? current
             : loaded.indexed;
         next.set(id, indexed);
-        this.recentDeletes.delete(id);
+        this.verifyOnReturn.delete(id);
         if (loaded.previousHash !== undefined) {
           this.pending.set(id, { indexed, previousHash: loaded.previousHash });
         } else {
@@ -1858,14 +1886,17 @@ export class WorkspaceSessionStore {
     // value before readmission, even if the warning list was also full.
     for (const id of this.pending.keys()) {
       if (next.has(id)) continue;
-      if (this.attachments.has(id) && !confirmedDeletes.has(id))
+      if (this.attachments.has(id) && !confirmedDeletes.has(id)) {
         this.pending.set(id, null);
-      else this.pending.delete(id);
+      } else {
+        this.pending.delete(id);
+        if (!confirmedDeletes.has(id)) this.rememberRemoval(id);
+      }
     }
     // A delayed edit can reach the live mirror during any fetch above.
     // Mark that version absent before notifying the attachment of deletion.
     for (const [id, hash] of confirmedDeletes) {
-      this.rememberDelete(
+      this.rememberRemoval(
         id,
         mirror.live.get(workspaceSessionKey(id))?.hash ?? hash,
       );
@@ -1947,7 +1978,7 @@ export class WorkspaceSessionStore {
     previousHash: WorkspaceSessionHash | null,
   ): void {
     const id = indexed.record.id;
-    this.recentDeletes.delete(id);
+    this.verifyOnReturn.delete(id);
     // A CAS retry can write on top of a peer edit the watch hasn't seen.
     // Remember the version still in the mirror across consecutive writes.
     const mirrored = this.watch?.mirror.live.get(workspaceSessionKey(id));
@@ -1969,21 +2000,28 @@ export class WorkspaceSessionStore {
     this.updateReadyQuarantineError();
   }
 
-  private rememberDelete(id: string, hash?: WorkspaceSessionHash): void {
-    // An absent watch entry can still predate both CREATE and DELETE. Keep
-    // a bounded history even when neither version has reached us yet.
-    this.recentDeletes.delete(id);
-    this.recentDeletes.set(id, hash ? copyWorkspaceSessionHash(hash) : null);
-    if (this.recentDeletes.size > WORKSPACE_SESSION_MAX_CATALOG_ENTRIES) {
-      const oldest = this.recentDeletes.keys().next().value;
-      if (oldest !== undefined) this.recentDeletes.delete(oldest);
+  private rememberRemoval(
+    id: string,
+    deletedHash?: WorkspaceSessionHash,
+  ): void {
+    // A watch can predate a deletion or a write evicted without an active
+    // subscription. Verify either on return, but only report a known
+    // deleted version as absent while the watch is catching up.
+    this.verifyOnReturn.delete(id);
+    this.verifyOnReturn.set(
+      id,
+      deletedHash ? copyWorkspaceSessionHash(deletedHash) : null,
+    );
+    if (this.verifyOnReturn.size > WORKSPACE_SESSION_MAX_CATALOG_ENTRIES) {
+      const oldest = this.verifyOnReturn.keys().next().value;
+      if (oldest !== undefined) this.verifyOnReturn.delete(oldest);
     }
   }
 
   private removeLocal(id: string, hash = this.entries.get(id)?.hash): void {
     this.pending.delete(id);
     const key = workspaceSessionKey(id);
-    this.rememberDelete(id, this.watch?.mirror.live.get(key)?.hash ?? hash);
+    this.rememberRemoval(id, this.watch?.mirror.live.get(key)?.hash ?? hash);
     if (
       !this.entries.has(id) &&
       !this.invalidRecords.has(key) &&

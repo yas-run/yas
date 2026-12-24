@@ -112,27 +112,43 @@ export function identifyLayoutChildren(
   previous: readonly IdentifiedLayoutChild[],
   children: readonly LayoutChild[],
 ): IdentifiedLayoutChild[] {
+  const byNode = new Map(previous.map((entry) => [entry.child.node, entry]));
   const available = new Set(previous);
   const matches = children.map((child) => {
-    const match = previous.find((entry) => entry.child.node === child.node);
+    const match = byNode.get(child.node);
     if (match) available.delete(match);
     return match;
   });
-  return children.map((child, index) => {
-    const leaves = new Set(enumeratePanes(child.node).map((pane) => pane.leaf));
-    let match = matches[index];
-    if (!match) {
-      let overlap = 0;
-      for (const candidate of available) {
-        let shared = 0;
-        for (const leaf of leaves) if (candidate.leaves.has(leaf)) shared++;
-        if (shared > overlap) {
-          match = candidate;
-          overlap = shared;
-        }
+  const leaves = children.map(
+    (child, index) =>
+      matches[index]?.leaves ??
+      new Set(enumeratePanes(child.node).map((pane) => pane.leaf)),
+  );
+
+  // Match the strongest overlaps first. A pane extracted before its old
+  // group must not take the group's pointer capture with it.
+  if (available.size) {
+    const destinations = new Map<LayoutLeaf, number>();
+    leaves.forEach((group, index) => {
+      if (!matches[index])
+        for (const leaf of group) destinations.set(leaf, index);
+    });
+    const candidates = [...available].flatMap((owner) => {
+      const counts = new Map<number, number>();
+      for (const leaf of owner.leaves) {
+        const index = destinations.get(leaf);
+        if (index != null) counts.set(index, (counts.get(index) ?? 0) + 1);
       }
-      if (match) available.delete(match);
+      return Array.from(counts, ([index, count]) => ({ owner, count, index }));
+    });
+    candidates.sort((a, b) => b.count - a.count || a.index - b.index);
+    for (const { owner, index } of candidates) {
+      if (!matches[index] && available.delete(owner)) matches[index] = owner;
     }
-    return { key: match?.key ?? {}, child, leaves };
-  });
+  }
+  return children.map((child, index) => ({
+    key: matches[index]?.key ?? {},
+    child,
+    leaves: leaves[index],
+  }));
 }

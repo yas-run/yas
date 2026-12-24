@@ -175,22 +175,34 @@ function rebaseLayoutEdit(
   ) {
     // When two clients tile different windows, reversing the whole edit
     // would associate moved rectangles with the wrong occupants.
-    // Keep only the original mode until the assignments match. Other
-    // frames are already relative to the latest watched geometry.
+    // Keep the original mode and order until the assignments match.
+    // Carry shared windows back to their original slots so a subsequent
+    // peer drag is relative to that window's last watched position.
     if (
       rebased.assignments &&
       !sameAssignments(rebased.assignments, remote.assignments)
     ) {
+      const shared = new Map<string, number>();
+      for (const [pane, ref] of Object.entries(remote.assignments)) {
+        if (rebased.assignments[pane] === ref)
+          shared.set(ref, Number.parseInt(pane, 10));
+      }
+      const children = [...initial.root.children];
+      for (const [pane, ref] of Object.entries(original.assignments ?? {})) {
+        const at = shared.get(ref);
+        if (at == null) continue;
+        const i = Number.parseInt(pane, 10);
+        const frame = peer.root.children[at];
+        const before = initial.root.children[i];
+        if (frame && before)
+          children[i] =
+            !!frame.rect === !!before.rect
+              ? frame
+              : { ...frame, rect: before.rect };
+      }
       nextBase.layout = {
         ...rebased.layout,
-        root: {
-          ...peer.root,
-          children: peer.root.children.map((child, i) =>
-            i === initial.tiled || i === local.tiled
-              ? { ...child, rect: initial.root.children[i].rect }
-              : child,
-          ),
-        },
+        root: { ...initial.root, children },
       };
     }
   } else if (

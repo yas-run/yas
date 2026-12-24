@@ -414,6 +414,62 @@ describe("workspace semantic persistence", () => {
     },
   );
 
+  it("follows repeated moves of a frame shifted by two competing tiling changes", () => {
+    const baseline = frames(10, 30, 50);
+    const { "0": a, "1": b, "2": c } = baseline.assignments;
+    // We tile C and move B. The peer tiles B and moves A twice.
+    // Both clients now have A at index 1, originally occupied by B.
+    const local = {
+      ...frames(null, 10, 35),
+      assignments: { "0": c, "1": a, "2": b },
+    };
+    const peer = (x: number) => ({
+      ...frames(null, x, 50),
+      assignments: { "0": b, "1": a, "2": c },
+    });
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset({ patch: vi.fn() }, baseline);
+    const first = sequencer.receiveLayout(peer(15), local)!;
+    expect(first).toEqual({ ...local, layout: frames(null, 15, 35).layout });
+    expect(sequencer.receiveLayout(peer(20), first)).toEqual({
+      ...local,
+      layout: frames(null, 20, 35).layout,
+    });
+  });
+
+  it.each(["watch", "save"])(
+    "does not move the new occupant of a reused floating frame on %s",
+    (timing) => {
+      const baseline = frames(10, 30, 50);
+      const local = frames(20, 35, 50);
+      // The peer parked the second window and restored another window
+      // in its slot. Only the first of our two drags still applies.
+      const assignments = { ...baseline.assignments, "1": "pty:dev:4" };
+      const peer = { ...frames(10, 70, 50), assignments };
+      const expected = { ...frames(20, 70, 50), assignments };
+      const target = {
+        patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
+      };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      if (timing === "watch") {
+        expect(sequencer.receiveLayout(peer, local)).toEqual(expected);
+        const next = { ...frames(10, 75, 50), assignments };
+        expect(sequencer.receiveLayout(next, expected)).toEqual({
+          ...frames(20, 75, 50),
+          assignments,
+        });
+      } else {
+        sequencer.submit(target, local);
+        const [{ workspace }, base] = target.patch.mock.calls[0];
+        expect({
+          ...peer,
+          ...rebaseWorkspacePatch(base!, workspace!, peer),
+        }).toEqual(expected);
+      }
+    },
+  );
+
   it("keeps a third frame move while two clients tile different windows", () => {
     const target = { patch: vi.fn(async () => {}) };
     const sequencer = new WorkspaceSessionPatchSequencer();

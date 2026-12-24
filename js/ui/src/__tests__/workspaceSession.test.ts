@@ -503,26 +503,43 @@ describe("workspace controller", () => {
     },
   );
 
-  it("keeps a watched restore with an older timestamp than the delayed response", async () => {
-    const original = record(A, "Original", 10);
-    const store = new FakeStore([original]);
-    const { controller, dispose } = setup(store, `#session=${A}`);
-    await controller.start();
-    const update = store.update.bind(store);
-    vi.spyOn(store, "update").mockImplementationOnce(async (id, patch) => {
-      const saved = await update(id, patch);
-      store.sessions = [structuredClone(original)];
-      store.publish();
-      store.publishAttachment(id);
-      return saved;
-    });
+  it.each(["fresh", "cached", "quarantined"])(
+    "keeps a %s watched restore with an older timestamp than the delayed response",
+    async (snapshot) => {
+      const original = record(A, "Original", 10);
+      const store = new FakeStore([original]);
+      const { controller, dispose } = setup(store, `#session=${A}`);
+      await controller.start();
+      const quarantine = () => {
+        if (snapshot !== "quarantined") return;
+        store.quarantinedSessionIds = [A];
+        store.attachmentMissing.add(A);
+        store.publishAttachment(A);
+      };
+      // The attachment can return to the same snapshot, including null,
+      // after publishing both the local save and a peer's restore.
+      quarantine();
+      const update = store.update.bind(store);
+      vi.spyOn(store, "update").mockImplementationOnce(async (id, patch) => {
+        store.quarantinedSessionIds = [];
+        store.attachmentMissing.delete(A);
+        const saved = await update(id, patch);
+        store.sessions = [
+          snapshot === "cached" ? original : structuredClone(original),
+        ];
+        store.publish();
+        store.publishAttachment(id);
+        quarantine();
+        return saved;
+      });
 
-    await controller.binding()!.patch({
-      workspace: { assignments: { "0": "terminal:dev:1" } },
-    });
-    expect(controller.current()).toEqual(original);
-    dispose();
-  });
+      await controller.binding()!.patch({
+        workspace: { assignments: { "0": "terminal:dev:1" } },
+      });
+      expect(controller.current()).toEqual(original);
+      dispose();
+    },
+  );
 
   it("accepts a newer no-op patch result before the watch catches up", async () => {
     const store = new FakeStore([record(A, "Backend", 10)]);

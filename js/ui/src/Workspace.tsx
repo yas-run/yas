@@ -2184,7 +2184,7 @@ function WorkspaceScreen(props: {
           assignment,
           operation,
           true,
-          openTabs().some((tab) => tab.assignment === assignment),
+          openTabs.forDock().some((tab) => tab.assignment === assignment),
         ),
       () => closingTabs.settle(assignment, operation, false, false),
     );
@@ -2198,7 +2198,10 @@ function WorkspaceScreen(props: {
   createTrackedEffect(() => {
     let changed = false;
     const retained = localTabs().flatMap((tab) => {
-      const registered = openTabs.has(tab.connectionId, tab.key);
+      const registered = openTabs.lastKnownRegistration(
+        tab.connectionId,
+        tab.key,
+      );
       if (registered == null || registered === tab.registered) return [tab];
       changed = true;
       return registered ? [{ ...tab, registered }] : [];
@@ -2252,12 +2255,12 @@ function WorkspaceScreen(props: {
     // Registry first (mtime order — registration is a put on every open, so
     // newest-touched sorts first); the local list then appends anything the
     // registry doesn't know about, which on a kv-less host is all of it.
-    for (const tab of openTabs()) take(tab.assignment);
+    for (const tab of openTabs.forDock()) take(tab.assignment);
     for (const tab of localTabs()) take(tab.assignment);
     return out;
   });
   createEffect(
-    () => new Set(openTabs().map((tab) => tab.assignment)),
+    () => new Set(openTabs.forDock().map((tab) => tab.assignment)),
     (assignments) => {
       closingTabs.reconcile(assignments);
     },
@@ -2289,7 +2292,10 @@ function WorkspaceScreen(props: {
       }
     }
     const tabs = new Set<string>();
-    for (const tab of openTabs()) tabs.add(tab.assignment);
+    // A close removes the pane before the watch echoes the delete. Cycling
+    // through that stale entry would re-register it on every client.
+    for (const tab of openTabs())
+      if (!closingTabs.isClosing(tab.assignment)) tabs.add(tab.assignment);
     for (const tab of localTabs()) tabs.add(tab.assignment);
     // `delete` returns whether it was there, so this both keeps the old order
     // and leaves only the newcomers behind — and a tab that has closed drops
@@ -2381,6 +2387,9 @@ function WorkspaceScreen(props: {
           typeof now === "string" &&
           now !== prev &&
           isTileAssignment(now) &&
+          // A surviving sibling can take this path after the pane is
+          // parked. That move is not a switch between views of the file.
+          !prevOpenTiles.has(now) &&
           !restored.has(now) &&
           !shown.has(prev) &&
           sameTileFile(prev, now)
@@ -4196,6 +4205,8 @@ function WorkspaceScreen(props: {
     { focusRef: string | null; soloedPaneId: string | null }
   >();
 
+  let focusAfterReplay: { assignment: string; ref: string } | undefined;
+
   function changedPlacements(
     stored: WorkspaceSessionWorkspace,
     previous?: Pick<
@@ -4250,11 +4261,21 @@ function WorkspaceScreen(props: {
       const initialFocus =
         current.focusedPaneId && current.assignments[current.focusedPaneId];
       let focus = initialFocus;
+      let lastReplay: string | undefined;
       // Unwind automatic focus changes in reverse arrival order, independent
       // of how the panes are ordered in the tree.
-      for (const { ref, prior } of [...arrivals].reverse()) {
+      for (const { ref, prior, assignment } of [...arrivals].reverse()) {
         if (ref === focus) focus = prior.focusRef;
         if (placed.has(ref)) unpublishedSurfaceArrivals.delete(ref);
+        else lastReplay ??= assignment;
+      }
+      // A user may have focused a different pane since the automatic
+      // split. Replay beside the original sibling, then follow that user's
+      // selection once the new paths are known.
+      focusAfterReplay = undefined;
+      if (lastReplay && initialFocus && initialFocus !== arrivals.at(-1)?.ref) {
+        focusAfterReplay = { assignment: lastReplay, ref: initialFocus };
+        focus = arrivals[0].prior.focusRef;
       }
       if (focus && focus !== initialFocus) {
         const previousPane = panes.get(focus);
@@ -4451,6 +4472,17 @@ function WorkspaceScreen(props: {
       showAsManagedWindow(assignment);
       // The next split needs the first one's new pane paths and focus.
       if (pendingManagedWindowPlacements.has(assignment)) break;
+    }
+    if (
+      focusAfterReplay &&
+      !pendingManagedWindowPlacements.has(focusAfterReplay.assignment)
+    ) {
+      const { ref } = focusAfterReplay;
+      focusAfterReplay = undefined;
+      const pane = Object.entries(untrack(storedPaneAssignments) ?? {}).find(
+        ([, owner]) => owner === ref,
+      )?.[0];
+      if (pane) focusPaneFn?.(pane);
     }
   });
 

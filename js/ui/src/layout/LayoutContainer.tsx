@@ -691,7 +691,7 @@ export function LayoutContainer(props: {
   // pane assignments to newly created browser aliases for the same terminal.
   const durableSessionKeys = new Map<
     string,
-    { connectionId: string; ref: string }
+    { connectionId: string; ref: string; boot?: bigint | null }
   >();
 
   // Single memo that builds both the session-replacement map (closed →
@@ -701,12 +701,23 @@ export function LayoutContainer(props: {
   // iterating sessions() twice.
   const sessionMaps = createMemo(() => {
     const allSessions = sessions();
+    const boots = new Map(
+      workspaceState()
+        .connections.filter((connection) => connection.ready)
+        .map((connection) => [connection.id, connection.bootGeneration]),
+    );
     // Record every session we've ever seen so we can remap after a
     // remove-then-readd of a connection.
     for (const s of allSessions) {
       if (s.ptyId != null) {
+        // Closed aliases can outlive a reboot and a reused handle. Keep
+        // the boot on which this terminal was last known to be live.
+        const boot =
+          s.state !== "closed" ? boots.get(s.connectionId) : undefined;
+        if (boot == null && durableSessionKeys.has(s.id)) continue;
         durableSessionKeys.set(s.id, {
           connectionId: s.connectionId,
+          boot,
           ref: terminalWorkspaceRefForPtyId(s.connectionId, s.ptyId),
         });
       }
@@ -721,12 +732,18 @@ export function LayoutContainer(props: {
       }
     }
     const replacements = new Map<string, string>();
+    const closedRefs = new Set<string>();
     for (const s of allSessions) {
       if (s.state === "closed") {
-        const key = durableSessionKeys.get(s.id)?.ref;
-        const replacement = key ? liveByKey.get(key) : undefined;
+        const key = durableSessionKeys.get(s.id);
+        const replacement = key && liveByKey.get(key.ref);
         if (replacement && replacement !== s.id) {
           replacements.set(s.id, replacement);
+        } else if (
+          key?.boot != null &&
+          key.boot === boots.get(s.connectionId)
+        ) {
+          closedRefs.add(key.ref);
         }
       }
     }
@@ -743,7 +760,7 @@ export function LayoutContainer(props: {
         connectionIds.set(oldId, key.connectionId);
       }
     }
-    return { replacements, connectionIds };
+    return { replacements, connectionIds, closedRefs };
   });
 
   createTrackedEffect(() => {
@@ -1095,8 +1112,12 @@ export function LayoutContainer(props: {
       const ref = pendingRefs[id];
       if (!ref || previous.assignments[id] != null) continue;
       const parsed = parseWorkspaceRef(ref);
+      // A watch can trail both the creation and close of a terminal.
+      // Only a known close without a live replacement ends the wait.
+      const closed =
+        parsed?.kind === "terminal" && sessionMaps().closedRefs.has(ref);
       if (
-        awaitingCatalogue.has(ref) ||
+        (awaitingCatalogue.has(ref) && !closed) ||
         !parsed ||
         // Tab registration can follow even the initial workspace snapshot
         // and a completed point lookup on a ready connection.
@@ -1105,6 +1126,7 @@ export function LayoutContainer(props: {
       ) {
         retained.add(leaf);
       } else {
+        if (closed && leaf.command) retiredCommands.add(leaf);
         // Pruning keeps launchers and command leaves. A dead native ref
         // would reserve either one indefinitely and suppress its command.
         forgetPendingRef(id);

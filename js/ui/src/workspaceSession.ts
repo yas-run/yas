@@ -201,6 +201,7 @@ export function createWorkspaceSessionController(
   );
 
   let attachment: WorkspaceSessionAttachmentLike | null = null;
+  let attachmentRevision = 0;
   let unsubscribeAttachment: (() => void) | null = null;
   let unsubscribeStore: (() => void) | null = null;
   let unsubscribeDeviceStore: (() => void) | null = null;
@@ -387,6 +388,7 @@ export function createWorkspaceSessionController(
 
   const syncAttachment = (expected: WorkspaceSessionAttachmentLike) => {
     if (attachment !== expected) return;
+    attachmentRevision++;
     const value = expected.getSnapshot();
     if (value) {
       setCurrent(value);
@@ -411,16 +413,17 @@ export function createWorkspaceSessionController(
 
   // The attachment publishes writes before their promises settle. A peer can
   // even restore an older document in that interval, so its timestamp alone
-  // cannot order the responses. Use the result only if the watch stayed put.
+  // cannot order the responses. Count notifications because the attachment
+  // can return to the same snapshot, including null during quarantine.
   const runMutation = async (mutate: () => Promise<StoredWorkspaceSession>) => {
     const selected = attachment;
-    const before = selected?.getSnapshot();
+    const before = attachmentRevision;
     const updated = await mutate();
     syncStore();
     if (
       attachment !== selected ||
       selected?.id !== updated.id ||
-      selected.getSnapshot() !== before
+      attachmentRevision !== before
     )
       return;
     setCurrent((previous) =>

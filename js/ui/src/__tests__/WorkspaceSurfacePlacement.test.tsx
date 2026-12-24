@@ -819,3 +819,25 @@ it("keeps parked previews mounted during peer resizes and swaps", async () => {
   expect(windowIds("[data-yas-preview-assignment]")).toEqual([11n]);
   expect(preview()).toBe(parked);
 });
+
+it.each([9n, 11n])(
+  "preserves local focus on surface %s while reapplying arrivals after a peer swap",
+  async (focus) => {
+    const { arrive, swap } = await mountSurfacePair();
+    arrive(11n);
+    flush();
+    arrive(13n);
+    flush();
+    expect(windowIds("[data-yas-pane-focused]")).toEqual([13n]);
+    handlePrefixKey(new KeyboardEvent("keydown", { key: "b", ctrlKey: true }));
+    handlePrefixKey(
+      new KeyboardEvent("keydown", { key: focus === 9n ? "4" : "2" }),
+    );
+    flush();
+    expect(windowIds("[data-yas-pane-focused]")).toEqual([focus]);
+    swap();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(windowIds("[data-yas-pane-focused]")).toEqual([focus]);
+    expect(windowIds("[data-yas-pane-id]")).toEqual([9n, 7n, 11n, 13n]);
+  },
+);

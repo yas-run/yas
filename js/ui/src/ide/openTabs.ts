@@ -51,11 +51,29 @@ interface ConnectionInfo {
  *  `ready` flips false and re-running on reconnect is the effect's job. */
 const MAX_REOPEN_ATTEMPTS = 5;
 
+function readTabs(
+  connectionId: ConnectionId,
+  mirror: WorkspaceSessionKvMirror,
+) {
+  const tabs: OpenTab[] = [];
+  const keys = new Set<string>();
+  for (const [key, entry] of mirror.live) {
+    if (!key.startsWith(TAB_PREFIX)) continue;
+    // A metadata-only entry still confirms the tab is registered.
+    keys.add(key);
+    if (!entry.value) continue;
+    const assignment = withConn(textDecoder.decode(entry.value), connectionId);
+    if (assignment) tabs.push({ assignment, mtimeNs: entry.mtimeNs });
+  }
+  return { tabs, keys };
+}
+
 interface Watch {
   generation?: number;
+  snapshot?: ReturnType<typeof readTabs>;
+  current: boolean;
   retry?: ReturnType<typeof setTimeout>;
   handle: WorkspaceSessionKvWatch | null;
-  mirror: WorkspaceSessionKvMirror;
 }
 
 export function createOpenTabs(
@@ -71,16 +89,22 @@ export function createOpenTabs(
   function open(id: string, generation?: number, attempts = 0) {
     const watch: Watch = {
       generation,
+      snapshot: watches.get(id)?.snapshot,
+      current: false,
       handle: null,
-      mirror: { live: new Map(), snapshotDone: false },
     };
     watches.set(id, watch);
     let closed = false;
     const active = () => !closed && watches.get(id) === watch;
     const update = (mirror: WorkspaceSessionKvMirror) => {
       if (!active()) return;
-      watch.mirror = mirror;
-      if (mirror.snapshotDone) attempts = 0;
+      watch.current = mirror.snapshotDone;
+      if (mirror.snapshotDone) {
+        attempts = 0;
+        // Capture the last complete state here. The native mirror is mutated
+        // in place and may reset after a deletion before Solid renders.
+        watch.snapshot = readTabs(id as ConnectionId, mirror);
+      }
       bump();
     };
     // A point lookup can miss a newly assigned tab. Retry failed opens
@@ -90,13 +114,13 @@ export function createOpenTabs(
       if (!active()) return;
       closed = true;
       watch.handle = null;
-      watch.mirror = { live: new Map(), snapshotDone: false };
+      watch.current = false;
       if (++attempts <= MAX_REOPEN_ATTEMPTS) {
         watch.retry = setTimeout(
           () => open(id, generation, attempts),
           250 * attempts,
         );
-      }
+      } else watch.snapshot = undefined;
       bump();
     };
     void workspace
@@ -145,35 +169,32 @@ export function createOpenTabs(
     for (const [id, watch] of watches) close(id, watch);
   });
 
+  const byRecency = (a: OpenTab, b: OpenTab) =>
+    a.mtimeNs === b.mtimeNs ? 0 : a.mtimeNs > b.mtimeNs ? -1 : 1;
   const tabs = createMemo<OpenTab[]>(() => {
     version();
-    const tabs: OpenTab[] = [];
-    for (const [connectionId, watch] of watches) {
-      for (const [key, entry] of watch.mirror.live) {
-        if (!key.startsWith(TAB_PREFIX)) continue;
-        // Tab values are a handful of bytes, so they always arrive inline;
-        // a metadata-only entry would mean someone else wrote the key.
-        if (!entry.value) continue;
-        const assignment = withConn(
-          textDecoder.decode(entry.value),
-          connectionId as ConnectionId,
-        );
-        if (assignment) tabs.push({ assignment, mtimeNs: entry.mtimeNs });
-      }
-    }
-    tabs.sort((a, b) =>
-      a.mtimeNs === b.mtimeNs ? 0 : a.mtimeNs > b.mtimeNs ? -1 : 1,
-    );
-    return tabs;
+    return [...watches.values()]
+      .flatMap((watch) => (watch.current ? (watch.snapshot?.tabs ?? []) : []))
+      .sort(byRecency);
   });
 
   return Object.assign(tabs, {
-    /** A reset or a dropped watch temporarily empties the native mirror.
-     * Only a complete snapshot can confirm that a tab was closed. */
-    has(connectionId: string, key: string): boolean | undefined {
+    // Peer-only previews have no local fallback. Keep their place in the
+    // dock while a watch recovers, without resolving panes from stale tabs.
+    forDock: createMemo(() => {
+      const live = tabs();
+      const retained = [...watches.values()].flatMap((watch) =>
+        watch.current ? [] : (watch.snapshot?.tabs ?? []),
+      );
+      return retained.length ? live.concat(retained).sort(byRecency) : live;
+    }),
+    /** Only the last complete snapshot can confirm that a tab was closed. */
+    lastKnownRegistration(
+      connectionId: string,
+      key: string,
+    ): boolean | undefined {
       version();
-      const mirror = watches.get(connectionId)?.mirror;
-      return mirror?.snapshotDone ? mirror.live.has(key) : undefined;
+      return watches.get(connectionId)?.snapshot?.keys.has(key);
     },
   });
 }

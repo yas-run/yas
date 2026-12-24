@@ -516,6 +516,22 @@ it("bounds tab watch retries across connection updates and cancels them on detac
   expect(attempts).toHaveBeenCalledTimes(7);
 });
 
+function dropBesideFirstPane(assignment: string, side: "left" | "right") {
+  const pane = document.querySelector<HTMLElement>('[data-yas-pane-id="0"]')!;
+  pane.getBoundingClientRect = () => new DOMRect(0, 0, 500, 300);
+  const event = new MouseEvent("drop", {
+    bubbles: true,
+    clientX: side === "left" ? 1 : 499,
+    clientY: 150,
+  });
+  Object.defineProperty(event, "dataTransfer", {
+    value: {
+      getData: (type: string) => (type === TILE_DND_MIME ? assignment : ""),
+    },
+  });
+  pane.dispatchEvent(event);
+}
+
 it("registers and parks a local editor while another tab is loading", async () => {
   const put = vi.spyOn(state.workspace, "kvPut");
   const pending = tabId("editor:/src/pending.ts");
@@ -534,20 +550,7 @@ it("registers and parks a local editor while another tab is loading", async () =
   });
   flush();
   put.mockClear();
-  const pane = document.querySelector<HTMLElement>('[data-yas-pane-id="0"]')!;
-  pane.getBoundingClientRect = () => new DOMRect(0, 0, 500, 300);
-  const event = new MouseEvent("drop", {
-    bubbles: true,
-    clientX: 1,
-    clientY: 150,
-  });
-  Object.defineProperty(event, "dataTransfer", {
-    value: {
-      getData: (type: string) =>
-        type === TILE_DND_MIME ? "editor:dev:/src/example.ts" : "",
-    },
-  });
-  pane.dispatchEvent(event);
+  dropBesideFirstPane("editor:dev:/src/example.ts", "left");
   await vi.advanceTimersByTimeAsync(50);
   expect(
     document.querySelector("[data-yas-pane-focused] [data-editor]"),
@@ -743,6 +746,7 @@ it.each([
   "layout first",
   "registry first",
   "during reconnect",
+  "reset after deletion",
   "before first tab snapshot",
   "during point read",
 ])("drops a peer-closed editor from the dock (%s)", async (order) => {
@@ -801,6 +805,11 @@ it.each([
     }
     patch.mockClear();
     closePane();
+  } else if (order === "reset after deletion") {
+    closePane();
+    live.clear();
+    update({ snapshotDone: true, live });
+    update({ snapshotDone: false, live });
   } else if (order !== "registry first") {
     closePane();
     // A watch reset or dropped connection alone does not close a tab.
@@ -1010,4 +1019,110 @@ it("keeps a parked web pane alive until its registry resolves after a watched re
     expect(document.querySelector("iframe")).toBe(original);
     expect(original!.contentWindow).toBe(win);
   }
+});
+
+function tabSnapshot(bare: string) {
+  const value = new TextEncoder().encode(bare);
+  return new Map([
+    [
+      `tabs/${tabId(bare)}`,
+      { value, size: value.length, hash: new Uint8Array(32), mtimeNs: 1n },
+    ],
+  ]);
+}
+
+it.each(["reset", "retry", "local close"])(
+  "preserves a peer's web preview through watch recovery until closed (%s)",
+  async (event) => {
+    const watch = vi.spyOn(state.workspace, "watchKv");
+    await mountWatchedPane(terminalWorkspaceRef("dev", 1n));
+    const tabs = () =>
+      watch.mock.calls.filter(([, prefix]) => prefix === "tabs/").at(-1)![2]!;
+    const bare = "web:localhost:8080";
+    const live = tabSnapshot(bare);
+    tabs().onUpdate!({ snapshotDone: true, live });
+    flush();
+    const original = document.querySelector("iframe");
+    expect(original).toBeTruthy();
+    if (event !== "retry") {
+      tabs().onUpdate!({ snapshotDone: false, live: new Map() });
+    } else {
+      tabs().onClosed!(new Error("watch closed"));
+    }
+    await vi.advanceTimersByTimeAsync(300);
+    expect(document.querySelector("iframe")).toBe(original);
+    if (event === "local close") {
+      const card = document.querySelector(
+        '[data-yas-preview-assignment^="web:"]',
+      )!;
+      for (const type of ["touchstart", "touchmove", "touchend"]) {
+        const clientX = type === "touchstart" ? 0 : 200;
+        const changedTouches = [{ clientX, clientY: 0 }];
+        card.dispatchEvent(
+          Object.assign(new Event(type, { bubbles: true }), {
+            changedTouches,
+            touches: type === "touchend" ? [] : changedTouches,
+          }),
+        );
+      }
+      await vi.advanceTimersByTimeAsync(100);
+      expect(document.querySelector("iframe")).toBeNull();
+    } else {
+      tabs().onUpdate!({ snapshotDone: true, live });
+      flush();
+      expect(document.querySelector("iframe")).toBe(original);
+    }
+    tabs().onUpdate!({ snapshotDone: true, live: new Map() });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(document.querySelector("iframe")).toBeNull();
+  },
+);
+
+it("keeps a parked editor registered when its neighboring preview moves into its slot", async () => {
+  const remove = vi.spyOn(state.workspace, "kvDelete");
+  const editor = tabWorkspaceRef("dev", tabId("editor:/src/example.ts"));
+  await mountWatchedPane(editor);
+  dropBesideFirstPane("preview:dev:/src/example.ts", "right");
+  await vi.advanceTimersByTimeAsync(50);
+  expect(
+    document.querySelectorAll("[data-yas-pane-id] [data-editor]"),
+  ).toHaveLength(2);
+  key("b", true);
+  key("1");
+  key("b", true);
+  key("q");
+  await vi.advanceTimersByTimeAsync(50);
+  expect(
+    document.querySelectorAll("[data-yas-pane-id] [data-editor]"),
+  ).toHaveLength(1);
+  expect(remove).not.toHaveBeenCalled();
+  expect(
+    document.querySelector(
+      '[data-yas-preview-assignment="editor:dev:/src/example.ts"]',
+    ),
+  ).toBeTruthy();
+});
+
+it("does not reopen a just-closed tab when cycling before the watch echoes the delete", async () => {
+  const watch = vi.spyOn(state.workspace, "watchKv");
+  const remove = vi.spyOn(state.workspace, "kvDelete");
+  const bare = "editor:/src/example.ts";
+  const editor = tabWorkspaceRef("dev", tabId(bare));
+  await mountWatchedPane(editor);
+  const live = tabSnapshot(bare);
+  const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+  tabs.onUpdate!({ snapshotDone: true, live });
+  flush();
+  key("b", true);
+  key("x");
+  await vi.advanceTimersByTimeAsync(50);
+  expect(remove).toHaveBeenCalledOnce();
+  expect(document.querySelector("[data-yas-pane-id] [data-editor]")).toBeNull();
+  key("b", true);
+  key("[");
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector("[data-yas-pane-id] [data-editor]")).toBeNull();
+  expect(
+    document.querySelector("[data-yas-pane-id] [data-terminal]"),
+  ).toBeTruthy();
 });

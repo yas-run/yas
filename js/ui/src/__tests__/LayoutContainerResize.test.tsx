@@ -200,7 +200,7 @@ it.each(["axis", "neighbor", "other sibling"])(
       (element) => element.style.cursor === "col-resize",
     )[1];
     Object.defineProperty(handle.parentElement!.parentElement!, "clientWidth", {
-      value: 900,
+      get: () => (changed() ? 600 : 900),
     });
     handle.setPointerCapture = vi.fn();
     const pointer = (type: string, clientX: number) =>
@@ -212,5 +212,12 @@ it.each(["axis", "neighbor", "other sibling"])(
     document.dispatchEvent(pointer("pointerup", 630));
     flush();
     expect(change).toHaveBeenCalledTimes(edit === "other sibling" ? 1 : 0);
+    if (edit === "other sibling") {
+      // The enclosing split also shrank during the drag. A 30px move
+      // now transfers 5% of its width between the surviving siblings.
+      const root = change.mock.calls[0][0].root as LayoutSplit;
+      expect(root.children[0].weight).toBeCloseTo(1.1);
+      expect(root.children[1].weight).toBeCloseTo(0.9);
+    }
   },
 );

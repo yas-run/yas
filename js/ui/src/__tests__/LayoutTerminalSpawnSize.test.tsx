@@ -20,7 +20,9 @@ const snapshot = vi.hoisted(() => ({
     state: string;
     ptyId: bigint;
   }>,
-  connections: [{ id: "dev", status: "connected", ready: true }],
+  connections: [
+    { id: "dev", status: "connected", ready: true, bootGeneration: 1n },
+  ],
   focusedSessionId: null as string | null,
 }));
 
@@ -43,6 +45,7 @@ let dispose: (() => void) | undefined;
 
 beforeEach(() => {
   snapshot.sessions.splice(0);
+  snapshot.connections[0].bootGeneration = 1n;
   snapshot.focusedSessionId = null;
   vi.stubGlobal(
     "ResizeObserver",
@@ -396,7 +399,7 @@ it("keeps focus on a terminal placed by a peer when its command pane collapses",
   ).toBe(true);
 });
 
-it("does not relaunch a command if a peer closes its terminal before the layout arrives", async () => {
+function addWatchedTerminal() {
   const [state, setState] = createSignal("running");
   snapshot.sessions.push({
     id: "new",
@@ -406,6 +409,11 @@ it("does not relaunch a command if a peer closes its terminal before the layout 
     },
     ptyId: 2n,
   });
+  return setState;
+}
+
+it("does not relaunch a command if a peer closes its terminal before the layout arrives", async () => {
+  const setState = addWatchedTerminal();
   const mounted = mountLayout(false);
   await Promise.resolve();
   mounted.restore(
@@ -418,6 +426,56 @@ it("does not relaunch a command if a peer closes its terminal before the layout 
   flush();
   expect(mounted.create).not.toHaveBeenCalled();
   expect(mounted.layout().root).toEqual({ type: "leaf" });
+});
+
+it("drops a terminal already closed before its watched command pane arrives", async () => {
+  const setState = addWatchedTerminal();
+  const mounted = mountLayout(true);
+  await Promise.resolve();
+  setState("closed");
+  flush();
+  const live = terminalWorkspaceRef("dev", 1n);
+  const closed = terminalWorkspaceRef("dev", 2n);
+  // A placement and a resize can both trail the terminal catalogue.
+  for (const weight of [1, 2]) {
+    mounted.restore(
+      { "0": live, "1": closed },
+      {
+        name: "Command",
+        root: {
+          type: "split",
+          direction: "horizontal",
+          children: [
+            { node: { type: "leaf" }, weight: 1 },
+            { node: { type: "leaf", command: "top" }, weight },
+          ],
+        },
+      },
+    );
+    expect(mounted.create).not.toHaveBeenCalled();
+    expect(mounted.refs()).toEqual({ "0": live });
+    expect(mounted.assignments()).toEqual({ "0": "old" });
+    expect(mounted.layout().root).toEqual({ type: "leaf" });
+  }
+});
+
+it("keeps a watched terminal reservation when an earlier boot closed the same handle", async () => {
+  const setState = addWatchedTerminal();
+  const mounted = mountLayout(false);
+  await Promise.resolve();
+  snapshot.connections[0].bootGeneration = 2n;
+  setState("closed");
+  flush();
+  const refs = { "0": terminalWorkspaceRef("dev", 2n) };
+  mounted.restore(refs, {
+    name: "Command",
+    root: { type: "leaf", command: "top" },
+  });
+  expect(mounted.refs()).toEqual(refs);
+  expect(mounted.create).not.toHaveBeenCalled();
+  setState("running");
+  flush();
+  expect(mounted.assignments()).toEqual({ "0": "new" });
 });
 
 it.each(["resize", "collapse", "reorder"])(

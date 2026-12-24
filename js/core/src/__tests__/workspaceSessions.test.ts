@@ -886,9 +886,14 @@ describe("WorkspaceSessionStore", () => {
     expect(attachment.getSnapshot()).toEqual(repaired);
   });
 
-  it.each(["create", "update"])(
-    "keeps a subscription when a pending %s falls outside the byte budget before its watch arrives",
-    async (operation) => {
+  it.each([
+    { operation: "create", detach: "never" },
+    { operation: "update", detach: "never" },
+    { operation: "update", detach: "before" },
+    { operation: "update", detach: "after" },
+  ])(
+    "verifies a pending $operation after byte-budget eviction (detach $detach)",
+    async ({ operation, detach }) => {
       const backend = new FakeKvBackend();
       const size = (WORKSPACE_SESSION_MAX_RETAINED_BYTES / 16 - 4_096) / 4;
       for (let i = 1; i < 16; i++) {
@@ -914,6 +919,8 @@ describe("WorkspaceSessionStore", () => {
               workspace: { assignments: { "0": "terminal:dev:1" } },
             });
 
+      if (detach === "before") attachment.detach();
+
       // An older catalogue fills the budget, then repeats before it catches
       // up with the write. Drop the snapshot but keep the subscription.
       const extra = createDefaultStoredWorkspaceSession({ id: id(16) });
@@ -929,9 +936,11 @@ describe("WorkspaceSessionStore", () => {
         watch.options.onUpdate?.(watch.mirror);
         await settle();
         expect(attachment.getSnapshot()).toBeNull();
-        expect(attachment.detached).toBe(false);
+        expect(attachment.detached).toBe(detach === "before");
         expect(store.getPresence(created.id)).toBe("quarantined");
       }
+
+      if (detach === "after") attachment.detach();
 
       // The budget recovers while the watch still omits the create or
       // carries the old inline layout. Verify the record before readmission.
@@ -939,12 +948,14 @@ describe("WorkspaceSessionStore", () => {
       watch.options.onUpdate?.(watch.mirror);
       await settle();
       expect(store.getPresence(created.id)).toBe("available");
-      expect(attachment.getSnapshot()).toEqual(latest);
+      expect(store.get(created.id)).toEqual(latest);
+      if (detach === "never") expect(attachment.getSnapshot()).toEqual(latest);
 
       backend.watches.add(watch);
       backend.finishSnapshot();
       await settle();
-      expect(attachment.getSnapshot()).toEqual(latest);
+      expect(store.get(created.id)).toEqual(latest);
+      if (detach === "never") expect(attachment.getSnapshot()).toEqual(latest);
     },
   );
 
@@ -1524,6 +1535,31 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
+  it("merges independent frame drags when both clients tile the same window", async () => {
+    const backend = new FakeKvBackend();
+    const store = new WorkspaceSessionStore(backend.client());
+    await store.start();
+    const initial = workspace(frames(10, 30, 50));
+    const [a, b, c] = [1, 2, 3].map((n) => `terminal:dev:${n}`);
+    initial.assignments = { "0": a, "1": b, "2": c };
+    const created = await store.create({ id: id(1), workspace: initial });
+    // Both clients tile C. Moving A and B one slot to the right is
+    // implicit in that operation. Only their subsequent drags differ.
+    const assignments = { "0": c, "1": a, "2": b };
+    await store.update(created.id, {
+      workspace: { layout: frames(null, 15, 30), assignments },
+    });
+    const updated = await store.update(
+      created.id,
+      { workspace: { layout: frames(null, 10, 35), assignments } },
+      initial,
+    );
+    expect(updated.workspace).toMatchObject({
+      layout: frames(null, 15, 35),
+      assignments,
+    });
+  });
+
   function split(direction: "horizontal" | "tabs" | "vertical", weight = 1) {
     return {
       name: "Working",
@@ -1543,9 +1579,11 @@ describe("WorkspaceSessionStore", () => {
     { source: "peer", action: "float" },
     { source: "local", action: "tile" },
     { source: "peer", action: "tile" },
+    { source: "local", action: "tile", replace: true },
+    { source: "peer", action: "tile", replace: true },
   ])(
-    "keeps a nested divider drag when the $source client switches a window to $action",
-    async ({ source, action }) => {
+    "keeps a nested divider drag when switching a window between modes (%j)",
+    async ({ source, action, replace }) => {
       const backend = new FakeKvBackend();
       const store = new WorkspaceSessionStore(backend.client());
       await store.start();
@@ -1567,17 +1605,25 @@ describe("WorkspaceSessionStore", () => {
         "1": "terminal:dev:3",
       };
       const created = await store.create({ id: id(1), workspace: initial });
-      const switched = nested(true, 1);
-      const resized = nested(false, 1.5);
+      // Replacing one pane in the group keeps the same divider.
+      const assignments = { ...initial.assignments, "0.1": "terminal:dev:4" };
+      const switched = {
+        layout: nested(true, 1),
+        ...(replace ? { assignments } : {}),
+      };
+      const resized = { layout: nested(false, 1.5) };
       await store.update(created.id, {
-        workspace: { layout: source === "peer" ? switched : resized },
+        workspace: source === "peer" ? switched : resized,
       });
       const updated = await store.update(
         created.id,
-        { workspace: { layout: source === "local" ? switched : resized } },
+        { workspace: source === "local" ? switched : resized },
         initial,
       );
       expect(updated.workspace.layout).toEqual(nested(true, 1.5));
+      expect(updated.workspace.assignments).toEqual(
+        replace ? assignments : initial.assignments,
+      );
     },
   );
 

@@ -1,6 +1,9 @@
 import { enumeratePanes, type LayoutNode } from "@yas-run/core/layout";
 import { describe, expect, it } from "vitest";
-import { retainAssignedLeaves } from "../layout/childIdentity";
+import {
+  identifyLayoutChildren,
+  retainAssignedLeaves,
+} from "../layout/childIdentity";
 
 function split(...nodes: LayoutNode[]): LayoutNode {
   return {
@@ -71,4 +74,23 @@ describe("retainAssignedLeaves", () => {
       expect(panes[1].leaf).not.toBe(original);
     }
   });
+});
+
+it("keeps a floating group's drag on its remaining panes when a peer extracts a sibling", () => {
+  const frame = (node: LayoutNode, x: number) => ({
+    node,
+    weight: 1,
+    rect: { x, y: 10, width: 40, height: 50 },
+  });
+  const a = { type: "leaf" as const };
+  const b = { ...a };
+  const c = { ...a };
+  const before = identifyLayoutChildren([], [frame(split(a, b, c), 50)]);
+  const after = identifyLayoutChildren(before, [
+    frame(c, 5),
+    frame(split(a, b), 50),
+  ]);
+
+  expect(after[0].key).not.toBe(before[0].key);
+  expect(after[1].key).toBe(before[0].key);
 });

@@ -15,7 +15,7 @@ interface FakeWatch {
   prefix: string;
   live: Live;
   closed: boolean;
-  push: () => void;
+  push: (snapshotDone?: boolean) => void;
 }
 
 /** A workspace whose watchKv hands back a mirror the test can mutate. */
@@ -25,19 +25,25 @@ function fakeWorkspace() {
     watchKv(
       connectionId: string,
       prefix: string,
-      options: { onUpdate?: (m: { live: Live }) => void },
+      options: {
+        onUpdate?: (m: { live: Live; snapshotDone: boolean }) => void;
+      },
     ) {
       const live: Live = new Map();
+      const mirror = { live, snapshotDone: false };
       const watch: FakeWatch = {
         prefix,
         live,
         closed: false,
-        push: () => options.onUpdate?.({ live }),
+        push: (snapshotDone = true) => {
+          mirror.snapshotDone = snapshotDone;
+          options.onUpdate?.(mirror);
+        },
       };
       watches.set(connectionId, watch);
       return Promise.resolve({
         kvId: 1,
-        mirror: { live },
+        mirror,
         close: () => {
           watch.closed = true;
         },
@@ -82,6 +88,7 @@ describe("createOpenTabs", () => {
       .get("hub")!
       .live.set("tabs/bbbb2222", entry("editor:/src/b.rs", 30n));
     watches.get("box")!.push();
+    watches.get("hub")!.push();
     await settle();
 
     // Sorted newest-registered first, and each bare value re-tagged with the
@@ -93,6 +100,47 @@ describe("createOpenTabs", () => {
     expect(watches.get("box")!.prefix).toBe("tabs/");
     dispose();
   });
+
+  it.each([false, true])(
+    "keeps only the recovering host's last complete tabs (deletion before reset: %s)",
+    async (deleteFirst) => {
+      const { workspace, watches } = fakeWorkspace();
+      const { tabs, dispose } = createRoot((dispose) => ({
+        tabs: createOpenTabs(workspace as never, () => [
+          conn("box"),
+          conn("hub"),
+        ]),
+        dispose,
+      }));
+      await settle();
+      const a = watches.get("box")!;
+      const b = watches.get("hub")!;
+      const key = "tabs/aaaa1111";
+      for (const watch of [a, b]) {
+        watch.live.set(key, entry("editor:/src/a.rs", 10n));
+        watch.push();
+      }
+      await settle();
+      expect(tabs.forDock()).toHaveLength(2);
+      // The registry can publish a final delta and reset in one turn.
+      a.live.delete(key);
+      if (deleteFirst) a.push();
+      a.push(false);
+      b.live.delete(key);
+      b.push();
+      await settle();
+      expect(tabs.lastKnownRegistration("box", key)).toBe(!deleteFirst);
+      expect(tabs.lastKnownRegistration("hub", key)).toBe(false);
+      expect(tabs()).toEqual([]);
+      expect(tabs.forDock().map((t) => t.assignment)).toEqual(
+        deleteFirst ? [] : ["editor:box:/src/a.rs"],
+      );
+      a.push();
+      await settle();
+      expect(tabs.forDock()).toEqual([]);
+      dispose();
+    },
+  );
 
   it("ignores connections that are not ready or lack kv", async () => {
     const { workspace, watches } = fakeWorkspace();
