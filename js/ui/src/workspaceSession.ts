@@ -441,54 +441,56 @@ export function createWorkspaceSessionController(
     );
   };
 
-  const patchSession = async (
-    id: string,
+  // Cleanup can drain writes after a switch, even after reattaching the
+  // same ID. Only the binding that owns Retry can replace or clear it.
+  const runRetriableMutation = async (
+    owner: WorkspaceSessionAttachmentLike,
+    mutate: () => Promise<StoredWorkspaceSession>,
+    retry: () => Promise<void>,
+  ) => {
+    if (owner === attachment) setActionError(null);
+    try {
+      await runMutation(mutate);
+      if (owner === attachment) failedAction = null;
+    } catch (cause) {
+      if (owner === attachment) {
+        setActionError(message(cause));
+        failedAction = retry;
+      }
+      throw cause;
+    }
+  };
+
+  const patchSession = (
+    owner: WorkspaceSessionAttachmentLike,
     value: WorkspaceSessionPatch,
     base?: WorkspaceSessionPatchBase,
     retry?: () => Promise<void>,
-  ) => {
-    const owner = attachment;
-    setActionError(null);
-    try {
-      await runMutation(() => options.store.update(id, value, base));
-      failedAction = null;
-    } catch (cause) {
-      setActionError(message(cause));
+  ): Promise<void> =>
+    runRetriableMutation(
+      owner,
+      () => options.store.update(owner.id, value, base),
       // The live queue may undo or rebase a failed edit before Retry.
-      failedAction =
-        retry && owner === attachment
-          ? retry
-          : () => patchSession(id, value, base);
-      throw cause;
-    }
-  };
-
-  const applyRemoteActiveFor = async (
-    id: string,
-    name: string,
-    active: boolean,
-  ) => {
-    if (name === "local") return;
-    setActionError(null);
-    try {
-      await runMutation(() => options.store.setRemoteActive(id, name, active));
-      failedAction = null;
-    } catch (cause) {
-      setActionError(message(cause));
-      failedAction = () => enqueueRemoteActiveFor(id, name, active);
-      throw cause;
-    }
-  };
+      retry ?? (() => patchSession(owner, value, base)),
+    );
 
   const enqueueRemoteActiveFor = (
-    id: string,
+    owner: WorkspaceSessionAttachmentLike,
     name: string,
     active: boolean,
   ): Promise<void> => {
+    if (name === "local") return Promise.resolve();
+    const id = owner.id;
     const previous = remoteMutationTails.get(id) ?? Promise.resolve();
     const mutation = previous
       .catch(() => {})
-      .then(() => applyRemoteActiveFor(id, name, active));
+      .then(() =>
+        runRetriableMutation(
+          owner,
+          () => options.store.setRemoteActive(id, name, active),
+          () => enqueueRemoteActiveFor(owner, name, active),
+        ),
+      );
     // Keep the per-workspace queue usable after a failed durable mutation. The
     // returned promise still rejects so the caller and manager see the error.
     remoteMutationTails.set(
@@ -574,8 +576,9 @@ export function createWorkspaceSessionController(
 
       unsubscribeAttachment?.();
       attachment?.detach();
-      attachment = next;
-      unsubscribeAttachment = next.subscribe(() => syncAttachment(next!));
+      const owner = next;
+      attachment = owner;
+      unsubscribeAttachment = owner.subscribe(() => syncAttachment(owner));
       // Assert the new binding's hydration barrier only after swapping the
       // attachment identity. The old binding can no longer clear this gate.
       setRestoring(true);
@@ -590,18 +593,13 @@ export function createWorkspaceSessionController(
           // new workspace was selected. Never let it read or patch the new one.
           return lastValue;
         },
-        restoring: () => attachment === next && restoring(),
+        restoring: () => attachment === owner && restoring(),
         patch: (patchValue, base, retry) =>
-          patchSession(
-            id,
-            patchValue,
-            base,
-            attachment === next ? retry : undefined,
-          ),
+          patchSession(owner, patchValue, base, retry),
         setRemoteActive: (name, active) =>
-          enqueueRemoteActiveFor(id, name, active),
+          enqueueRemoteActiveFor(owner, name, active),
         finishRestoring: () => {
-          if (attachment === next) setRestoring(false);
+          if (attachment === owner) setRestoring(false);
         },
       });
       failedAction = null;
@@ -1014,7 +1012,7 @@ export function createWorkspaceSessionController(
     async setRemoteActive(name, active) {
       const expected = attachment;
       if (!expected) return;
-      await enqueueRemoteActiveFor(expected.id, name, active);
+      await enqueueRemoteActiveFor(expected, name, active);
     },
     openManager() {
       setManagerOpen(true);

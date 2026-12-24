@@ -503,6 +503,55 @@ describe("workspace controller", () => {
     dispose();
   });
 
+  it.each(["saved", "deleted", "reattached", "cleanup", "remote"])(
+    "keeps the active retry when an old attachment drains (%s)",
+    async (outcome) => {
+      const store = new FakeStore([record(A, "One", 20), record(B, "Two", 10)]);
+      const { controller, dispose } = setup(
+        store,
+        `#session=${A}`,
+        new FakeDeviceStore(new FakeDeviceBackend(device([A, B]))),
+      );
+      await controller.start();
+      const old = controller.binding()!;
+      const delayed = deferred();
+      let pending: Promise<void> | undefined;
+      if (outcome === "remote") {
+        store.remoteMutationDelays.push(delayed.promise);
+        pending = old.setRemoteActive("lab", true);
+      } else if (outcome === "saved" || outcome === "reattached") {
+        const update = store.update.bind(store);
+        vi.spyOn(store, "update").mockImplementationOnce(async (id, patch) => {
+          await delayed.promise;
+          return update(id, patch);
+        });
+        pending = old.patch({ name: "Old" });
+      }
+
+      if (outcome === "deleted") await controller.delete(A);
+      else await controller.select(B);
+      if (outcome === "reattached") await controller.select(A);
+
+      const retry = vi.fn(async () => {});
+      store.updateFailure = new Error("active save failed");
+      await expect(
+        controller.binding()!.patch({ name: "Current" }, undefined, retry),
+      ).rejects.toThrow("active save failed");
+
+      delayed.resolve();
+      // Cleanup can submit one last edit after the binding was detached.
+      pending ??= old.patch({ name: "Cleanup" });
+      if (outcome === "deleted")
+        await expect(pending).rejects.toThrow("Workspace not found");
+      else await pending;
+      expect(controller.error()).toBe("active save failed");
+      await controller.retry();
+      expect(retry).toHaveBeenCalledOnce();
+      controller.dispose();
+      dispose();
+    },
+  );
+
   it.each(["patch", "rename", "remote"])(
     "keeps a newer watched layout when a %s response arrives late",
     async (operation) => {
