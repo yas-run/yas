@@ -686,19 +686,27 @@ it.each([
   expect(patch).not.toHaveBeenCalled();
 });
 
-it.each([true, false])(
-  "does not replace a peer's first editor with an auto-filled terminal (layout present %s)",
-  async (withLayout) => {
+it.each(["together", "layout first", "assignment only"])(
+  "does not replace a peer's first editor with an auto-filled terminal (%s)",
+  async (order) => {
     const { current, publish, patch } = mountPane(null);
     flush();
     expect(
       document.querySelector("[data-yas-pane-id] [data-terminal]"),
     ).toBeTruthy();
+    const layout = { name: "Single", root: { type: "leaf" as const } };
+    if (order === "layout first") {
+      publish({
+        ...current(),
+        workspace: { ...current().workspace, layout },
+      });
+      flush();
+    }
     publish({
       ...current(),
       workspace: {
         ...current().workspace,
-        layout: withLayout ? { name: "Single", root: { type: "leaf" } } : null,
+        layout: order === "assignment only" ? null : layout,
         assignments: {
           "0": tabWorkspaceRef("dev", tabId("editor:/src/example.ts")),
         },

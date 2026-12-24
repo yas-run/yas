@@ -154,7 +154,10 @@ export interface WorkspaceSessionPatch {
  * layout guard, but can still merge parked windows by stable reference. */
 export type WorkspaceSessionPatchBase = Partial<
   Pick<WorkspaceSessionWorkspace, "layout" | "assignments" | "parkedPlacements">
->;
+> & {
+  /** Initial occupant still pending after the launcher itself was saved. */
+  autoFill?: string;
+};
 
 export interface CreateStoredWorkspaceSessionOptions {
   id: string;
@@ -710,24 +713,21 @@ export function rebaseWorkspacePatch(
   // On first attach the UI materializes an unconfigured workspace as one
   // plain leaf. That initialization must not tile a peer's first floating
   // window, which has the very same pane path ("0").
-  if (
+  const initializing =
     base.layout === null &&
     workspace.layout &&
-    sameLayoutTree(workspace.layout.root, { type: "leaf" })
-  ) {
-    if (current.layout) delete workspace.layout;
-    // The launcher can also auto-fill pane 0 with a running terminal.
-    // Keep an already chosen occupant or a peer's explicit park when
-    // both browsers initialize the same empty record.
-    const first = workspace.assignments?.["0"];
-    if (
-      first &&
-      base.assignments &&
-      Object.keys(base.assignments).length === 0 &&
-      (current.assignments["0"] || current.parkedPlacements?.[first])
-    )
-      delete workspace.assignments;
-  }
+    sameLayoutTree(workspace.layout.root, { type: "leaf" });
+  if (initializing && current.layout) delete workspace.layout;
+  // The launcher and the first assignment can arrive separately.
+  const first = workspace.assignments?.["0"];
+  if (
+    first &&
+    (initializing || base.autoFill === first) &&
+    base.assignments &&
+    Object.keys(base.assignments).length === 0 &&
+    (current.assignments["0"] || current.parkedPlacements?.[first])
+  )
+    delete workspace.assignments;
   if (
     base.layout &&
     workspace.layout &&
@@ -1284,6 +1284,8 @@ export class WorkspaceSessionStore {
     assertSessionId(id);
     const patch = parseWorkspaceSessionPatch(patchValue);
     const original: WorkspaceSessionPatchBase = {};
+    if (base?.autoFill && base.autoFill === patch.workspace?.assignments?.["0"])
+      original.autoFill = base.autoFill;
     if (base?.layout !== undefined) original.layout = layout(base.layout);
     if (base?.assignments) original.assignments = assignments(base.assignments);
     if (base?.parkedPlacements)

@@ -140,7 +140,8 @@ preserves its content and local focus. Reordering an unfocused tab or stack
 group keeps the same child visible, even before the group first receives
 focus. When two browsers initialize an empty workspace, a terminal chosen
 automatically by one browser cannot replace a pane the other has filled
-or reopen a terminal it has parked.
+or reopen a terminal it has parked. This holds even when the launcher and
+its first assignment arrive in separate watch updates.
 
 The browser updates its saved baseline when changes arrive and keeps any
 pending local edits. When a split or collapse changes pane paths, the browser
@@ -161,9 +162,10 @@ assignment edits against the same starting assignments. A conflicting move
 or swap keeps the local edit across all affected panes so each view has one
 owner. The browser tracks which panes were edited locally, including while
 an edit waits for the save timer or an earlier write. This keeps a temporary
-peer swap from expanding the set of panes being edited. Parked placements
-merge by resource reference, so restoring one window keeps the saved frame
-of a window parked by a peer.
+peer swap from expanding the set of panes being edited. If a save fails,
+the next write still includes only the original edits and any later local
+changes. Parked placements merge by resource reference, so restoring one
+window keeps the saved frame of a window parked by a peer.
 
 The store reuses cached documents when the watch reports the same content
 hash and size. It checks an unexpected or missing watch entry against the server

@@ -1211,35 +1211,43 @@ describe("WorkspaceSessionStore", () => {
     expect(store.get(created.id)).toEqual(peer);
   });
 
-  it("keeps a peer's first assignment when retrying launcher initialization", async () => {
-    const backend = new FakeKvBackend();
-    const local = new WorkspaceSessionStore(backend.client());
-    const peer = new WorkspaceSessionStore(backend.client());
-    await Promise.all([local.start(), peer.start()]);
-    const created = await local.create({ id: id(1) });
-    const layout = { name: "Single", root: { type: "leaf" as const } };
-    const assignments = { "0": "tab:dev:editor" };
-    backend.beforeCasPut = async () => {
-      await peer.update(created.id, { workspace: { layout, assignments } });
-    };
-    const updated = await local.update(
-      created.id,
-      {
-        workspace: {
-          layout,
-          assignments: { "0": "terminal:dev:1" },
-          panels: { debugOpen: true },
+  it.each([true, false])(
+    "keeps a peer's first assignment when retrying launcher initialization (layout already saved %s)",
+    async (saved) => {
+      const backend = new FakeKvBackend();
+      const local = new WorkspaceSessionStore(backend.client());
+      const peer = new WorkspaceSessionStore(backend.client());
+      await Promise.all([local.start(), peer.start()]);
+      const layout = { name: "Single", root: { type: "leaf" as const } };
+      const created = await local.create({
+        id: id(1),
+        workspace: workspace(saved ? layout : null),
+      });
+      const assignments = { "0": "tab:dev:editor" };
+      backend.beforeCasPut = async () => {
+        await peer.update(created.id, { workspace: { layout, assignments } });
+      };
+      const updated = await local.update(
+        created.id,
+        {
+          workspace: {
+            ...(saved ? {} : { layout }),
+            assignments: { "0": "terminal:dev:1" },
+            panels: { debugOpen: true },
+          },
         },
-      },
-      { layout: null, assignments: {} },
-    );
-    expect(backend.conflicts).toBe(1);
-    expect(updated.workspace).toMatchObject({
-      layout,
-      assignments,
-      panels: { debugOpen: true },
-    });
-  });
+        saved
+          ? { layout, assignments: {}, autoFill: "terminal:dev:1" }
+          : { layout: null, assignments: {} },
+      );
+      expect(backend.conflicts).toBe(1);
+      expect(updated.workspace).toMatchObject({
+        layout,
+        assignments,
+        panels: { debugOpen: true },
+      });
+    },
+  );
 
   it("does not apply a stale resize to a peer's new pane paths on CAS retry", async () => {
     const backend = new FakeKvBackend();

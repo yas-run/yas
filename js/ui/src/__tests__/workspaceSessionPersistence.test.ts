@@ -129,6 +129,31 @@ describe("workspace semantic persistence", () => {
     expect(workspaceSessionPatch(stored, current)).toBeNull();
   });
 
+  it.each(["terminal:dev:1", "tab:dev:editor"])(
+    "guards only the original auto-fill when saving %s after the peer publishes the launcher",
+    (ref) => {
+      const target = { patch: vi.fn(async () => {}) };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      const baseline = { ...state(), assignments: {} };
+      const layout = { name: "Single", root: { type: "leaf" as const } };
+      const launcher = { ...baseline, layout };
+      const autoFill = "terminal:dev:1";
+      sequencer.reset(target, baseline);
+      expect(
+        sequencer.receiveLayout(launcher, {
+          ...launcher,
+          assignments: { "0": autoFill },
+        }),
+      ).toBeNull();
+      const assignments = { "0": ref };
+      sequencer.submit(target, { ...launcher, assignments });
+      expect(target.patch).toHaveBeenCalledExactlyOnceWith(
+        { workspace: { assignments } },
+        { layout, assignments: {}, ...(ref === autoFill ? { autoFill } : {}) },
+      );
+    },
+  );
+
   it("rebases a queued panel edit on a peer layout included in a write response", async () => {
     const baseline = state();
     const first = state();
@@ -543,6 +568,102 @@ describe("workspace semantic persistence", () => {
     await gate.promise;
     sequencer.submit(target, saved);
     expect(target.patch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["before", "during"])(
+    "keeps a peer swap %s a failed write out of the next edit",
+    async (timing) => {
+      const baseline = row(1, 1, 1);
+      const local = {
+        ...baseline,
+        assignments: { ...baseline.assignments, "0": "pty:dev:3" },
+      };
+      const swapped = {
+        ...baseline,
+        assignments: { "0": "pty:dev:2", "1": "pty:dev:1" },
+      };
+      const gate = deferred();
+      const target = { patch: vi.fn(() => gate.promise) };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      if (timing === "before")
+        expect(sequencer.receiveLayout(swapped, local)).toBeNull();
+      sequencer.submit(target, local);
+      if (timing === "during")
+        expect(sequencer.receiveLayout(swapped, local)).toBeNull();
+      gate.reject(new Error("offline"));
+      await expect(gate.promise).rejects.toThrow("offline");
+      expect(target.patch).toHaveBeenCalledTimes(1);
+
+      // Only pane 0 changed locally. The peer can still replace pane 1.
+      const peer = {
+        ...baseline,
+        assignments: { "0": "pty:dev:1", "1": "pty:dev:4" },
+      };
+      expect(sequencer.receiveLayout(peer, local)?.assignments).toEqual({
+        "0": "pty:dev:3",
+        "1": "pty:dev:4",
+      });
+    },
+  );
+
+  it("retries only the original divider drag when a later panel edit is queued", async () => {
+    const baseline = row(1, 1, 1, 1);
+    const local = row(1.5, 0.5, 1, 1);
+    const gate = deferred();
+    const target = {
+      patch: vi.fn(async () => {}).mockReturnValueOnce(gate.promise),
+    };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+    sequencer.submit(target, local);
+    expect(sequencer.receiveLayout(row(1, 0.75, 1.25, 1), local)).toBeNull();
+    sequencer.submit(target, {
+      ...local,
+      panels: { ...local.panels, debugOpen: true },
+    });
+    gate.reject(new Error("conflict"));
+    await expect(gate.promise).rejects.toThrow("conflict");
+    expect(target.patch).toHaveBeenNthCalledWith(
+      2,
+      { workspace: { layout: local.layout, panels: { debugOpen: true } } },
+      { layout: baseline.layout },
+    );
+  });
+
+  it("recovers both assignment edits when a peer swaps panes during a failed write", async () => {
+    const baseline = {
+      ...row(1, 1, 1, 1),
+      assignments: { "0": "a", "1": "b", "2": "c", "3": "d" },
+    };
+    const first = {
+      ...baseline,
+      assignments: { ...baseline.assignments, "0": "x" },
+    };
+    const second = {
+      ...first,
+      assignments: { ...first.assignments, "2": "y" },
+    };
+    const gate = deferred();
+    const target = {
+      patch: vi.fn(async () => {}).mockReturnValueOnce(gate.promise),
+    };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+    sequencer.submit(target, first);
+    sequencer.submit(target, second);
+    const swapped = {
+      ...baseline,
+      assignments: { "0": "b", "1": "a", "2": "d", "3": "c" },
+    };
+    expect(sequencer.receiveLayout(swapped, second)).toBeNull();
+    gate.reject(new Error("conflict"));
+    await expect(gate.promise).rejects.toThrow("conflict");
+    expect(target.patch).toHaveBeenNthCalledWith(
+      2,
+      { workspace: { assignments: second.assignments } },
+      { layout: baseline.layout, assignments: baseline.assignments },
+    );
   });
 
   it("adopts a later peer assignment after the local echo but before the write resolves", async () => {

@@ -70,6 +70,7 @@ function prepareLayoutPatch(
   {
     layout: resizeBase,
     assignments: assignmentBase,
+    autoFill,
   }: WorkspaceSessionPatchBase = {},
 ): WorkspaceSessionPatchBase {
   const base: WorkspaceSessionPatchBase = {};
@@ -88,6 +89,8 @@ function prepareLayoutPatch(
         ? resizeBase
         : committed.layout;
     if (edit.assignments) {
+      if (autoFill && edit.assignments["0"] === autoFill && !("layout" in edit))
+        base.autoFill = autoFill;
       base.assignments =
         assignmentBase && !sameAssignments(assignmentBase, edit.assignments)
           ? assignmentBase
@@ -137,8 +140,33 @@ function rebaseLayout(
 } {
   const edits = layoutPatch(base, local);
   const original = prepareLayoutPatch(base, local, edits, displaced);
+  const next = rebaseLayoutEdit(original, edits, remote);
+  // Only install changed layout fields. Keep local focus, panels and the
+  // identities of mounted leaves when a watch merely echoes our own write.
+  const incoming = layoutPatch(local, { ...remote, ...next.rebased });
+  return {
+    workspace: Object.keys(incoming).length ? { ...local, ...incoming } : local,
+    displaced: next.displaced,
+  };
+}
+
+function rebaseLayoutEdit(
+  original: WorkspaceSessionPatchBase,
+  edits: LayoutPatch,
+  remote: WorkspaceSessionWorkspace,
+) {
   const rebased = rebaseWorkspacePatch(original, edits, remote);
   const nextBase: WorkspaceSessionPatchBase = {};
+  // A peer can publish the launcher before choosing its occupant. Keep
+  // the original empty-workspace guard for this auto-fill only, through
+  // further watch updates and a possible CAS retry.
+  if (
+    (original.autoFill ||
+      (original.layout === null && edits.layout && !rebased.layout)) &&
+    remote.layout &&
+    !remote.assignments["0"]
+  )
+    nextBase.autoFill = rebased.assignments?.["0"];
   if (
     original.layout &&
     edits.layout &&
@@ -169,12 +197,12 @@ function rebaseLayout(
       remote.assignments,
       rebased.assignments,
     );
-  // Only install changed layout fields. Keep local focus, panels and the
-  // identities of mounted leaves when a watch merely echoes our own write.
-  const incoming = layoutPatch(local, { ...remote, ...rebased });
   return {
-    workspace: Object.keys(incoming).length ? { ...local, ...incoming } : local,
-    displaced: nextBase.layout || nextBase.assignments ? nextBase : undefined,
+    rebased,
+    displaced:
+      nextBase.layout || nextBase.assignments || nextBase.autoFill
+        ? nextBase
+        : undefined,
   };
 }
 
@@ -341,6 +369,8 @@ export class WorkspaceSessionPatchSequencer {
     if (this.unsentBase && base) {
       // Forget local changes undone before submission.
       const edit = layoutPatch(base, workspace);
+      if (this.unsentBase.autoFill !== edit.assignments?.["0"])
+        delete this.unsentBase.autoFill;
       if (!edit.assignments) delete this.unsentBase.assignments;
       if (!edit.layout) delete this.unsentBase.layout;
     }
@@ -391,7 +421,10 @@ export class WorkspaceSessionPatchSequencer {
     const base = prepareLayoutPatch(committed, desired, edit, this.queuedBase);
     this.queuedBase = undefined;
     if (this.unsentBase) {
-      if (edit.assignments) delete this.unsentBase.assignments;
+      if (edit.assignments) {
+        delete this.unsentBase.assignments;
+        delete this.unsentBase.autoFill;
+      }
       if ("layout" in edit) delete this.unsentBase.layout;
     }
     const pending = { expected: desired, intent: { base, edit } };
@@ -409,6 +442,23 @@ export class WorkspaceSessionPatchSequencer {
       () => {
         if (this.disposed || generation !== this.generation) return;
         this.inFlight = null;
+        if (pending.intent && this.committed) {
+          // The failed edit is pending again. Recover the panes and dividers
+          // it displaced, including conflicts that arrived during the write.
+          const { displaced } = rebaseLayoutEdit(base, edit, this.committed);
+          const before = { ...this.committed, ...displaced };
+          // Later edits used the expected success as their starting point.
+          // Carry their own displacements back across the failed edit too.
+          const recover = (later?: WorkspaceSessionPatchBase) =>
+            later
+              ? {
+                  ...displaced,
+                  ...rebaseWorkspacePatch(pending.expected, later, before),
+                }
+              : displaced;
+          this.queuedBase = recover(this.queuedBase);
+          this.unsentBase = recover(this.unsentBase);
+        }
         // Avoid an unbounded retry loop for one failed snapshot. If the UI
         // changed while it was pending, however, send one coalesced latest
         // patch from the still-authoritative successful baseline.
