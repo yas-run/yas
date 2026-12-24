@@ -799,7 +799,7 @@ export function LayoutContainer(props: {
     const stored = props.storedSoloedPaneId;
     return stored && ids.length > 1 && ids.includes(stored) ? stored : null;
   }
-  const [focusedPaneId, setFocusedPaneId] = createSignal<string | null>(
+  const [focusedPaneId, setFocus] = createSignal<string | null>(
     untrack(() => {
       const solo = restoredSoloedPaneId();
       if (solo) return solo;
@@ -816,7 +816,22 @@ export function LayoutContainer(props: {
     }),
   );
   let layoutElement!: HTMLDivElement;
-  const [recentPaneIds, setRecentPaneIds] = createSignal<string[]>([]);
+  const initialFocus = untrack(focusedPaneId);
+  const [recentPaneIds, setRecentPaneIds] = createSignal<string[]>(
+    initialFocus ? [initialFocus] : [],
+  );
+  // A peer can replace the selected tab without changing its path. Refresh
+  // its position in the remapped history even if the focus signal is equal.
+  function setFocusedPaneId(paneId: string | null) {
+    setFocus(paneId);
+    if (!paneId) return;
+    setRecentPaneIds((ids) =>
+      ids[0] === paneId
+        ? ids
+        : [paneId, ...ids.filter((candidate) => candidate !== paneId)],
+    );
+  }
+
   /** Sway-style layout intent, consumed by the next populated open. */
   const [nextSplitDirection, setNextSplitDirection] =
     createSignal<TiledLayout | null>(null);
@@ -874,14 +889,6 @@ export function LayoutContainer(props: {
         ? previous
         : Object.fromEntries(retained);
     });
-  });
-
-  createEffect(focusedPaneId, (paneId) => {
-    if (!paneId) return;
-    setRecentPaneIds((ids) => [
-      paneId,
-      ...ids.filter((candidate) => candidate !== paneId),
-    ]);
   });
 
   // Both keyboard navigation and floating stacking order are local. When
@@ -1751,8 +1758,10 @@ export function LayoutContainer(props: {
       return;
     }
 
-    if (!closeContent && removed) {
-      const ref = pendingRefs[paneId] ?? placementRef(removed);
+    // A watcher can reserve a pane before the live alias is available.
+    // Parking it must preserve the frame and prevent automatic placement.
+    const ref = pendingRefs[paneId] ?? (removed && placementRef(removed));
+    if (!closeContent && ref) {
       const placement = panePlacement(currentRoot, paneId);
       const viewport = layoutElement?.getBoundingClientRect();
       if (
@@ -1763,25 +1772,28 @@ export function LayoutContainer(props: {
         const { left, top, width, height } = viewport;
         placement.viewport = { left, top, width, height };
       }
-      if (ref)
-        setParkedPlacements((previous) =>
-          Object.fromEntries(
-            [
-              ...Object.entries(previous).filter(([key]) => key !== ref),
-              [ref, placement],
-            ].slice(-LAYOUT_MAX_PANES),
-          ),
-        );
+      setParkedPlacements((previous) =>
+        Object.fromEntries(
+          [
+            ...Object.entries(previous).filter(([key]) => key !== ref),
+            [ref, placement],
+          ].slice(-LAYOUT_MAX_PANES),
+        ),
+      );
     }
 
     // Clear a floating frame before closing its resource. The compactor removes
     // the empty leaf while preserving the surviving child objects, avoiding a
     // transient reassignment during synchronous catalogue/focus updates.
-    if (paneIsFloating(currentRoot, paneId)) {
+    // Command leaves are deliberately retained by the compactor. Remove
+    // them explicitly so a parked command cannot launch again on a peer.
+    const command = currentPanes.find(({ id }) => id === paneId)?.leaf.command;
+    if (paneIsFloating(currentRoot, paneId) && !command) {
       const retained = currentPanes.filter(
         (pane) =>
           pane.id !== paneId &&
           (previous.assignments[pane.id] != null ||
+            !!pane.leaf.command ||
             pendingRefs[pane.id] != null ||
             pendingTerminalLeaves.has(pane.leaf)),
       );
@@ -1830,6 +1842,7 @@ export function LayoutContainer(props: {
         ...state,
         assignments: { ...state.assignments, [paneId]: null },
       }));
+      if (command) updateRoot({ type: "leaf" });
       setFocusedPaneId(paneId);
       return;
     }
@@ -2650,7 +2663,7 @@ export function LayoutContainer(props: {
       if (focused && ids.includes(focused)) return focused;
       return (
         recentPaneIds().find((id) => ids.includes(id)) ??
-        ids.find((id) => layoutState().assignments[id] != null) ??
+        ids.find(paneOccupied) ??
         ids[0]
       );
     },

@@ -1,4 +1,4 @@
-import { PALETTES } from "@yas-run/core";
+import { PALETTES, type WorkspacePanePlacements } from "@yas-run/core";
 import type { WorkspaceLayout } from "@yas-run/core/layout";
 import { flush, createSignal } from "solid-js";
 import { render } from "@solidjs/web";
@@ -111,6 +111,7 @@ function mountLayout(
   let park!: (paneId: string) => void;
   let assignments: Readonly<Record<string, string | null>> = {};
   let refs: Readonly<Record<string, string>> = {};
+  let parked: WorkspacePanePlacements = {};
   dispose = render(
     () => (
       <LayoutContainer
@@ -132,6 +133,9 @@ function mountLayout(
         }}
         onUnresolvedAssignmentsChange={(next) => {
           refs = next;
+        }}
+        onParkedPlacementsChange={(next) => {
+          parked = next;
         }}
         onReserveTerminalPane={(fn) => {
           reserve = fn;
@@ -162,6 +166,7 @@ function mountLayout(
     },
     assignments: () => assignments,
     refs: () => refs,
+    parked: () => parked,
     applyPreset(next: WorkspaceLayout) {
       setLayout(next);
       flush();
@@ -522,3 +527,127 @@ it.each(["CREATE", "watch"])(
     });
   },
 );
+
+it("keeps a watched floating frame when parking before catalogue arrival", async () => {
+  const mounted = mountLayout(false);
+  await Promise.resolve();
+  const ref = surfaceWorkspaceRef("dev", 2n);
+  const rect = { x: 10, y: 10, width: 40, height: 50 };
+  mounted.restore(
+    { "0": ref },
+    {
+      name: "Floating",
+      root: {
+        type: "split",
+        direction: "workspace",
+        children: [{ node: { type: "leaf" }, weight: 1, rect }],
+      },
+    },
+  );
+  mounted.park("0");
+  flush();
+  expect(mounted.parked()).toEqual({ [ref]: { mode: "floating", rect } });
+  mounted.arrive(2n);
+  expect(mounted.assignments()).toEqual({ "0": null });
+});
+
+it.each(["tiled", "floating"] as const)(
+  "removes a watched %s command without relaunching it when parked",
+  async (mode) => {
+    const mounted = mountLayout(true);
+    await Promise.resolve();
+    const ref = terminalWorkspaceRef("dev", 1n);
+    const command = { type: "leaf" as const, command: "top" };
+    const rect = { x: 10, y: 10, width: 40, height: 50 };
+    if (mode === "tiled") {
+      mounted.restore({ "0": ref }, { name: "Command", root: command });
+    } else {
+      mounted.arrive(2n);
+      mounted.restore(
+        { "0": ref, "1": surfaceWorkspaceRef("dev", 2n) },
+        {
+          name: "Floating",
+          root: {
+            type: "split",
+            direction: "workspace",
+            children: [
+              { node: command, weight: 1, rect },
+              { node: { type: "leaf" }, weight: 1 },
+            ],
+          },
+        },
+      );
+    }
+    expect(mounted.assignments()["0"]).toBe("old");
+    expect(mounted.create).not.toHaveBeenCalled();
+    mounted.park("0");
+    flush();
+    expect(mounted.parked()).toEqual({
+      [ref]: mode === "tiled" ? { mode } : { mode, rect },
+    });
+    expect(mounted.assignments()).toEqual({
+      "0": mode === "tiled" ? null : surfaceAssignment("dev", 2n),
+    });
+    expect(mounted.create).not.toHaveBeenCalled();
+  },
+);
+
+function mountWatchedTabs() {
+  const mounted = mountLayout(false);
+  mounted.arrive(1n);
+  mounted.arrive(3n);
+  const refs = {
+    "0": surfaceWorkspaceRef("dev", 1n),
+    "1.0": surfaceWorkspaceRef("dev", 2n),
+    "1.1": surfaceWorkspaceRef("dev", 3n),
+  };
+  mounted.restore(refs, {
+    name: "Floating tabs",
+    root: {
+      type: "split",
+      direction: "workspace",
+      children: [
+        { node: { type: "leaf" }, weight: 1 },
+        {
+          node: {
+            type: "split",
+            direction: "tabs",
+            children: [
+              { node: { type: "leaf" }, weight: 1 },
+              { node: { type: "leaf" }, weight: 1 },
+            ],
+          },
+          rect: { x: 10, y: 10, width: 40, height: 50 },
+          weight: 1,
+        },
+      ],
+    },
+  });
+  return { mounted, refs };
+}
+
+it("focuses a floating group's visible reserved tab before its surface arrives", () => {
+  const { mounted } = mountWatchedTabs();
+  const selected = document.querySelector('[data-yas-pane-id="1.0"]')!;
+  expect(selected.closest('[style*="display: none"]')).toBeNull();
+  const frame = selected.closest("[data-yas-floating-frame-index]")!;
+  frame.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  flush();
+  expect(selected.hasAttribute("data-yas-pane-focused")).toBe(true);
+  mounted.arrive(2n);
+  expect(selected.closest('[style*="display: none"]')).toBeNull();
+});
+
+it("remembers a peer replacement at the focused path when focus leaves the group", () => {
+  const { mounted, refs } = mountWatchedTabs();
+  mounted.arrive(2n);
+  mounted.arrive(4n);
+  mounted.open(surfaceAssignment("dev", 3n), "0");
+  flush();
+  mounted.restore({ ...refs, "1.1": surfaceWorkspaceRef("dev", 4n) });
+  const selected = document.querySelector('[data-yas-pane-id="1.1"]')!;
+  expect(selected.hasAttribute("data-yas-pane-focused")).toBe(true);
+  mounted.open(surfaceAssignment("dev", 1n), "0");
+  flush();
+  expect(selected.closest('[style*="display: none"]')).toBeNull();
+});
