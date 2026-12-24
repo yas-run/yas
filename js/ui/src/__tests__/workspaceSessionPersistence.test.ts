@@ -572,6 +572,63 @@ describe("workspace semantic persistence", () => {
     },
   });
 
+  it.each(["watch", "save"])(
+    "keeps command settings with the winning panes after overlapping swaps on %s",
+    (timing) => {
+      const configured = (pane: number, left = 1) => {
+        const workspace = row(left, 2 - left, 1, 1);
+        const root = workspace.layout!.root;
+        if (root.type !== "split") throw new Error("expected a row");
+        root.children[pane].node = {
+          type: "leaf",
+          command: "top",
+          fontSize: 18,
+        };
+        return workspace;
+      };
+      const baseline = {
+        ...configured(0),
+        assignments: { "0": "a", "1": "b", "2": "c", "3": "d" },
+      };
+      // Swapping two plain terminals only changes assignments. A peer
+      // swaps a command into one of those panes and resizes the row.
+      const local = {
+        ...baseline,
+        assignments: { ...baseline.assignments, "1": "c", "2": "b" },
+      };
+      const peer = {
+        ...configured(1, 1.25),
+        assignments: { ...baseline.assignments, "0": "b", "1": "a" },
+      };
+      const target = {
+        patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
+      };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      const expected = { ...local, layout: configured(0, 1.25).layout };
+      if (timing === "save") {
+        sequencer.submit(target, local);
+        const [{ workspace }, base] = target.patch.mock.calls[0];
+        expect({
+          ...peer,
+          ...rebaseWorkspacePatch(base!, workspace!, peer),
+        }).toEqual(expected);
+        return;
+      }
+      expect(sequencer.receiveLayout(peer, local)).toEqual(expected);
+      // The peer changes the swap to A/D. Our pending B/C swap no
+      // longer conflicts and must leave the command in its new pane.
+      const moved = {
+        ...configured(3, 1.25),
+        assignments: { ...baseline.assignments, "0": "d", "3": "a" },
+      };
+      expect(sequencer.receiveLayout(moved, expected)).toEqual({
+        ...moved,
+        assignments: { ...local.assignments, "0": "d", "3": "a" },
+      });
+    },
+  );
+
   it("releases a divider the peer has matched while another stays pending", () => {
     const sequencer = new WorkspaceSessionPatchSequencer();
     sequencer.reset({ patch: vi.fn() }, row(1, 1, 1, 1));

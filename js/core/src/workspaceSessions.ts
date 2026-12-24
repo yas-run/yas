@@ -11,7 +11,7 @@ import {
   type LayoutSplit,
   type WorkspaceLayout,
 } from "./layout/model.js";
-import { samePanePaths } from "./layout/tree.js";
+import { enumeratePanes, samePanePaths } from "./layout/tree.js";
 import type {
   WorkspaceSessionHash,
   WorkspaceSessionKv,
@@ -765,6 +765,51 @@ function rebaseWorkspaceAssignments(
   return merged;
 }
 
+/** A swap of identical leaves changes only assignments. If it displaces
+ * a command from a competing swap, take the winning pane's settings too,
+ * without touching independently edited splits or frames. */
+function rebasePaneSettings(
+  local: WorkspaceSessionWorkspacePatch,
+  remote: WorkspaceSessionWorkspace,
+  merged: WorkspaceSessionWorkspacePatch,
+): void {
+  const localRefs = local.assignments;
+  const mergedRefs = merged.assignments;
+  if (
+    !localRefs ||
+    !mergedRefs ||
+    !local.layout ||
+    !remote.layout ||
+    sameLayoutTree(local.layout.root, remote.layout.root) ||
+    !samePanePaths(local.layout, remote.layout)
+  )
+    return;
+
+  // Traversal order agrees even when one side wraps pane "0" in a frame.
+  const ours = enumeratePanes(local.layout.root);
+  const theirs = enumeratePanes(remote.layout.root);
+  let index = 0;
+  const visit = (node: LayoutNode): LayoutNode => {
+    if (node.type === "leaf") {
+      const { id, leaf } = ours[index];
+      const other = theirs[index++].leaf;
+      if (localRefs[id] === remote.assignments[id]) return node;
+      const winner = mergedRefs[id] === localRefs[id] ? leaf : other;
+      return sameLayoutTree(node, winner) ? node : winner;
+    }
+    const children = node.children.map((child) => {
+      const next = visit(child.node);
+      return next === child.node ? child : { ...child, node: next };
+    });
+    return children.every((child, i) => child === node.children[i])
+      ? node
+      : { ...node, children };
+  };
+  const layout = merged.layout ?? remote.layout;
+  const root = visit(layout.root);
+  if (root !== layout.root) merged.layout = { ...layout, root };
+}
+
 /** A restore consumes only its own slot. Keep other clients' additions and
  * removals, with the same oldest-first eviction policy as the window manager. */
 function rebaseWorkspacePlacements(
@@ -858,6 +903,8 @@ export function rebaseWorkspacePatch(
       delete workspace.layout;
     }
   }
+  if (base.assignments && workspace.assignments)
+    rebasePaneSettings({ layout: base.layout, ...edit }, current, workspace);
   if (base.parkedPlacements && workspace.parkedPlacements) {
     workspace.parkedPlacements = rebaseWorkspacePlacements(
       base.parkedPlacements,
