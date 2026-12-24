@@ -1422,3 +1422,79 @@ it.each(["point read", "local reopen"])(
     expect(document.querySelector(selector)).toBeTruthy();
   },
 );
+
+it("keeps a closed web preview out of a late workspace assignment until the registry catches up", async () => {
+  const watch = vi.spyOn(state.workspace, "watchKv");
+  const bare = "web:localhost:8080";
+  const ref = tabWorkspaceRef("dev", tabId(bare));
+  const { current, publish } = await mountWatchedPane(
+    terminalWorkspaceRef("dev", 1n),
+  );
+  const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+  const live = tabSnapshot(bare);
+  tabs.onUpdate!({ snapshotDone: true, revision: 1n, live });
+  flush();
+  expect(document.querySelector("iframe")).toBeTruthy();
+  closeWebPreview();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector("iframe")).toBeNull();
+
+  const lookup = vi.spyOn(state.workspace, "kvFetch").mockResolvedValue(null);
+  // A workspace edit from before the close can arrive ahead of the delete
+  // delta. The tab watch still has the old registration.
+  publish({
+    ...current(),
+    workspace: { ...current().workspace, ...editorSplit(ref) },
+  });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector("iframe")).toBeNull();
+  expect(lookup).not.toHaveBeenCalledWith("dev", `tabs/${tabId(bare)}`);
+  tabs.onUpdate!({ snapshotDone: true, revision: 2n, live: new Map() });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector("iframe")).toBeNull();
+
+  // Reopening the tab from a peer should still fill its reserved pane.
+  tabs.onUpdate!({ snapshotDone: true, revision: 3n, live });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(
+    document.querySelector('[data-yas-web-pane-host="pane:1"]'),
+  ).toBeTruthy();
+});
+
+it("keeps a parked web preview mounted after all registry watch retries fail", async () => {
+  const watch = vi.spyOn(state.workspace, "watchKv");
+  await mountWatchedPane(terminalWorkspaceRef("dev", 1n));
+  const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+  const live = tabSnapshot("web:localhost:8080");
+  tabs.onUpdate!({ snapshotDone: true, revision: 1n, live });
+  flush();
+  const original = document.querySelector("iframe");
+  expect(original).toBeTruthy();
+  watch.mockRejectedValue(new Error("watch unavailable"));
+  tabs.onClosed!(new Error("watch closed"));
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(document.querySelector("iframe")).toBe(original);
+});
+
+it("retries an unresolved tab when its connection is replaced at the same generation", async () => {
+  const bare = "editor:/src/example.ts";
+  const id = tabId(bare);
+  const replacement = { ...state.workspace.getConnection() };
+  const read = vi.spyOn(state.workspace, "kvFetch").mockResolvedValue(null);
+  const tabReads = () =>
+    read.mock.calls.filter(([, key]) => key === `tabs/${id}`);
+  await mountWatchedPane(tabWorkspaceRef("dev", id));
+  expect(tabReads()).toHaveLength(1);
+  expect(document.querySelector("[data-editor]")).toBeNull();
+
+  // Removing and re-adding a remote in the same turn can reuse both its
+  // name and generation. A miss on the old host says nothing about the new one.
+  vi.spyOn(state.workspace, "getConnection").mockReturnValue(replacement);
+  read.mockResolvedValue({ value: new TextEncoder().encode(bare) });
+  state.publish();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(tabReads()).toHaveLength(2);
+  expect(
+    document.querySelector("[data-yas-pane-id] [data-editor]"),
+  ).toBeTruthy();
+});

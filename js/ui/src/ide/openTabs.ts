@@ -130,7 +130,9 @@ export function createOpenTabs(
           () => open(id, generation, attempts),
           250 * attempts,
         );
-      } else snapshots.delete(id);
+      }
+      // Exhausting retries says nothing about which tabs were closed.
+      // Keep the dock snapshot until the host leaves or its watch recovers.
       bump();
     };
     void workspace

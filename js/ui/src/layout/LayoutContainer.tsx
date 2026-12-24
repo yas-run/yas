@@ -232,6 +232,8 @@ export function LayoutContainer(props: {
   liveSurfaceKeys?: readonly string[];
   /** Tab records mirrored independently of the workspace layout watch. */
   openTabs?: readonly OpenTab[];
+  /** Locally closed tabs awaiting confirmation from the registry watch. */
+  closingTabRefs?: ReadonlySet<string>;
   /** Additional session IDs to keep visible (e.g. side panel thumbnails). */
   extraVisibleSessions?: readonly SessionId[];
   manageVisibility?: boolean;
@@ -561,6 +563,7 @@ export function LayoutContainer(props: {
   // One point read per unresolved tab and connection generation. A pane
   // move keeps the read, while a watch hit or a close retires it immediately.
   interface TabLookup {
+    connection: ReturnType<typeof workspace.getConnection>;
     generation: number;
     assignment?: string | null;
   }
@@ -613,6 +616,9 @@ export function LayoutContainer(props: {
         }
         continue;
       }
+      // A late workspace update can reserve a tab we just closed. Neither
+      // the old registry snapshot nor a point read should reopen it.
+      if (props.closingTabRefs?.has(ref)) continue;
       // Registration on a remote can trail the layout write on home. A
       // missed point read must not suppress a later tabs/ watch update.
       const tab = tabsByRef().get(ref);
@@ -628,8 +634,15 @@ export function LayoutContainer(props: {
         continue;
 
       let lookup = previousLookups.get(ref);
-      if (!lookup || lookup.generation !== conn.generation) {
-        const request: TabLookup = { generation: conn.generation };
+      // A replacement connection can start at the same generation as its
+      // predecessor. Never reuse that host's pending read or cached miss.
+      const connection = workspace.getConnection(parsed.connectionId);
+      if (
+        !lookup ||
+        lookup.connection !== connection ||
+        lookup.generation !== conn.generation
+      ) {
+        const request: TabLookup = { connection, generation: conn.generation };
         lookup = request;
         const settle = (assignment: string | null) => {
           if (tabLookups.get(ref) !== request) return;

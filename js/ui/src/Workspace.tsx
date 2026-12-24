@@ -2166,6 +2166,14 @@ function WorkspaceScreen(props: {
   }
   const [localTabs, setLocalTabs] = createSignal<LocalTab[]>([]);
   const closingTabs = createTabCloseTracker();
+  const closingTabRefs = createMemo(() => {
+    const refs = new Set<string>();
+    for (const assignment of closingTabs.assignments()) {
+      const ref = stableTabRef(assignment);
+      if (ref) refs.add(ref);
+    }
+    return refs;
+  });
   // Recording pushes one entry per file navigated past, so the list is
   // LRU-capped — an unbounded dock also meant unbounded live fs syncs,
   // which is how YAS_FS_MAX_SYNCS got exhausted in normal browsing.
@@ -6104,6 +6112,7 @@ function WorkspaceScreen(props: {
                     onParkedPlacementsChange={setParkedPlacements}
                     storedAssignments={storedPaneAssignments()}
                     openTabs={openTabs()}
+                    closingTabRefs={closingTabRefs()}
                     storedFocusedPaneId={
                       clientFocusedPaneKey
                         ? readStorage(clientFocusedPaneKey)

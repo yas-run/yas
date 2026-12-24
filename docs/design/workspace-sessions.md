@@ -227,25 +227,27 @@ own catalogue or registry. The receiving browser reserves that pane while
 allowing other panes to open and close. A center drop on a reserved pane
 groups the new view with the pending one. A missing tab keeps its pane until
 the registry entry arrives or the pane is reassigned or removed. A pending
-lookup follows the tab as it moves. If the registry watch fails to open
-or closes, the browser retries up to five times. A complete snapshot or
-a new connection resets the retry count. Once the watch supplies the tab,
-the browser can save edits without waiting for that lookup. Resolving
+lookup follows the tab as it moves. Replacing a connection starts a fresh
+lookup even if the remote name and generation match. If the registry watch
+fails to open or closes, the browser retries up to five times. A complete
+snapshot or a new connection resets the retry count. Once the watch supplies
+the tab, the browser can save edits without waiting for the lookup. Resolving
 a tab from the registry leaves its recency and other open views unchanged.
 Parked previews stay mounted during peer resizes, pane moves and local
 terminal launches. A parked web page keeps its iframe while a restore
 waits for the tab registry or the registry watch recovers. Only live
 registry entries can resolve new panes. Each host keeps its last complete
 tab list across reconnects, including deletions received before a reset.
+Exhausting watch retries leaves existing dock previews mounted.
 Closing a preview while its pane awaits a lookup releases that pane.
 A late lookup result cannot reopen the closed view.
 Cycling skips tabs that are waiting for confirmation of a local close.
 Opening a reserved tab locally fills its existing pane. A peer closing the
 tab removes its fallback dock entry once a complete registry snapshot shows
 the tab is gone, even if a pending lookup returns the old entry later.
-The dock keeps a locally closed tab hidden until a complete registry
-snapshot or delta reaches the KV revision of the delete. A delayed
-registration cannot bring back the closed tab. A peer can reopen the
+The dock and pane resolver keep a locally closed tab hidden until a complete
+registry snapshot or delta reaches the KV revision of the delete. A delayed
+layout or registration cannot bring back the closed tab. A peer can reopen the
 tab even if a watch reset hides the intervening delete and both
 registrations have the same timestamp. For a local open, the dock compares
 the registration revision with the watch revision. This prevents a delayed

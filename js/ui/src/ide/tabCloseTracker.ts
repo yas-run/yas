@@ -18,6 +18,7 @@ export function createTabCloseTracker() {
   let nextOperation = 0;
 
   return {
+    assignments: () => closing().keys(),
     isClosing(assignment: string): boolean {
       return closing().has(assignment);
     },
