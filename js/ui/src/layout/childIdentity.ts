@@ -57,36 +57,41 @@ export function retainAssignedLeaves(
     const destinations = incoming.filter(
       ({ leaf }) => !oldLeaves.has(leaf) || oldLeaves.get(leaf) != null,
     );
-    for (const { id, leaf } of destinations) {
-      const old = unassignedLaunches.get(id);
-      if (!old || !sameLayoutTree(old, leaf)) continue;
-      retainedLaunches.set(id, old);
-      unassignedLaunches.delete(id);
-    }
-    for (const { id, leaf } of destinations) {
-      if (retainedLaunches.has(id)) continue;
-      for (const [oldId, old] of unassignedLaunches) {
-        // Only move a plain measured slot across paths when we can follow
-        // the other side of a swap. An unrelated launcher must stay free.
-        if (
-          !old.command &&
-          (!nextRefs[oldId] || nextRefs[oldId] !== previousRefs[id])
-        )
-          continue;
-        if (!sameLayoutTree(old, leaf)) continue;
+    const matchLaunches = (
+      matches: (old: LayoutLeaf, leaf: LayoutLeaf) => boolean,
+    ) => {
+      for (const { id, leaf } of destinations) {
+        if (retainedLaunches.has(id)) continue;
+        const old = unassignedLaunches.get(id);
+        if (!old || !matches(old, leaf)) continue;
         retainedLaunches.set(id, old);
-        unassignedLaunches.delete(oldId);
-        break;
+        unassignedLaunches.delete(id);
       }
-    }
-    // Prefer exact matches (including moves of otherwise identical commands).
-    // Only then consider a font edit on a pane that already sent CREATE.
-    for (const { id, leaf } of destinations) {
-      if (retainedLaunches.has(id)) continue;
-      const old = unassignedLaunches.get(id);
-      if (old && pendingTerminals?.has(old) && old.command === leaf.command)
-        retainedLaunches.set(id, old);
-    }
+      for (const { id, leaf } of destinations) {
+        if (retainedLaunches.has(id)) continue;
+        for (const [oldId, old] of unassignedLaunches) {
+          // Only move a plain measured slot across paths when we can follow
+          // the other side of a swap. An unrelated launcher must stay free.
+          if (
+            !old.command &&
+            (!nextRefs[oldId] || nextRefs[oldId] !== previousRefs[id])
+          )
+            continue;
+          if (!matches(old, leaf)) continue;
+          retainedLaunches.set(id, old);
+          unassignedLaunches.delete(oldId);
+          break;
+        }
+      }
+    };
+    // Match exact moves before considering a font edit. A peer can also
+    // collapse a split in the same update, changing the command's path.
+    matchLaunches(sameLayoutTree);
+    if (pendingTerminals && unassignedLaunches.size)
+      matchLaunches(
+        (old, leaf) =>
+          old.command === leaf.command && pendingTerminals.has(old),
+      );
   }
   let index = 0;
   function visit(node: LayoutNode): LayoutNode {

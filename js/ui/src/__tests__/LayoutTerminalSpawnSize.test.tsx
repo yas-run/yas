@@ -1397,3 +1397,26 @@ it("keeps a pending command launch when a peer changes its font size", async () 
   expect(mounted.layout()).toEqual(layout(16));
   expect(mounted.assignments()).toEqual({ "0": "old", "1": "new" });
 });
+
+it("keeps a pending command when a peer changes its font and collapses the split", async () => {
+  const mounted = mountLayout(true);
+  mounted.restore(
+    { "0": terminalWorkspaceRef("dev", 1n) },
+    commandBeside("top"),
+  );
+  const reservation = await mounted.reserve()("1");
+
+  mounted.restore(
+    {},
+    {
+      name: "Command",
+      root: { type: "leaf", command: "top", fontSize: 16 },
+    },
+  );
+  expect(mounted.create).toHaveBeenCalledExactlyOnceWith("1", "top");
+  expect(mounted.resolved()).toBe(false);
+  expect(reservation?.commit("new")).toBe(true);
+  flush();
+  expect(mounted.assignments()).toEqual({ "0": "new" });
+  expect(mounted.layout().root).toMatchObject({ fontSize: 16 });
+});
