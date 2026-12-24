@@ -1099,6 +1099,8 @@ export class YasKvNamespace {
       bytes.length <= g.YAS_KV_MAX_INLINE_BYTES
         ? ({ type: "inline", bytes } as const)
         : await this.stage(bytes);
+    // Staging can outlive a reconnect. Never send handles from the old session.
+    this.assertOpen();
     const result = await this.client.connection.requestDecoded(
       g.YAS_FAMILY_KV,
       g.YAS_KV_PUT,
@@ -1243,6 +1245,7 @@ export class YasKvNamespace {
 
   private async stage(bytes: Uint8Array): Promise<YasKvValueSource> {
     const contentHash = await this.client.hashBytes(bytes);
+    this.assertOpen();
     validateHash(contentHash);
     const result = await this.client.connection.requestDecoded(
       g.YAS_FAMILY_KV,
@@ -1253,6 +1256,7 @@ export class YasKvNamespace {
       }),
       decodeKvStageValueResult,
     );
+    this.assertOpen();
     if (
       result.byteLength !== BigInt(bytes.length) ||
       !equalBytes(result.contentHash, contentHash)
@@ -1263,6 +1267,7 @@ export class YasKvNamespace {
     );
     try {
       await transfer.write(bytes);
+      this.assertOpen();
       transfer.closeWrite();
       await transfer.closed;
     } catch (error) {

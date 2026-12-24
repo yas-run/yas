@@ -2,6 +2,8 @@ export {
   leafCount,
   validateLayoutNode,
   validateWorkspaceLayout,
+  rebaseLayoutRect,
+  sameLayoutRect,
   sameLayoutTree,
   LAYOUT_MAX_DEPTH,
   LAYOUT_MAX_PANES,
@@ -17,6 +19,7 @@ export type {
 
 export {
   enumeratePanes,
+  samePanePaths,
   cascadeRect,
   clampRect,
   withChild,

@@ -14,7 +14,7 @@
  */
 
 import { TapButton } from "./TapButton";
-import { createSignal, For, onCleanup, Show } from "solid-js";
+import { createSignal, For, onSettled, Show } from "solid-js";
 import type {
   YasClientInfo,
   YasClientList,
@@ -105,19 +105,18 @@ export function ConnectionClients(props: {
     setReason("");
   }
 
-  // Mounted only while the row is expanded, so the watch is scoped to the
-  // component's own lifetime — no id bookkeeping, no stale catalogs.
+  // A restored Manage pane can receive an already populated catalogue
+  // synchronously. Subscribe after render and release it with the pane.
   const connection = props.workspace.getConnection(props.connectionId);
-  if (connection) {
-    const stop = connection.subscribeClients(
+  onSettled(() =>
+    connection?.subscribeClients(
       (next) => {
         setCatalog(next);
         setError(null);
       },
       (failure) => setError(failure.message),
-    );
-    onCleanup(stop);
-  }
+    ),
+  );
 
   async function kick(client: YasClientInfo) {
     if (!connection) return;

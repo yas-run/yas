@@ -317,6 +317,316 @@ describe("WorkspaceSessionDeviceStore", () => {
     expect(store.getSnapshot().device?.attachedSessionIds).toEqual([latest]);
   });
 
+  it("stops pending and queued attaches when the device store closes during a read", async () => {
+    const backend = new Backend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionDeviceStore(kv, uuid(1));
+    await store.start();
+    const gate = deferred();
+    const fetch = vi.spyOn(kv, "kvFetch").mockImplementationOnce(async () => {
+      await gate.promise;
+      return null;
+    });
+    const pending = store.attach(uuid(10));
+    const queued = store.attach(uuid(11));
+    await settle();
+    expect(fetch).toHaveBeenCalledOnce();
+    store.close();
+    gate.resolve();
+    await expect(pending).rejects.toThrow("closed");
+    await expect(queued).rejects.toThrow("closed");
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(backend.puts).toHaveLength(0);
+  });
+
+  it("returns a committed attach without changing the closed store", async () => {
+    const backend = new Backend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionDeviceStore(kv, uuid(1));
+    await store.start();
+    const put = kv.kvPut;
+    vi.spyOn(kv, "kvPut").mockImplementationOnce(async (...args) => {
+      const result = await put(...args);
+      store.close();
+      return result;
+    });
+    const committed = await store.attach(uuid(10));
+    expect(stored(backend, uuid(1))).toEqual(committed);
+    expect(store.getSnapshot().device).toBeNull();
+  });
+
+  it("stays closed when a listener disposes the device store during a watch update", async () => {
+    const backend = new Backend();
+    const deviceId = uuid(1);
+    const store = new WorkspaceSessionDeviceStore(backend.client(), deviceId);
+    await store.start();
+    const unsubscribe = store.subscribe(() => {
+      unsubscribe();
+      store.close();
+    });
+    backend.setRaw(
+      workspaceSessionDeviceKey(deviceId),
+      createDefaultStoredWorkspaceSessionDevice({ deviceId, nowUnixMs: 1 }),
+    );
+    await settle();
+    expect(store.getSnapshot().status).toBe("closed");
+    await expect(store.start()).rejects.toThrow("closed");
+  });
+
+  it("keeps the selected tab when the device watch trails several attaches", async () => {
+    const backend = new Backend();
+    const deviceId = uuid(1);
+    const store = new WorkspaceSessionDeviceStore(backend.client(), deviceId);
+    await store.start();
+    const [watch] = backend.watches;
+    backend.watches.delete(watch);
+    const key = workspaceSessionDeviceKey(deviceId);
+    await store.attach(uuid(10));
+    const { hash, value, mtimeNs } = backend.entries.get(key)!;
+    await store.attach(uuid(11));
+    const latest = await store.attach(uuid(12));
+
+    // The first echo omits the selected workspace. Publishing it would
+    // make the controller switch tabs as if a peer had detached it.
+    const changed = vi.fn();
+    store.subscribe(changed);
+    watch.mirror.live.set(key, { hash, value, mtimeNs, size: value.length });
+    watch.options.onUpdate?.(watch.mirror);
+    await settle();
+    expect(store.getSnapshot().device).toEqual(latest);
+    expect(changed).not.toHaveBeenCalled();
+
+    // A real detach can also arrive before the last local echo.
+    backend.watches.add(watch);
+    const detached = { ...latest, attachedSessionIds: [uuid(10), uuid(11)] };
+    backend.setRaw(key, detached);
+    await settle();
+    expect(store.getSnapshot().device).toEqual(detached);
+  });
+
+  it.each(["read", "write"])(
+    "does not acknowledge a device %s from matching bytes at an older revision",
+    async (source) => {
+      const backend = new Backend();
+      const kv = backend.client();
+      const deviceId = uuid(1);
+      const key = workspaceSessionDeviceKey(deviceId);
+      const store = new WorkspaceSessionDeviceStore(kv, deviceId);
+      await store.start();
+      const [watch] = backend.watches;
+      backend.watches.delete(watch);
+      if (source === "read") {
+        backend.setRaw(
+          key,
+          createDefaultStoredWorkspaceSessionDevice({
+            deviceId,
+            attachedSessionIds: [uuid(10)],
+            nowUnixMs: 10,
+          }),
+        );
+        const fetch = kv.kvFetch;
+        vi.spyOn(kv, "kvFetch").mockImplementation(async (key) => {
+          const result = await fetch(key);
+          return result && { ...result, modificationRevision: 3n };
+        });
+      } else {
+        const put = kv.kvPut;
+        vi.spyOn(kv, "kvPut").mockImplementation(
+          async (key, value, options) => {
+            const result = await put(key, value, options);
+            options?.onCommitted?.(3n);
+            return result;
+          },
+        );
+      }
+      const restored = await store.attach(uuid(10));
+      const changed = vi.fn();
+      store.subscribe(changed);
+      // The first echo matches our restore at revision 3, but the
+      // intervening removal at 2 must not switch away from that tab.
+      const { hash, value, mtimeNs } = backend.entries.get(key)!;
+      watch.mirror.live.set(key, { hash, value, mtimeNs, size: value.length });
+      watch.mirror.revision = 1n;
+      watch.options.onUpdate?.(watch.mirror);
+      await settle();
+      const empty = encode({ ...restored, attachedSessionIds: [] });
+      watch.mirror.live.set(key, {
+        hash: testHash(2n),
+        value: empty,
+        mtimeNs: 3000n,
+        size: empty.length,
+      });
+      watch.mirror.revision = 2n;
+      watch.options.onUpdate?.(watch.mirror);
+      await settle();
+      expect(store.getSnapshot().device).toEqual(restored);
+      expect(changed).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["delta", "reset"])(
+    "accepts a newer inline device %s before the local write echo",
+    async (event) => {
+      const backend = new Backend();
+      const kv = backend.client();
+      const deviceId = uuid(1);
+      const store = new WorkspaceSessionDeviceStore(kv, deviceId);
+      await store.start();
+      const [watch] = backend.watches;
+      backend.watches.delete(watch);
+      const put = kv.kvPut;
+      vi.spyOn(kv, "kvPut").mockImplementationOnce(
+        async (key, value, options) => {
+          const result = await put(key, value, options);
+          options?.onCommitted?.(10n);
+          return result;
+        },
+      );
+      const local = await store.attach(uuid(10));
+
+      // The peer edit supersedes the write without a separate echo. A
+      // failing point read must not quarantine an authoritative inline value.
+      const peer = { ...local, attachedSessionIds: [uuid(10), uuid(11)] };
+      const fetch = vi
+        .spyOn(kv, "kvFetch")
+        .mockRejectedValue(new Error("busy"));
+      backend.watches.add(watch);
+      if (event === "reset") {
+        backend.partialSnapshot();
+        await settle();
+        expect(store.getSnapshot().status).toBe("loading");
+      }
+      watch.mirror.revision = 11n;
+      backend.setRaw(workspaceSessionDeviceKey(deviceId), peer);
+      await settle();
+      expect(store.getSnapshot().device).toEqual(peer);
+      expect(store.getSnapshot().error).toBeNull();
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["newer", "unchanged", "missing"])(
+    "clears a failed device verification after a direct read (%s record)",
+    async (result) => {
+      const backend = new Backend();
+      const kv = backend.client();
+      const deviceId = uuid(1);
+      const key = workspaceSessionDeviceKey(deviceId);
+      const store = new WorkspaceSessionDeviceStore(kv, deviceId);
+      await store.start();
+      const [watch] = backend.watches;
+      backend.watches.delete(watch);
+      const initial = await store.attach(uuid(10));
+      const original = backend.entries.get(key)!;
+
+      // A peer update outruns our write echo, but verifying it fails.
+      const newer = { ...initial, attachedSessionIds: [uuid(10), uuid(11)] };
+      vi.spyOn(kv, "kvFetch").mockRejectedValueOnce(new Error("unavailable"));
+      backend.watches.add(watch);
+      backend.setRaw(key, newer);
+      await settle();
+      expect(store.getSnapshot().error).toBeInstanceOf(
+        WorkspaceSessionValidationError,
+      );
+      expect(store.getSnapshot().device).toEqual(initial);
+
+      // An idempotent operation confirms the record without a fresh echo.
+      backend.watches.delete(watch);
+      if (result === "unchanged") backend.entries.set(key, original);
+      if (result === "missing") backend.entries.delete(key);
+      await store.detach(uuid(12));
+      expect(backend.puts).toHaveLength(1);
+      expect(store.getSnapshot().device).toEqual(stored(backend, deviceId));
+      expect(store.getSnapshot().invalidRecords).toEqual([]);
+      expect(store.getSnapshot().error).toBeNull();
+    },
+  );
+
+  it("accepts a peer restoring the previous device record before the watch catches up", async () => {
+    const backend = new Backend();
+    const deviceId = uuid(1);
+    const store = new WorkspaceSessionDeviceStore(backend.client(), deviceId);
+    await store.start();
+    const original = await store.attach(uuid(10));
+    await settle();
+    const key = workspaceSessionDeviceKey(deviceId);
+    const entry = backend.entries.get(key)!;
+    const [watch] = backend.watches;
+    backend.watches.delete(watch);
+    await store.attach(uuid(11));
+
+    // Native KV hashes content. The new write has the old record's hash.
+    backend.entries.set(key, { ...entry, mtimeNs: entry.mtimeNs + 10_000n });
+    backend.watches.add(watch);
+    backend.finishSnapshot();
+    await settle();
+    expect(store.getSnapshot().device).toEqual(original);
+  });
+
+  it.each(["detach", "reorder", "prune", "prune conflict"])(
+    "clears stale membership when %s sees a device deletion before the watch",
+    async (operation) => {
+      const backend = new Backend();
+      const deviceId = uuid(1);
+      const key = workspaceSessionDeviceKey(deviceId);
+      const store = new WorkspaceSessionDeviceStore(backend.client(), deviceId);
+      await store.start();
+      const initial = await store.attach(uuid(10));
+      await settle();
+      const [watch] = backend.watches;
+      backend.watches.delete(watch);
+      if (operation === "prune conflict") {
+        backend.beforeCasPut = async () => {
+          backend.entries.delete(key);
+        };
+      } else backend.entries.delete(key);
+
+      const result =
+        operation === "detach"
+          ? await store.detach(uuid(10))
+          : operation === "reorder"
+            ? await store.reorder([uuid(10)])
+            : await store.pruneDeleted([]);
+      expect(result).toBeNull();
+      expect(store.getSnapshot().device).toBeNull();
+
+      // An older echo must not resurrect the removed attachment.
+      watch.options.onUpdate?.(watch.mirror);
+      await settle();
+      expect(store.getSnapshot().device).toBeNull();
+      backend.watches.add(watch);
+      const restored = { ...initial, attachedSessionIds: [uuid(11)] };
+      backend.setRaw(key, restored);
+      await settle();
+      expect(store.getSnapshot().device).toEqual(restored);
+    },
+  );
+
+  it("keeps a restored device when its watch update overtakes a missing read", async () => {
+    const backend = new Backend();
+    const kv = backend.client();
+    const deviceId = uuid(1);
+    const key = workspaceSessionDeviceKey(deviceId);
+    const store = new WorkspaceSessionDeviceStore(kv, deviceId);
+    await store.start();
+    const initial = await store.attach(uuid(10));
+    await settle();
+    const restored = { ...initial, attachedSessionIds: [uuid(10), uuid(11)] };
+    const seen: (StoredWorkspaceSessionDevice | null)[] = [];
+    store.subscribe(() => seen.push(store.getSnapshot().device));
+    backend.entries.delete(key);
+    const fetch = kv.kvFetch;
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+      const result = fetch(key);
+      backend.setRaw(key, restored);
+      return result;
+    });
+
+    await store.pruneDeleted([]);
+    await settle();
+    expect(seen).toEqual([restored]);
+  });
+
   it("does not retain an initial claim deleted before its delayed response", async () => {
     const backend = new Backend();
     const base = backend.client();
@@ -347,6 +657,11 @@ describe("WorkspaceSessionDeviceStore", () => {
 
     expect(stored(backend, deviceId)).toBeNull();
     expect(store.getSnapshot().device).toBeNull();
+
+    const reads = backend.fetches;
+    backend.finishSnapshot();
+    await settle();
+    expect(backend.fetches).toBe(reads);
   });
 
   it("keeps concurrent attaches bounded at the device tab limit", async () => {
@@ -506,6 +821,215 @@ describe("WorkspaceSessionDeviceStore", () => {
     ]);
   });
 
+  it.each(["delta", "reset"])(
+    "keeps the device watch when a %s supersedes a failed deletion check",
+    async (event) => {
+      const backend = new Backend();
+      const kv = backend.client();
+      const deviceId = uuid(1);
+      const key = workspaceSessionDeviceKey(deviceId);
+      const store = new WorkspaceSessionDeviceStore(kv, deviceId);
+      await store.attach(uuid(9));
+      await settle();
+      const [watch] = backend.watches;
+      backend.watches.delete(watch);
+      const put = kv.kvPut;
+      vi.spyOn(kv, "kvPut").mockImplementationOnce(
+        async (key, value, options) => {
+          const result = await put(key, value, options);
+          options?.onCommitted?.(2n);
+          return result;
+        },
+      );
+      const initial = await store.attach(uuid(10));
+      const restored = { ...initial, attachedSessionIds: [uuid(11)] };
+
+      // The deletion arrives before the write echo. Its verification
+      // fails after the watch already delivered the restored device.
+      vi.spyOn(kv, "kvFetch").mockImplementationOnce(async () => {
+        if (event === "reset") backend.partialSnapshot();
+        watch.mirror.revision = 4n;
+        backend.setRaw(key, restored);
+        throw new Error("unavailable");
+      });
+      backend.watches.add(watch);
+      watch.mirror.revision = 3n;
+      backend.entries.delete(key);
+      backend.finishSnapshot();
+      await settle();
+      expect(backend.watches.has(watch)).toBe(true);
+      expect(store.getSnapshot().status).toBe("ready");
+      expect(store.getSnapshot().device).toEqual(restored);
+      expect(store.getSnapshot().error).toBeNull();
+    },
+  );
+
+  it.each(["delta", "reset", "invalid", "caught up"])(
+    "keeps a device verification ahead of the watch (%s)",
+    async (event) => {
+      const backend = new Backend();
+      const kv = backend.client();
+      const deviceId = uuid(1);
+      const key = workspaceSessionDeviceKey(deviceId);
+      const store = new WorkspaceSessionDeviceStore(kv, deviceId);
+      await store.start();
+      const [watch] = backend.watches;
+      backend.watches.delete(watch);
+      const put = kv.kvPut;
+      vi.spyOn(kv, "kvPut").mockImplementationOnce(
+        async (key, value, options) => {
+          const result = await put(key, value, options);
+          options?.onCommitted?.(1n);
+          return result;
+        },
+      );
+      const local = await store.attach(uuid(10));
+      const restored = { ...local, attachedSessionIds: [uuid(10), uuid(11)] };
+      const seen: (readonly string[] | undefined)[] = [];
+      store.subscribe(() =>
+        seen.push(store.getSnapshot().device?.attachedSessionIds),
+      );
+
+      // A deletion at 2 triggers verification. Its GET sees revision 4,
+      // but the watch has only reached an empty device at 3.
+      if (event === "invalid") backend.setBytes(key, encoder.encode("{"));
+      else backend.setRaw(key, restored);
+      const fetched = deferred();
+      const fetch = kv.kvFetch;
+      vi.spyOn(kv, "kvFetch").mockImplementationOnce(async (key) => {
+        const result = await fetch(key);
+        if (event === "reset") backend.partialSnapshot();
+        fetched.resolve();
+        return result && { ...result, modificationRevision: 4n };
+      });
+      backend.watches.add(watch);
+      watch.mirror.revision = 2n;
+      watch.options.onUpdate?.(watch.mirror);
+      await fetched.promise;
+      if (event === "reset" || event === "invalid") await settle();
+      if (event === "caught up") {
+        watch.mirror.revision = 4n;
+        backend.finishSnapshot();
+      } else {
+        const empty = encode({ ...local, attachedSessionIds: [] });
+        watch.mirror.revision = 3n;
+        watch.mirror.snapshotDone = true;
+        watch.mirror.live.set(key, {
+          hash: testHash(33n),
+          mtimeNs: 3000n,
+          value: empty,
+          size: empty.length,
+        });
+        watch.options.onUpdate?.(watch.mirror);
+      }
+      await settle();
+      await settle();
+      expect(seen).not.toContainEqual([]);
+      expect(kv.kvFetch).toHaveBeenCalledOnce();
+      expect(store.getSnapshot().device).toEqual(
+        event === "invalid" ? local : restored,
+      );
+      expect(store.getSnapshot().invalidRecords).toHaveLength(
+        event === "invalid" ? 1 : 0,
+      );
+
+      // A newer change can legitimately close the tab.
+      watch.mirror.revision = 5n;
+      backend.setRaw(key, { ...local, attachedSessionIds: [] });
+      await settle();
+      expect(store.getSnapshot().device?.attachedSessionIds).toEqual([]);
+      expect(store.getSnapshot().error).toBeNull();
+    },
+  );
+
+  it("discards a device lookup interrupted by a complete watch reset", async () => {
+    const backend = new Backend();
+    const kv = backend.client();
+    const deviceId = uuid(1);
+    const key = workspaceSessionDeviceKey(deviceId);
+    const store = new WorkspaceSessionDeviceStore(kv, deviceId);
+    await store.start();
+    const initial = await store.attach(uuid(10));
+    await settle();
+    const seen: (readonly string[] | undefined)[] = [];
+    let previous = store.getSnapshot().device;
+    store.subscribe(() => {
+      const { device } = store.getSnapshot();
+      if (device !== previous) seen.push(device?.attachedSessionIds);
+      previous = device;
+    });
+    const fetch = kv.kvFetch;
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+      const result = fetch(key);
+      backend.partialSnapshot();
+      backend.setRaw(key, {
+        ...initial,
+        attachedSessionIds: [uuid(10), uuid(11)],
+      });
+      return result;
+    });
+
+    backend.setRaw(key, { ...initial, attachedSessionIds: [] }, true);
+    await vi.waitFor(() =>
+      expect(store.getSnapshot().device?.attachedSessionIds).toEqual([
+        uuid(10),
+        uuid(11),
+      ]),
+    );
+    expect(seen).toEqual([[uuid(10), uuid(11)]]);
+  });
+
+  it.each(["reset", "reconnect"])(
+    "keeps device writes queued in order through a watch %s",
+    async (recovery) => {
+      vi.useFakeTimers();
+      const backend = new Backend();
+      const first = backend.client();
+      const put = first.kvPut;
+      const applied = deferred();
+      const release = deferred();
+      const firstWrites = vi
+        .spyOn(first, "kvPut")
+        .mockImplementationOnce(async (...args) => {
+          const result = await put(...args);
+          applied.resolve();
+          await release.promise;
+          return result;
+        });
+      const store = new WorkspaceSessionDeviceStore(
+        {} as YasConnection,
+        uuid(1),
+        {
+          yasKvFactory: vi
+            .fn(() => ({ ...backend.client(), dispose: vi.fn() }))
+            .mockReturnValueOnce({ ...first, dispose: vi.fn() }),
+        },
+      );
+      await store.start();
+      const initial = store.attach(uuid(10));
+      await applied.promise;
+      const queued = store.attach(uuid(11));
+      await settle();
+      if (recovery === "reset") backend.partialSnapshot();
+      else backend.closeWatches(new Error("disconnected"));
+      const later = store.attach(uuid(12));
+      release.resolve();
+      await initial;
+      await settle();
+      expect(backend.puts).toHaveLength(1);
+      if (recovery === "reset") backend.finishSnapshot();
+      else await vi.advanceTimersByTimeAsync(100);
+      await queued;
+      expect((await later).attachedSessionIds).toEqual([
+        uuid(10),
+        uuid(11),
+        uuid(12),
+      ]);
+      expect(firstWrites).toHaveBeenCalledTimes(recovery === "reset" ? 3 : 1);
+      expect(backend.watches.size).toBe(1);
+    },
+  );
+
   it("keeps the last complete device state during a partial reconnect snapshot", async () => {
     const backend = new Backend();
     const deviceId = uuid(6);
@@ -553,6 +1077,12 @@ describe("WorkspaceSessionDeviceStore", () => {
     expect([...backend.watches][0]?.prefix).toBe(
       `${WORKSPACE_SESSION_DEVICE_KEY_PREFIX}${deviceId}`,
     );
+
+    // A write to the exact device key does not repair malformed suffixes.
+    const warnings = store.getSnapshot().invalidRecords;
+    backend.watches.clear();
+    await store.attach(uuid(71));
+    expect(store.getSnapshot().invalidRecords).toEqual(warnings);
   });
 
   it("surfaces a raw-YAS first failure and recovers with a fresh adapter", async () => {

@@ -16,8 +16,10 @@ import {
   workspaceSessionHashesEqual,
   type WorkspaceSessionHash,
   type WorkspaceSessionKvEntry,
+  type WorkspaceSessionKvMirror,
   type WorkspaceSessionKvWatch,
 } from "./workspaceSessionKv.js";
+import { WorkspaceSessionQueue } from "./workspaceSessionQueue.js";
 import { YasNativeWorkspaceKv } from "./yas/nativeWorkspaceKv.js";
 import type { YasConnection } from "./yas/session.js";
 
@@ -208,24 +210,16 @@ interface IndexedDevice {
   byteLength: number;
 }
 
-interface PendingDevice {
-  indexed: IndexedDevice;
-  previousHash: WorkspaceSessionHash | null;
-}
-
 interface DeviceReconcileRequest {
   generation: number;
   kv: WorkspaceSessionKv;
-  mirror: {
-    readonly live: ReadonlyMap<string, WorkspaceSessionKvEntry>;
-    snapshotDone: boolean;
-  };
+  mirror: WorkspaceSessionKvMirror;
 }
 
 /**
- * Exact-watched durable attachment order for one browser device. The active
- * workspace selection remains URL/tab-local; this record only owns membership
- * and ordering shared by tabs carrying the same device UUID. Raw YasConnection
+ * Exact-watched durable attachment order for one browser device. Each browser
+ * tab keeps its own selection while open. The record holds membership and
+ * ordering shared by tabs carrying the same device UUID. Raw YasConnection
  * sources recreate their native KV facades; fixed structural KV sources
  * require owner replacement after permanent transport invalidation.
  */
@@ -244,7 +238,14 @@ export class WorkspaceSessionDeviceStore {
   private readonly key: string;
   private readonly listeners = new Set<() => void>();
   private indexed: IndexedDevice | null = null;
-  private pending: PendingDevice | null = null;
+  /** A lookup may finish ahead of both the published device and a
+   * replacement snapshot queued while the lookup was running. */
+  private observed?: {
+    generation: number;
+    revision: bigint;
+    value: IndexedDevice | WorkspaceSessionValidationError;
+  };
+  private awaitingEcho = false;
   private watch: WorkspaceSessionKvWatch | null = null;
   private started = false;
   private startPromise: Promise<void> | null = null;
@@ -254,8 +255,7 @@ export class WorkspaceSessionDeviceStore {
   private openInFlight = false;
   private retryAttempt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Serializes exact-watch reconciliation with every local state mutation. */
-  private stateOperationTail: Promise<void> = Promise.resolve();
+  private readonly queue = new WorkspaceSessionQueue(this, () => this.kv);
   private pendingReconcile: DeviceReconcileRequest | null = null;
   private reconcileQueued = false;
   private revisionValue = 0;
@@ -309,18 +309,17 @@ export class WorkspaceSessionDeviceStore {
       return Promise.reject(new Error("Workspace device store is closed"));
     if (this.snapshot.status === "ready") return Promise.resolve();
     if (this.startPromise) return this.startPromise;
-    this.startPromise = new Promise<void>((resolve, reject) => {
+    const ready = new Promise<void>((resolve, reject) => {
       this.resolveStart = resolve;
       this.rejectStart = reject;
     });
+    this.startPromise = ready;
     if (!this.started) {
       this.started = true;
       this.setStatus("loading", null);
       this.openWatch();
-    } else if (!this.openInFlight && this.retryTimer === null) {
-      this.openWatch();
     }
-    return this.startPromise;
+    return ready;
   }
 
   close(): void {
@@ -379,10 +378,7 @@ export class WorkspaceSessionDeviceStore {
     sessionId: string,
   ): Promise<WorkspaceSessionDeviceClaimResult> {
     assertSessionId(sessionId);
-    // Initial readiness is itself published by a reconciliation on the state
-    // tail, so establish it before enqueueing the mutation.
-    const kv = await this.operationalKv();
-    return this.enqueueStateOperation(async () => {
+    return this.queue.request(async (kv) => {
       let lastConflict: WorkspaceSessionKvConflictError | null = null;
       for (let attempt = 0; attempt <= this.casRetries; attempt++) {
         const current = await this.fetchIndexed(kv);
@@ -395,16 +391,8 @@ export class WorkspaceSessionDeviceStore {
           attachedSessionIds: [sessionId],
           nowUnixMs: timestamp(this.now(), "current time"),
         });
-        const bytes = encodeDocument(candidate);
         try {
-          const result = await kv.kvPut(this.key, bytes, {
-            create: true,
-            durable: true,
-          });
-          this.installLocal(
-            indexed(candidate, result.hash, result.mtimeNs, bytes.length),
-            null,
-          );
+          await this.writeDevice(kv, candidate);
           return { device: candidate, claimed: true };
         } catch (error) {
           if (!(error instanceof WorkspaceSessionKvConflictError)) throw error;
@@ -463,35 +451,28 @@ export class WorkspaceSessionDeviceStore {
     validSessionIds: ReadonlySet<string> | readonly string[],
   ): Promise<StoredWorkspaceSessionDevice | null> {
     const valid = validateValidIds(validSessionIds);
-    const kv = await this.operationalKv();
-    return this.enqueueStateOperation(async () => {
+    return this.queue.request(async (kv) => {
       const current = await this.fetchIndexed(kv);
-      if (!current) return null;
+      if (!current) return this.cacheMissing();
       const candidates = current.record.attachedSessionIds.filter(
         (id) => !valid.has(id),
       );
-      const deleted = await confirmedMissingSessionIds(kv, candidates);
+      const deleted = await confirmedMissingSessionIds(candidates, (key) =>
+        this.readValue(kv, key),
+      );
       const remaining = current.record.attachedSessionIds.filter(
         (id) => !deleted.has(id),
       );
       if (arraysEqual(remaining, current.record.attachedSessionIds))
         return this.cacheFetched(current).record;
       const next = this.nextRecord(current.record, remaining);
-      const bytes = encodeDocument(next);
       try {
-        const result = await kv.kvPut(this.key, bytes, {
-          ifHash: current.hash,
-          durable: true,
-        });
-        this.installLocal(
-          indexed(next, result.hash, result.mtimeNs, bytes.length),
-          current.hash,
-        );
+        await this.writeDevice(kv, next, current.hash);
         return next;
       } catch (error) {
         if (!(error instanceof WorkspaceSessionKvConflictError)) throw error;
         const latest = await this.fetchIndexed(kv);
-        return latest ? this.cacheFetched(latest).record : null;
+        return latest ? this.cacheFetched(latest).record : this.cacheMissing();
       }
     });
   }
@@ -524,25 +505,16 @@ export class WorkspaceSessionDeviceStore {
       current: StoredWorkspaceSessionDevice | null,
     ) => StoredWorkspaceSessionDevice | null,
   ): Promise<StoredWorkspaceSessionDevice | null> {
-    const kv = await this.operationalKv();
-    return this.enqueueStateOperation(async () => {
+    return this.queue.request(async (kv) => {
       let lastConflict: WorkspaceSessionKvConflictError | null = null;
       for (let attempt = 0; attempt <= this.casRetries; attempt++) {
         const current = await this.fetchIndexed(kv);
         const next = apply(current?.record ?? null);
-        if (!next) return null;
+        if (!next) return this.cacheMissing();
         if (current && sameRecord(current.record, next))
           return this.cacheFetched(current).record;
-        const bytes = encodeDocument(next);
         try {
-          const result = await kv.kvPut(this.key, bytes, {
-            ...(current ? { ifHash: current.hash } : { create: true }),
-            durable: true,
-          });
-          this.installLocal(
-            indexed(next, result.hash, result.mtimeNs, bytes.length),
-            current?.hash ?? null,
-          );
+          await this.writeDevice(kv, next, current?.hash);
           return next;
         } catch (error) {
           if (!(error instanceof WorkspaceSessionKvConflictError)) throw error;
@@ -553,46 +525,44 @@ export class WorkspaceSessionDeviceStore {
     });
   }
 
-  private async operationalKv(): Promise<WorkspaceSessionKv> {
-    await this.start();
-    if (this.snapshot.status !== "ready") await this.waitUntilReady();
-    if (!this.kv) throw new Error("Workspace device KV is unavailable");
-    return this.kv;
-  }
-
-  private enqueueStateOperation<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.stateOperationTail.then(operation);
-    this.stateOperationTail = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    return result;
-  }
-
-  private waitUntilReady(): Promise<void> {
-    if (this.snapshot.status === "ready") return Promise.resolve();
-    if (this.snapshot.status === "error" || this.snapshot.status === "closed")
-      return Promise.reject(
-        this.snapshot.error ??
-          new Error("Workspace device store is unavailable"),
-      );
-    return new Promise((resolve, reject) => {
-      const unsubscribe = this.subscribe(() => {
-        if (this.snapshot.status === "ready") {
-          unsubscribe();
-          resolve();
-        } else if (
-          this.snapshot.status === "error" ||
-          this.snapshot.status === "closed"
-        ) {
-          unsubscribe();
-          reject(
-            this.snapshot.error ??
-              new Error("Workspace device store is unavailable"),
-          );
-        }
-      });
+  private async writeDevice(
+    kv: WorkspaceSessionKv,
+    record: StoredWorkspaceSessionDevice,
+    ifHash?: WorkspaceSessionHash,
+  ): Promise<void> {
+    this.assertActive(kv);
+    const generation = this.openGeneration;
+    const bytes = encodeDocument(record);
+    let revision: bigint | undefined;
+    const result = await kv.kvPut(this.key, bytes, {
+      ...(ifHash ? { ifHash } : { create: true }),
+      durable: true,
+      onCommitted: (value) => {
+        revision = value;
+      },
     });
+    // A write already sent can commit after shutdown or reconnection.
+    if (generation !== this.openGeneration) return;
+    const next = indexed(record, result.hash, result.mtimeNs, bytes.length);
+    this.observed =
+      revision === undefined
+        ? undefined
+        : { generation, revision, value: next };
+    this.installLocal(next);
+  }
+
+  private assertActive(kv: WorkspaceSessionKv) {
+    if (this.snapshot.status === "closed")
+      throw new Error("Workspace device store is closed");
+    if (!this.started || kv !== this.kv)
+      throw new Error("Workspace device KV is unavailable");
+  }
+
+  private async readValue(kv: WorkspaceSessionKv, key: string) {
+    this.assertActive(kv);
+    const value = await kv.kvFetch(key);
+    this.assertActive(kv);
+    return value;
   }
 
   private openWatch(): void {
@@ -657,12 +627,14 @@ export class WorkspaceSessionDeviceStore {
   private enqueueReconcile(
     generation: number,
     kv: WorkspaceSessionKv,
-    mirror: {
-      readonly live: ReadonlyMap<string, WorkspaceSessionKvEntry>;
-      snapshotDone: boolean;
-    },
+    mirror: WorkspaceSessionKvMirror,
   ): void {
-    if (!this.started || generation !== this.openGeneration) return;
+    // The initial snapshot may arrive before watchKv returns. openWatch
+    // queues that mirror once the subscription is installed.
+    if (!this.started || generation !== this.openGeneration || !this.watch)
+      return;
+    if (!mirror.snapshotDone && this.snapshot.status === "ready")
+      this.setStatus("loading", null);
     this.pendingReconcile = { generation, kv, mirror };
     this.scheduleReconcile();
   }
@@ -670,28 +642,27 @@ export class WorkspaceSessionDeviceStore {
   private scheduleReconcile(): void {
     if (this.reconcileQueued || !this.pendingReconcile) return;
     this.reconcileQueued = true;
-    void this.enqueueStateOperation(async () => {
-      const request = this.pendingReconcile;
-      this.pendingReconcile = null;
-      if (!request) return;
-      try {
-        await this.reconcile(request.generation, request.kv, request.mirror);
-      } catch (error) {
-        this.watchFailed(request.generation, asError(error));
-      }
-    }).finally(() => {
-      this.reconcileQueued = false;
-      if (this.pendingReconcile) this.scheduleReconcile();
-    });
+    void this.queue
+      .update(async () => {
+        const request = this.pendingReconcile;
+        this.pendingReconcile = null;
+        if (!request) return;
+        try {
+          await this.reconcile(request.generation, request.kv, request.mirror);
+        } catch (error) {
+          this.watchFailed(request.generation, asError(error));
+        }
+      })
+      .finally(() => {
+        this.reconcileQueued = false;
+        if (this.pendingReconcile) this.scheduleReconcile();
+      });
   }
 
   private async reconcile(
     generation: number,
     kv: WorkspaceSessionKv,
-    mirror: {
-      readonly live: ReadonlyMap<string, WorkspaceSessionKvEntry>;
-      snapshotDone: boolean;
-    },
+    mirror: WorkspaceSessionKvMirror,
   ): Promise<void> {
     if (!this.started || generation !== this.openGeneration) return;
     // Fresh snapshots replace atomically; never publish a partial recovery.
@@ -708,70 +679,61 @@ export class WorkspaceSessionDeviceStore {
 
     const entry = mirror.live.get(this.key);
     let next: IndexedDevice | null = null;
-    if (!entry) {
-      if (this.pending?.previousHash === null) {
-        const pending = this.pending;
-        // Watch delivery can lag a just-completed first claim, but another tab
-        // can delete the record before that lagging update is reconciled. An
-        // exact GET distinguishes the two and prevents a permanent ghost tab
-        // record after the authoritative key is gone.
-        try {
-          const fetched = await this.fetchIndexed(kv);
-          if (!fetched) {
-            this.pending = null;
-          } else if (
-            workspaceSessionHashesEqual(fetched.hash, pending.indexed.hash)
-          ) {
-            next = pending.indexed;
-          } else {
-            next = fetched;
-            this.pending = { indexed: fetched, previousHash: null };
-          }
-        } catch (error) {
-          if (!(error instanceof WorkspaceSessionValidationError)) throw error;
-          invalidRecords.unshift({ key: this.key, message: error.message });
-          invalidRecords.splice(WORKSPACE_SESSION_DEVICE_MAX_QUARANTINED_KEYS);
-          next = pending.indexed;
-        }
-      } else this.pending = null;
-    } else if (this.pending) {
-      if (workspaceSessionHashesEqual(entry.hash, this.pending.indexed.hash)) {
-        next = this.pending.indexed;
-        this.pending = null;
-      } else if (
-        this.pending.previousHash !== null &&
-        workspaceSessionHashesEqual(entry.hash, this.pending.previousHash)
-      ) {
-        next = this.pending.indexed;
-      } else {
-        this.pending = null;
-      }
-    }
-
-    if (entry && !next) {
-      try {
+    let awaitingEcho = this.awaitingEcho;
+    try {
+      // Matching bytes can predate an intervening removal. A revision
+      // from this watch's lifetime orders even byte-for-byte restores.
+      const observed = this.observed;
+      const revision = mirror.revision;
+      const comparable =
+        observed?.generation === generation && revision !== undefined;
+      // A newer inline update can supersede our write without a separate
+      // echo. A point read adds no evidence and can fail independently.
+      const newerInline =
+        comparable && revision > observed.revision && entry?.value != null;
+      // The completed read may not have been published if a newer
+      // snapshot interrupted reconciliation. Its exact echo needs no GET.
+      if (comparable && revision <= observed.revision) {
+        if (observed.value instanceof WorkspaceSessionValidationError)
+          throw observed.value;
+        next = observed.value;
+      } else if (awaitingEcho && !newerInline) {
+        // Several writes can outrun the watch. Even the preceding hash
+        // could be a genuine restore, so verify mismatches before dropping
+        // a tab that another browser may still have selected.
+        next = workspaceSessionHashesEqual(entry?.hash, this.indexed?.hash)
+          ? this.indexed
+          : await this.fetchIndexed(kv);
+      } else if (entry) {
         next = await this.loadEntry(kv, entry);
-      } catch (error) {
-        invalidRecords.unshift({
-          key: this.key,
-          message: asError(error).message,
-        });
-        invalidRecords.splice(WORKSPACE_SESSION_DEVICE_MAX_QUARANTINED_KEYS);
-        // Quarantine a bad replacement without discarding the last good state.
-        next = this.indexed;
       }
+      awaitingEcho = !workspaceSessionHashesEqual(entry?.hash, next?.hash);
+    } catch (error) {
+      // A failed check for a superseded deletion must not close the watch.
+      if (this.pendingReconcile) return;
+      if (!entry && !(error instanceof WorkspaceSessionValidationError))
+        throw error;
+      invalidRecords.unshift({
+        key: this.key,
+        message: asError(error).message,
+      });
+      invalidRecords.splice(WORKSPACE_SESSION_DEVICE_MAX_QUARANTINED_KEYS);
+      // Quarantine a bad replacement without discarding the last good state.
+      next = this.indexed;
     }
-    if (!this.started || generation !== this.openGeneration) return;
+    // A reset or newer delta can arrive during the lookup. Even a brief
+    // stale removal makes the controller switch away from the selected tab.
+    if (
+      !this.started ||
+      generation !== this.openGeneration ||
+      this.pendingReconcile
+    )
+      return;
+    this.awaitingEcho = awaitingEcho;
     this.commit(next, invalidRecords);
+    if (generation !== this.openGeneration) return;
     this.retryAttempt = 0;
-    this.setStatus(
-      "ready",
-      invalidRecords.length === 0
-        ? null
-        : new WorkspaceSessionValidationError(
-            `${invalidRecords.length} workspace device record(s) quarantined`,
-          ),
-    );
+    this.setReady();
     this.resolveStart?.();
     this.resolveStart = null;
     this.rejectStart = null;
@@ -784,45 +746,37 @@ export class WorkspaceSessionDeviceStore {
   ): Promise<IndexedDevice | null> {
     if (entry.size > WORKSPACE_SESSION_DEVICE_MAX_DOCUMENT_BYTES)
       invalid("workspace device document exceeds its byte limit");
-    let bytes: Uint8Array;
-    let hash = entry.hash;
-    if (entry.value !== null) bytes = new Uint8Array(entry.value);
-    else {
-      const fetched = await kv.kvFetch(this.key);
-      if (!fetched) return null;
-      bytes = new Uint8Array(fetched.value);
-      hash = fetched.hash;
-      if (!workspaceSessionHashesEqual(hash, entry.hash)) {
-        const fetched = indexed(
-          decodeDocument(bytes, this.deviceId),
-          hash,
-          entry.mtimeNs,
-          bytes.length,
-        );
-        this.pending = {
-          indexed: fetched,
-          previousHash: copyWorkspaceSessionHash(entry.hash),
-        };
-        return fetched;
-      }
-    }
+    if (entry.value === null) return this.fetchIndexed(kv);
     return indexed(
-      decodeDocument(bytes, this.deviceId),
-      hash,
+      decodeDocument(entry.value, this.deviceId),
+      entry.hash,
       entry.mtimeNs,
-      bytes.length,
+      entry.value.length,
     );
   }
 
   private async fetchIndexed(
     kv: WorkspaceSessionKv,
   ): Promise<IndexedDevice | null> {
-    const fetched = await kv.kvFetch(this.key);
+    const generation = this.openGeneration;
+    const fetched = await this.readValue(kv, this.key);
+    this.observed = undefined;
     if (!fetched) return null;
+    const revision = fetched.modificationRevision;
     const bytes = new Uint8Array(fetched.value);
-    const record = decodeDocument(bytes, this.deviceId);
+    let record: StoredWorkspaceSessionDevice;
+    try {
+      record = decodeDocument(bytes, this.deviceId);
+    } catch (error) {
+      if (
+        revision !== undefined &&
+        error instanceof WorkspaceSessionValidationError
+      )
+        this.observed = { generation, revision, value: error };
+      throw error;
+    }
     const mirrorEntry = this.watch?.mirror.live.get(this.key);
-    return indexed(
+    const next = indexed(
       record,
       fetched.hash,
       mirrorEntry && workspaceSessionHashesEqual(mirrorEntry.hash, fetched.hash)
@@ -830,19 +784,52 @@ export class WorkspaceSessionDeviceStore {
         : (this.indexed?.mtimeNs ?? 0n),
       bytes.length,
     );
+    if (revision !== undefined)
+      this.observed = { generation, revision, value: next };
+    return next;
   }
 
-  private installLocal(
-    indexedValue: IndexedDevice,
-    previousHash: WorkspaceSessionHash | null,
-  ): void {
-    this.pending = { indexed: indexedValue, previousHash };
-    this.commit(indexedValue, []);
+  private setReady(): void {
+    const count = this.snapshot.invalidRecords.length;
+    this.setStatus(
+      "ready",
+      count === 0
+        ? null
+        : new WorkspaceSessionValidationError(
+            `${count} workspace device record(s) quarantined`,
+          ),
+    );
+  }
+
+  private installLocal(indexedValue: IndexedDevice | null): void {
+    this.awaitingEcho = true;
+    // A successful point lookup can clear an earlier verification failure
+    // without producing a watch echo. It says nothing about suffix keys.
+    const previous = this.snapshot.invalidRecords;
+    const remaining = previous.filter(({ key }) => key !== this.key);
+    this.commit(indexedValue, remaining);
+    if (
+      this.snapshot.status === "ready" &&
+      remaining.length !== previous.length
+    )
+      this.setReady();
+  }
+
+  private cacheMissing(): null {
+    // A restore or reset may have overtaken the missing read. Let the
+    // queued watch decide before switching away from the selected tab.
+    if (!this.pendingReconcile && this.watch?.mirror.snapshotDone)
+      this.installLocal(null);
+    return null;
   }
 
   private cacheFetched(value: IndexedDevice): IndexedDevice {
-    if (!workspaceSessionHashesEqual(this.indexed?.hash, value.hash))
-      this.installLocal(value, this.indexed?.hash ?? null);
+    if (!this.started) return value;
+    if (
+      !workspaceSessionHashesEqual(this.indexed?.hash, value.hash) ||
+      this.snapshot.invalidRecords.some(({ key }) => key === this.key)
+    )
+      this.installLocal(value);
     return value;
   }
 
@@ -858,6 +845,7 @@ export class WorkspaceSessionDeviceStore {
       this.snapshot.invalidRecords,
       invalidRecordsValue,
     );
+    this.indexed = next;
     if (!recordChanged && !invalidChanged) return;
     const previousInvalid = new Map(
       this.snapshot.invalidRecords.map((record) => [
@@ -865,7 +853,6 @@ export class WorkspaceSessionDeviceStore {
         record.message,
       ]),
     );
-    this.indexed = next;
     this.snapshot = freezeSnapshot({
       ...this.snapshot,
       device: next?.record ?? null,
@@ -918,8 +905,8 @@ function validateValidIds(
 }
 
 async function confirmedMissingSessionIds(
-  kv: WorkspaceSessionKv,
   candidates: readonly string[],
+  fetchValue: WorkspaceSessionKv["kvFetch"],
 ): Promise<ReadonlySet<string>> {
   const missing = new Set<string>();
   // Bound in-flight GETs independently of the device attachment bound.
@@ -928,7 +915,7 @@ async function confirmedMissingSessionIds(
     const results = await Promise.all(
       chunk.map(async (id) => ({
         id,
-        value: await kv.kvFetch(workspaceSessionKey(id)),
+        value: await fetchValue(workspaceSessionKey(id)),
       })),
     );
     for (const { id, value } of results) {

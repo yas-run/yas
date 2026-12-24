@@ -52,8 +52,9 @@ doesn't force a healthy session to reconnect.
 Workspace persistence starts from the restored server document, including when
 pane restoration completes synchronously. This keeps the first layout edit
 (such as tiling Manage) from being mistaken for an already-saved baseline.
-Pending debounced edits are flushed on page hide or when the document becomes
-hidden, as well as when switching away from the workspace.
+Attached browsers apply watched layout changes in place. Pending edits are
+flushed on page hide, when the document becomes hidden, or when switching
+away from the workspace.
 
 In iOS/iPadOS Safari tabs, a fixed opaque top strip helps
 suppress the system scroll-edge blur. It follows the palette, sits above

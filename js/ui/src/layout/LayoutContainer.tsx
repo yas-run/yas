@@ -10,6 +10,7 @@ import {
   createSignal,
   createEffect,
   createMemo,
+  flush,
   onSettled,
   onCleanup,
   untrack,
@@ -30,11 +31,13 @@ import type {
   SessionId,
   SurfaceId,
   TerminalPalette,
+  WorkspaceSessionKvEntry,
   YasSurface,
 } from "@yas-run/core";
 import { measureCell } from "@yas-run/core";
 import type {
   LayoutNode,
+  LayoutPane,
   LayoutChild,
   LayoutSplit,
   LayoutLeaf,
@@ -45,6 +48,7 @@ import {
   clampRect,
   LAYOUT_MAX_PANES,
   leafCount,
+  sameLayoutTree,
   withChild,
 } from "@yas-run/core/layout";
 import type { LayoutAssignments, WorkspaceLayout } from "./store";
@@ -86,6 +90,7 @@ import {
   startPanePointerDrag,
   tileDragAssignment,
 } from "../ide/tileDrag";
+import type { OpenTab } from "../ide/openTabs";
 import { resolveTab, stripConn, tabId } from "../ide/tabRegistry";
 import { ResizeHandle } from "./ResizeHandle";
 import {
@@ -95,6 +100,7 @@ import {
 } from "./PersistentPanes";
 import {
   identifyLayoutChildren,
+  retainAssignedLeaves,
   type IdentifiedLayoutChild,
 } from "./childIdentity";
 import {
@@ -111,7 +117,6 @@ import { registerPrefixAction } from "../keyPrefix";
 import type { SurfaceTouchMode, SurfaceZoomMode } from "../storage";
 import {
   floatingLayerStackingStyle,
-  floatingFrameNodes,
   floatingDropAppendsWindow,
   floatingPaneIds,
   floatingWindowTitle,
@@ -128,6 +133,7 @@ import {
   togglePaneFloating,
   type FloatingDragMode,
   type FloatingResizeEdge,
+  type PanePlacement,
 } from "./floatingWindow";
 import {
   pruneUnassignedPanes,
@@ -142,7 +148,7 @@ import {
   type SpatialPaneRect,
 } from "./spatialNavigation";
 import { balanceLayout, resizePaneInDirection } from "./directionalResize";
-import { moveViewIntoStack, type ViewMovement } from "./viewMovement";
+import { moveViewIntoStack } from "./viewMovement";
 import {
   movePaneBeside,
   movePaneInDirection,
@@ -150,6 +156,7 @@ import {
   paneParentLayout,
   setPaneLayout,
   splitPaneWithAssignment,
+  swapPaneLeaves,
   togglePaneSplit,
   type LayoutMutation,
   type TiledLayout,
@@ -157,6 +164,7 @@ import {
 import { terminalFocusRequest } from "./terminalFocus";
 import {
   mergeUniquePaneAssignments,
+  sameAssignments,
   uniquePaneValues,
 } from "./assignmentOwnership";
 
@@ -181,27 +189,21 @@ function resolveLeafFontSize(leaf: LayoutLeaf, baseFontSize: number): number {
   return Math.max(6, Math.min(72, Math.round(resolved)));
 }
 
-function sameAssignments(
-  left: LayoutAssignments,
-  right: LayoutAssignments,
-): boolean {
-  const leftKeys = Object.keys(left.assignments);
-  const rightKeys = Object.keys(right.assignments);
-  if (leftKeys.length !== rightKeys.length) return false;
-  for (const key of leftKeys) {
-    if (left.assignments[key] !== right.assignments[key]) return false;
-  }
-  return true;
-}
-
 export interface TerminalPaneReservation {
-  rows: number;
-  cols: number;
-  /** Fill the measured pane. False means the layout changed meanwhile. */
-  commit: (assignment: string) => boolean;
-  /** Remove a newly inserted pane, or release an existing empty pane. */
+  /** A hidden pane still owns its launch while the caller uses fallback dimensions. */
+  size: { rows: number; cols: number } | null;
+  /** Fill the reserved pane or focus an existing placement. Return false
+   * when the destination is no longer available and the caller must retry.
+   * A removed pane or disposed layout must not reopen or take focus. */
+  commit: (assignment: string) => boolean | "removed";
+  /** Remove a failed command or inserted pane, or release an empty launcher. */
   cancel: () => void;
 }
+
+/** Park a displayed pane or close an unresolved tab reservation. */
+export type ClearPaneAssignment = (
+  target: string | { reservedTab: string },
+) => void;
 
 export type ReserveTerminalPane = (
   paneId: string,
@@ -232,6 +234,16 @@ export function LayoutContainer(props: {
   lruSessionIds: readonly SessionId[];
   /** Live surface keys ("connectionId:surfaceId") for cleanup of dead surface assignments. */
   liveSurfaceKeys?: readonly string[];
+  /** Tab records mirrored independently of the workspace layout watch. */
+  openTabs?: readonly OpenTab[];
+  /** Locally closed tabs awaiting confirmation from the registry watch. */
+  closingTabRefs?: ReadonlySet<string>;
+  /** A newer registry snapshot can invalidate a point read during restore. */
+  acceptTabRead?: (assignment: string, revision: bigint) => boolean;
+  tabMetadata?: (
+    connectionId: string,
+    id: string,
+  ) => WorkspaceSessionKvEntry | undefined;
   /** Additional session IDs to keep visible (e.g. side panel thumbnails). */
   extraVisibleSessions?: readonly SessionId[];
   manageVisibility?: boolean;
@@ -243,14 +255,14 @@ export function LayoutContainer(props: {
   storedFocusedPaneId?: string | null;
   storedSoloedPaneId?: string | null;
   onSoloedPaneChange?: (paneId: string | null) => void;
-  /** Changes when another backend workspace is attached. */
+  /** Changes when a new backend layout snapshot should replace local state. */
   restoreKey?: string;
   /** Authoritative stable refs are reported intact, including after resolve. */
   onUnresolvedAssignmentsChange?: (
     assignments: Readonly<Record<string, string>>,
   ) => void;
   /** Called when the current restore pass settles (or immediately when empty). */
-  onAssignmentsResolved?: (resolved: boolean) => void;
+  onAssignmentsResolved?: (resolved: boolean, creating: boolean) => void;
   onFocusSession: (id: SessionId | null) => void;
   onCreateInPane?: (
     paneId: string,
@@ -272,6 +284,8 @@ export function LayoutContainer(props: {
   onAddManagedWindow?: (
     fn: (assignment: string) => boolean,
   ) => void | (() => void);
+  /** A user has chosen the placement of a window, overriding automatic insertion. */
+  onWindowMoved?: (assignment: string) => void;
   onMoveSessionToPane?: (
     fn: (sessionId: SessionId, targetPaneId: string) => void,
   ) => void;
@@ -301,7 +315,7 @@ export function LayoutContainer(props: {
   ) => void | (() => void);
   /** Reserve and measure a terminal's final pane before its server CREATE. */
   onReserveTerminalPane?: (fn: ReserveTerminalPane) => void | (() => void);
-  onClearPaneAssignment?: (fn: (paneId: string) => void) => void;
+  onClearPaneAssignment?: (fn: ClearPaneAssignment) => void;
   /** Reset a manager with no remaining windows to one empty tiling pane. */
   onCollapseToSingle?: (assignment: string | null) => void;
   onFocusedPaneChange?: (paneId: string | null) => void;
@@ -362,7 +376,8 @@ export function LayoutContainer(props: {
   const liveSessionIds = createMemo(() =>
     liveSessions().map((session) => session.id),
   );
-  const [surfaceTitleRevision, setSurfaceTitleRevision] = createSignal(0);
+  const [surfaceCatalogueRevision, setSurfaceCatalogueRevision] =
+    createSignal(0);
   createEffect(
     () => workspaceState().connections,
     (connections) => {
@@ -372,7 +387,7 @@ export function LayoutContainer(props: {
         if (connection) {
           releases.push(
             connection.surfaceStore.onChange(() =>
-              setSurfaceTitleRevision((revision) => revision + 1),
+              setSurfaceCatalogueRevision((revision) => revision + 1),
             ),
           );
         }
@@ -387,7 +402,7 @@ export function LayoutContainer(props: {
     }
     const parsed = parseSurfaceAssignment(assignment);
     if (parsed) {
-      surfaceTitleRevision();
+      surfaceCatalogueRevision();
       const surface = workspace
         .getConnection(parsed.connectionId)
         ?.surfaceStore.getSurfaces()
@@ -408,7 +423,15 @@ export function LayoutContainer(props: {
   // A terminal is created only after its destination has real browser
   // geometry. Keep those deliberately empty leaves out of the ordinary empty
   // pane compactor until CREATE either commits the session or fails.
-  const pendingTerminalLeaves = new Set<LayoutLeaf>();
+  interface PendingTerminal {
+    leaf: LayoutLeaf;
+    removed?: PanePlacement | "closed";
+  }
+  const pendingTerminalLeaves = new Map<LayoutLeaf, PendingTerminal>();
+  // A font or command edit replaces an immutable leaf. Keep the frame
+  // and divider handles that belong to its surviving occupant.
+  const leafKeys = new WeakMap<LayoutLeaf, LayoutLeaf>();
+  const leafKey = (leaf: LayoutLeaf) => leafKeys.get(leaf) ?? leaf;
   const [pendingTerminalRevision, setPendingTerminalRevision] = createSignal(0);
   const touchPendingTerminals = () =>
     setPendingTerminalRevision((revision) => revision + 1);
@@ -421,6 +444,11 @@ export function LayoutContainer(props: {
     untrack(paneIds),
   );
   const [pendingRefsRevision, setPendingRefsRevision] = createSignal(0);
+  // The workspace watch can name a new window before this client sees
+  // its terminal, surface or tab registry entry.
+  const awaitingCatalogue = new Set<string>();
+  // A command reserves its pane only until its first placement.
+  const retiredCommands = new WeakSet<LayoutLeaf>();
   const [resolvingRefs, setResolvingRefs] = createSignal(
     Object.keys(pendingRefs).length > 0,
   );
@@ -443,6 +471,41 @@ export function LayoutContainer(props: {
 
   function touchPendingRefs(): void {
     setPendingRefsRevision((revision) => revision + 1);
+  }
+
+  // Ordinary opens must preserve both watched references and pending
+  // terminal creates. Command leaves also need to mount and keep their slot
+  // before CREATE starts, but must be free to launch their own terminal.
+  const reservations = createMemo(() => {
+    pendingRefsRevision();
+    pendingTerminalRevision();
+    const pending = new Set(Object.keys(pendingRefs));
+    const commands: string[] = [];
+    let creating = false;
+    for (const { id, leaf } of panes()) {
+      if (pendingTerminalLeaves.has(leaf)) {
+        pending.add(id);
+        creating = true;
+      } else if (leaf.command && !pending.has(id)) commands.push(id);
+    }
+    const occupied = commands.length
+      ? new Set([...pending, ...commands])
+      : pending;
+    return { pending, occupied, creating };
+  });
+
+  function canCreateTerminal(paneId: string): boolean {
+    return (
+      layoutState().assignments[paneId] == null &&
+      !reservations().pending.has(paneId)
+    );
+  }
+
+  function paneOccupied(paneId: string): boolean {
+    return (
+      layoutState().assignments[paneId] != null ||
+      reservations().occupied.has(paneId)
+    );
   }
 
   function forgetPendingRef(paneId: string): void {
@@ -473,34 +536,33 @@ export function LayoutContainer(props: {
   );
 
   let lastLayout = untrack(() => props.layout);
+  let lastRestoreKey = untrack(() => props.restoreKey);
 
-  // React to external layout changes.
+  // A watched snapshot brings its own assignments. Only a locally selected
+  // layout should carry the old occupants over in pane order.
   createTrackedEffect(() => {
     const layout = props.layout;
+    const restoreKey = props.restoreKey;
+    if (restoreKey !== lastRestoreKey) {
+      lastRestoreKey = restoreKey;
+      lastLayout = layout;
+      untrack(() => restoreLayout(layout));
+      return;
+    }
     if (layout === lastLayout) return;
 
-    const currentPanes = enumeratePanes(root());
-    const nextRoot = layout.root;
-    const nextPanes = enumeratePanes(nextRoot);
-    const nextPending: Record<string, string> = {};
-    for (let index = 0; index < currentPanes.length; index++) {
-      const ref = pendingRefs[currentPanes[index].id];
-      const target = nextPanes[index];
-      if (ref && target) nextPending[target.id] = ref;
-    }
-    pendingRefs = nextPending;
+    const next = carryAssignmentsToPanes({
+      currentPanes: panes(),
+      nextPanes: enumeratePanes(layout.root),
+      previous: layoutState(),
+      liveSessionIds: liveSessionIds(),
+      stableRefs: pendingRefs,
+    });
+    pendingRefs = next.stableRefs ?? {};
     touchPendingRefs();
-
     lastLayout = layout;
-    setRoot(nextRoot);
-    setLayoutState(
-      carryAssignmentsToPanes({
-        currentPanes,
-        nextPanes,
-        previous: layoutState(),
-        liveSessionIds: liveSessionIds(),
-      }),
-    );
+    setRoot(layout.root);
+    setLayoutState({ assignments: next.assignments });
   });
 
   const knownSessionIds = createMemo(() => sessions().map((s) => s.id));
@@ -509,31 +571,31 @@ export function LayoutContainer(props: {
   // beside its ephemeral live assignment even after success, so a transport
   // generation can remap native handles to new browser-local aliases. Only an
   // explicit pane edit removes or moves it.
-  const tabFetchesInFlight = new Set<string>();
-  const settledTabLookups = new Map<string, string>();
-  let restoreGeneration = 0;
-  function applyResolvedTab(
-    paneId: string,
-    ref: string,
-    generation: number,
-    assignment: string | null,
-  ) {
-    if (generation !== restoreGeneration) return;
-    if (pendingRefs[paneId] !== ref) return;
-    if (assignment) {
-      setLayoutState((prev) => ({
-        assignments: mergeUniquePaneAssignments(
-          prev.assignments,
-          { [paneId]: assignment },
-          paneIds(),
-        ),
-      }));
-    }
+  const tabsByRef = createMemo(
+    () =>
+      new Map(
+        props.openTabs?.map(({ assignment }) => [
+          placementRef(assignment),
+          assignment,
+        ]),
+      ),
+  );
+  // A pane move keeps the read, while a watch hit or a close retires it.
+  // If a remote PUT trailed a missed read and exceeded the inline limit,
+  // its metadata tells us to retry once for that registration.
+  interface TabLookup {
+    connection: ReturnType<typeof workspace.getConnection>;
+    generation: number;
+    metadata?: WorkspaceSessionKvEntry;
+    result?: Awaited<ReturnType<typeof resolveTab>>;
   }
+  let tabLookups = new Map<string, TabLookup>();
 
   createTrackedEffect(() => {
     pendingRefsRevision();
     const entries = Object.entries(pendingRefs);
+    const previousLookups = tabLookups;
+    tabLookups = new Map();
     if (entries.length === 0) {
       setResolvingRefs(false);
       return;
@@ -576,32 +638,62 @@ export function LayoutContainer(props: {
         }
         continue;
       }
+      // A late workspace update can reserve a tab we just closed. Neither
+      // the old registry snapshot nor a point read should reopen it.
+      if (props.closingTabRefs?.has(ref)) continue;
+      // Registration on a remote can trail the layout write on home. A
+      // missed point read must not suppress a later tabs/ watch update.
+      const tab = tabsByRef().get(ref);
+      if (tab) {
+        resolved[paneId] = tab;
+        continue;
+      }
       if (
-        conn?.supportsKv &&
-        (conn.status === "connected" || conn.status === "authenticating") &&
-        !tabFetchesInFlight.has(paneId) &&
-        pendingRefs[paneId] === ref &&
-        settledTabLookups.get(paneId) !== `${ref}\u0000${conn.generation}`
+        untrack(layoutState).assignments[paneId] ||
+        !conn?.supportsKv ||
+        (conn.status !== "connected" && conn.status !== "authenticating")
+      )
+        continue;
+
+      let lookup = previousLookups.get(ref);
+      // A replacement connection can start at the same generation as its
+      // predecessor. Never reuse that host's pending read or cached miss.
+      const connection = workspace.getConnection(parsed.connectionId);
+      const metadata = props.tabMetadata?.(parsed.connectionId, parsed.tabId);
+      if (
+        !lookup ||
+        lookup.connection !== connection ||
+        lookup.generation !== conn.generation ||
+        (lookup.result === null && metadata && metadata !== lookup.metadata)
       ) {
-        const generation = restoreGeneration;
-        const lookupKey = `${ref}\u0000${conn.generation}`;
-        tabFetchesInFlight.add(paneId);
-        waitingForInitialRemoteState = true;
-        resolveTab(workspace, parsed.connectionId, parsed.tabId)
-          .then((assignment) => {
-            settledTabLookups.set(paneId, lookupKey);
-            applyResolvedTab(paneId, ref, generation, assignment);
-          })
-          .catch(() => {
-            // A reconnect will change the workspace snapshot and retry. The
-            // stable ref remains authoritative meanwhile.
-            settledTabLookups.set(paneId, lookupKey);
-          })
-          .finally(() => {
-            if (generation !== restoreGeneration) return;
-            tabFetchesInFlight.delete(paneId);
-            touchPendingRefs();
-          });
+        const request: TabLookup = {
+          connection,
+          generation: conn.generation,
+          metadata,
+        };
+        lookup = request;
+        const settle = (result: TabLookup["result"]) => {
+          if (tabLookups.get(ref) !== request) return;
+          request.result = result;
+          touchPendingRefs();
+        };
+        resolveTab(workspace, parsed.connectionId, parsed.tabId).then(
+          settle,
+          () => settle(null),
+        );
+      }
+      tabLookups.set(ref, lookup);
+      if (lookup.result === undefined) waitingForInitialRemoteState = true;
+      else if (lookup.result) {
+        const { assignment, revision } = lookup.result;
+        if (
+          revision != null &&
+          props.acceptTabRead?.(assignment, revision) === false
+        ) {
+          lookup.result = null;
+          continue;
+        }
+        resolved[paneId] = assignment;
       }
     }
 
@@ -614,9 +706,7 @@ export function LayoutContainer(props: {
         ),
       }));
     }
-    setResolvingRefs(
-      waitingForInitialRemoteState || tabFetchesInFlight.size > 0,
-    );
+    setResolvingRefs(waitingForInitialRemoteState);
   });
 
   // Capture identities for assignments created after hydration as soon as
@@ -657,7 +747,7 @@ export function LayoutContainer(props: {
   // pane assignments to newly created browser aliases for the same terminal.
   const durableSessionKeys = new Map<
     string,
-    { connectionId: string; ref: string }
+    { connectionId: string; ref: string; boot?: bigint | null }
   >();
 
   // Single memo that builds both the session-replacement map (closed →
@@ -667,12 +757,23 @@ export function LayoutContainer(props: {
   // iterating sessions() twice.
   const sessionMaps = createMemo(() => {
     const allSessions = sessions();
+    const boots = new Map(
+      workspaceState()
+        .connections.filter((connection) => connection.ready)
+        .map((connection) => [connection.id, connection.bootGeneration]),
+    );
     // Record every session we've ever seen so we can remap after a
     // remove-then-readd of a connection.
     for (const s of allSessions) {
       if (s.ptyId != null) {
+        // Closed aliases can outlive a reboot and a reused handle. Keep
+        // the boot on which this terminal was last known to be live.
+        const boot =
+          s.state !== "closed" ? boots.get(s.connectionId) : undefined;
+        if (boot == null && durableSessionKeys.has(s.id)) continue;
         durableSessionKeys.set(s.id, {
           connectionId: s.connectionId,
+          boot,
           ref: terminalWorkspaceRefForPtyId(s.connectionId, s.ptyId),
         });
       }
@@ -687,12 +788,19 @@ export function LayoutContainer(props: {
       }
     }
     const replacements = new Map<string, string>();
+    const closedRefs = new Set<string>();
     for (const s of allSessions) {
       if (s.state === "closed") {
-        const key = durableSessionKeys.get(s.id)?.ref;
-        const replacement = key ? liveByKey.get(key) : undefined;
+        const key = durableSessionKeys.get(s.id);
+        if (!key) continue;
+        const replacement = liveByKey.get(key.ref);
+        // A terminal can appear and close between renders. Its native
+        // snapshot still knows the last boot where it was live.
+        const boot = s.bootGeneration ?? key.boot;
         if (replacement && replacement !== s.id) {
           replacements.set(s.id, replacement);
+        } else if (boot != null && boot === boots.get(s.connectionId)) {
+          closedRefs.add(key.ref);
         }
       }
     }
@@ -709,14 +817,14 @@ export function LayoutContainer(props: {
         connectionIds.set(oldId, key.connectionId);
       }
     }
-    return { replacements, connectionIds };
+    return { replacements, connectionIds, closedRefs };
   });
 
   createTrackedEffect(() => {
     if (!connected()) return;
-    // Skip reconciliation while the initial backend-session restore is still
-    // waiting on a present remote's first catalogue.
-    if (resolvingRefs()) return;
+    // Once mounted, the per-connection readiness check protects pending
+    // panes. A slow remote must not hide a close on another connection.
+    if (resolvingRefs() && !initialPlacementPassComplete()) return;
     const p = panes();
     const live = liveSessionIds();
     const known = knownSessionIds();
@@ -732,7 +840,12 @@ export function LayoutContainer(props: {
         .connections.filter((c) => c.ready)
         .map((c) => c.id),
     );
+    // The catalogue can insert a sibling during this same reactive turn.
+    // The setter already sees the new assignments while panes() still has
+    // the old paths. Reconcile on the next run with a matching snapshot.
+    const state = layoutState();
     setLayoutState((previous) => {
+      if (previous !== state) return previous;
       const next = reconcileAssignments({
         panes: p,
         previous,
@@ -743,7 +856,15 @@ export function LayoutContainer(props: {
         sessionReplacements: replacements,
         sessionConnectionIds: sessionConns,
       });
-      return sameAssignments(previous, next) ? previous : next;
+      if (sameAssignments(previous.assignments, next.assignments))
+        return previous;
+      // A peer's terminal close can arrive before its layout update. Remove
+      // that command with its occupant instead of starting it again.
+      for (const { id, leaf } of p) {
+        if (leaf.command && previous.assignments[id] && !next.assignments[id])
+          retiredCommands.add(leaf);
+      }
+      return next;
     });
   });
 
@@ -757,12 +878,11 @@ export function LayoutContainer(props: {
   );
 
   // focusedPaneId is the single source of truth for which pane is active.
-  function restoredSoloedPaneId(): string | null {
+  function restoredSoloedPaneId(ids = paneIds()): string | null {
     const stored = props.storedSoloedPaneId;
-    const ids = paneIds();
     return stored && ids.length > 1 && ids.includes(stored) ? stored : null;
   }
-  const [focusedPaneId, setFocusedPaneId] = createSignal<string | null>(
+  const [focusedPaneId, setFocus] = createSignal<string | null>(
     untrack(() => {
       const solo = restoredSoloedPaneId();
       if (solo) return solo;
@@ -779,7 +899,22 @@ export function LayoutContainer(props: {
     }),
   );
   let layoutElement!: HTMLDivElement;
-  let recentPaneIds: string[] = [];
+  const initialFocus = untrack(focusedPaneId);
+  const [recentPaneIds, setRecentPaneIds] = createSignal<string[]>(
+    initialFocus ? [initialFocus] : [],
+  );
+  // A peer can replace the selected tab without changing its path. Refresh
+  // its position in the remapped history even if the focus signal is equal.
+  function setFocusedPaneId(paneId: string | null) {
+    setFocus(paneId);
+    if (!paneId) return;
+    setRecentPaneIds((ids) =>
+      ids[0] === paneId
+        ? ids
+        : [paneId, ...ids.filter((candidate) => candidate !== paneId)],
+    );
+  }
+
   /** Sway-style layout intent, consumed by the next populated open. */
   const [nextSplitDirection, setNextSplitDirection] =
     createSignal<TiledLayout | null>(null);
@@ -839,40 +974,173 @@ export function LayoutContainer(props: {
     });
   });
 
-  createEffect(focusedPaneId, (paneId) => {
-    if (!paneId) return;
-    recentPaneIds = [
-      paneId,
-      ...recentPaneIds.filter((candidate) => candidate !== paneId),
-    ];
-  });
-
-  // A new attached workspace can reuse the same component instance.
-  // Reset its ephemeral assignments atomically and begin a fresh resolution
-  // generation so a late tab lookup from the previous session cannot land.
-  let lastRestoreKey = untrack(() => props.restoreKey);
-  createTrackedEffect(() => {
-    const restoreKey = props.restoreKey;
-    if (restoreKey === lastRestoreKey) return;
-    lastRestoreKey = restoreKey;
-    pendingTerminalLeaves.clear();
-    touchPendingTerminals();
-    setParkedPlacements(props.storedParkedPlacements ?? {});
-    restoreGeneration += 1;
-    tabFetchesInFlight.clear();
-    settledTabLookups.clear();
-    pendingRefs = uniquePaneValues(props.storedAssignments ?? {}, paneIds());
-    touchPendingRefs();
-    setResolvingRefs(Object.keys(pendingRefs).length > 0);
-    const ids = paneIds();
-    const assignments: Record<string, null> = {};
-    for (const id of ids) assignments[id] = null;
-    setLayoutState({ assignments });
-    const storedFocus = restoredSoloedPaneId() ?? props.storedFocusedPaneId;
-    setFocusedPaneId(
-      storedFocus && ids.includes(storedFocus) ? storedFocus : (ids[0] ?? null),
+  // Both keyboard navigation and floating stacking order are local. When
+  // pane paths change, keep their history attached to the surviving views.
+  function remapPaneHistory(
+    paths: ReadonlyMap<string, string>,
+    nextRoot: LayoutNode,
+  ) {
+    const history = [...untrack(recentPaneIds)];
+    const selected = untrack(tabMemory);
+    // Keep a surviving pane from each visible tab. The tab can itself
+    // be a split whose last focused pane was closed by a peer.
+    function rememberVisible(
+      node: LayoutNode,
+      path: string,
+    ): string | undefined {
+      if (node.type === "leaf") return paths.has(path) ? path : undefined;
+      const grouped =
+        node.direction === "tabs" || node.direction === "stacking";
+      let visible: string | undefined;
+      node.children.forEach(({ node }, i) => {
+        const child = path ? `${path}.${i}` : String(i);
+        const survivor = rememberVisible(node, child);
+        if (!grouped) visible ??= survivor;
+        else if (i === (selected[path] ?? 0) && survivor) {
+          visible = survivor;
+          // An unvisited group starts with its first child. A visited
+          // group keeps its place ahead of previously selected tabs.
+          const index = history.findIndex(
+            (id) => id === child || id.startsWith(child + "."),
+          );
+          if (index < 0) history.push(survivor);
+          else if (!paths.has(history[index])) history[index] = survivor;
+        }
+      });
+      return visible;
+    }
+    const previousRoot = untrack(root);
+    rememberVisible(previousRoot, "");
+    setRecentPaneIds(
+      [...new Set(history)].flatMap((id) => paths.get(id) ?? []),
     );
-  });
+    setRaiseOrder((order) => {
+      if (!order.length) return order;
+      // A peer can move a tab between two surviving frames. Keep stacking
+      // order on the same frame owners as pointer capture.
+      if (
+        previousRoot.type !== "split" ||
+        previousRoot.direction !== "workspace" ||
+        nextRoot.type !== "split" ||
+        nextRoot.direction !== "workspace"
+      )
+        return [];
+      const before = identifyLayoutChildren([], previousRoot.children, leafKey);
+      const after = identifyLayoutChildren(before, nextRoot.children, leafKey);
+      const positions = new Map<object, string>();
+      after.forEach(({ key, child }, index) => {
+        if (child.rect) positions.set(key, String(index));
+      });
+      return order.flatMap(
+        (id) => positions.get(before[Number(id)]?.key) ?? [],
+      );
+    });
+    // The first entry tracks focus. If its pane closed, rememberVisible
+    // may have substituted a surviving sibling from the same active tab.
+    return paths.get(history[0]);
+  }
+
+  function restoreLayout(layout: WorkspaceLayout) {
+    // Keep each surviving view mounted, even if a split changed its path.
+    // Locally opened editor/web tabs may not have a pending ref yet.
+    const previousRefs = { ...pendingRefs };
+    const previous = layoutState().assignments;
+    for (const [id, value] of Object.entries(previous)) {
+      if (!value || previousRefs[id]) continue;
+      const ref = placementRef(value);
+      if (ref) previousRefs[id] = ref;
+    }
+    const ids = enumeratePanes(layout.root).map(({ id }) => id);
+    const nextRefs = uniquePaneValues(props.storedAssignments ?? {}, ids);
+    // Until CREATE returns, a command has no ref. Its retained leaf still
+    // identifies the pane that owns local focus and tab selection.
+    const oldPanes = new Map<string | LayoutLeaf, LayoutPane>(
+      panes().map((pane) => [previousRefs[pane.id] ?? pane.leaf, pane]),
+    );
+    const nextRoot = retainAssignedLeaves(
+      root(),
+      previousRefs,
+      layout.root,
+      nextRefs,
+      {
+        has: (leaf) => pendingTerminalLeaves.has(leaf),
+        reconfigure(from, to) {
+          const launch = pendingTerminalLeaves.get(from)!;
+          pendingTerminalLeaves.delete(from);
+          launch.leaf = to;
+          pendingTerminalLeaves.set(to, launch);
+          oldPanes.set(to, oldPanes.get(from)!);
+        },
+      },
+    );
+    const assignments: Record<string, string | null> = {};
+    const paths = new Map<string, string>();
+    let moved = false;
+    awaitingCatalogue.clear();
+    for (const { id, leaf } of enumeratePanes(nextRoot)) {
+      const ref = nextRefs[id];
+      const old = oldPanes.get(ref ?? leaf);
+      if (old) {
+        if (old.leaf !== leaf) leafKeys.set(leaf, leafKey(old.leaf));
+        paths.set(old.id, id);
+        if (old.id !== id) moved = true;
+      }
+      assignments[id] = ref && old ? (previous[old.id] ?? null) : null;
+      if (!assignments[id] && ref) awaitingCatalogue.add(ref);
+    }
+    // A structural change can detach the old slot before PersistentPanes
+    // reattaches its contents. Remember the exact control (e.g. editor search)
+    // while it still owns focus, ahead of the slot's default focus fallback.
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && layoutElement.contains(active)) {
+      queueMicrotask(() => {
+        if (
+          layoutAlive &&
+          props.manageVisibility !== false &&
+          document.activeElement === document.body &&
+          active.isConnected &&
+          active.closest("[data-yas-pane-focused]")
+        ) {
+          active.focus({ preventScroll: true });
+        }
+      });
+    }
+    // Resizing and soloing leave the reference map intact. Avoid restarting
+    // tab fetches or waiting for catalogue resolution on every mouse move.
+    const refsChanged = !sameAssignments(pendingRefs, nextRefs);
+    const visibleFocus =
+      refsChanged || moved ? remapPaneHistory(paths, nextRoot) : undefined;
+    if (refsChanged) {
+      pendingRefs = nextRefs;
+      touchPendingRefs();
+      setResolvingRefs(Object.keys(pendingRefs).length > 0);
+    }
+    setRoot(nextRoot);
+    setLayoutState({ assignments });
+    setParkedPlacements(props.storedParkedPlacements ?? {});
+    // The solo path belongs to the incoming tree. Install them together so
+    // the local tree-change effect cannot clear a freshly received solo.
+    const solo = restoredSoloedPaneId(ids);
+    soloRoot = nextRoot;
+    setSoloedPaneId(solo);
+    const focused = focusedPaneId();
+    const storedFocus =
+      solo ??
+      (focused && paths.get(focused)) ??
+      // A reordered tab can reuse a closed pane's path. Prefer the
+      // surviving sibling over a pane moved here from another tab,
+      // including a pending command that has no stable reference yet.
+      (focused && [...paths.values()].includes(focused)
+        ? visibleFocus
+        : undefined) ??
+      focused ??
+      props.storedFocusedPaneId;
+    setFocusedPaneId(
+      storedFocus && ids.includes(storedFocus)
+        ? storedFocus
+        : (visibleFocus ?? ids[0] ?? null),
+    );
+  }
 
   /**
    * The soloed pane: rendered filling the workspace, siblings hidden.
@@ -907,18 +1175,12 @@ export function LayoutContainer(props: {
   // change of shape drops the solo rather than soloing whatever now sits at
   // that path.
   let soloRoot = untrack(root);
-  let soloRestoreKey = untrack(() => props.restoreKey);
   createEffect(
-    () => [root(), paneIds(), props.restoreKey] as const,
-    ([currentRoot, ids, restoreKey]) => {
+    () => [root(), paneIds()] as const,
+    ([currentRoot, ids]) => {
       const solo = untrack(soloedPaneId);
       const treeChanged = currentRoot !== soloRoot;
       soloRoot = currentRoot;
-      if (restoreKey !== soloRestoreKey) {
-        soloRestoreKey = restoreKey;
-        setSoloedPaneId(untrack(restoredSoloedPaneId));
-        return;
-      }
       if (solo && (treeChanged || !ids.includes(solo) || ids.length < 2)) {
         setSoloedPaneId(null);
       }
@@ -935,41 +1197,81 @@ export function LayoutContainer(props: {
   // empty-workspace launcher, never a gap beside a real window.
   createTrackedEffect(() => {
     pendingTerminalRevision();
-    if (resolvingRefs() || !initialPlacementPassComplete()) return;
+    pendingRefsRevision();
+    if (!initialPlacementPassComplete()) return;
     const previous = layoutState();
     const snapshots = workspaceState().connections;
-    const unavailableRef = Object.entries(pendingRefs).some(([paneId, ref]) => {
-      if (previous.assignments[paneId] != null) return false;
+    // Reserve only the affected leaves. One late catalogue must not leave
+    // holes elsewhere when another terminal or surface closes.
+    const retained = new Set(pendingTerminalLeaves.keys());
+    for (const { id, leaf } of panes()) {
+      const ref = pendingRefs[id];
+      if (!ref) continue;
+      // The resolver can have queued the live assignment in this turn.
+      // Keep the reservation until it is visible in the same snapshot.
+      if (previous.assignments[id] != null) {
+        awaitingCatalogue.delete(ref);
+        continue;
+      }
       const parsed = parseWorkspaceRef(ref);
-      if (!parsed) return true;
-      return !snapshots.find(
-        (connection) =>
-          connection.id === parsed.connectionId && connection.ready,
-      );
-    });
-    // A disconnected remote is not an authoritative empty pane. Preserve its
-    // branch and stable ref for reconnect instead of publishing a destructive
-    // cross-remote layout edit. Ready connections are authoritative, so refs
-    // absent from their first complete catalogue may be compacted normally.
-    if (unavailableRef) return;
+      // The layout can trail both creation and close. A surface can even
+      // come and go between renders without ever getting a live alias.
+      let closed = false;
+      if (parsed?.kind === "terminal")
+        closed = sessionMaps().closedRefs.has(ref);
+      if (parsed?.kind === "surface") {
+        surfaceCatalogueRevision();
+        const store = workspace.getConnection(
+          parsed.connectionId,
+        )?.surfaceStore;
+        const surfaceId = surfaceIdForWorkspaceRef(parsed);
+        // Hiding app windows empties this client's display list while the
+        // server still reports the surface. Keep its shared assignment.
+        if (store?.getSurfaces().has(surfaceId)) {
+          retained.add(leaf);
+          continue;
+        }
+        closed = store?.wasSurfaceDestroyed(surfaceId) ?? false;
+      }
+      if (
+        (awaitingCatalogue.has(ref) && !closed) ||
+        !parsed ||
+        // Tab registration can follow even the initial workspace snapshot
+        // and a completed point lookup on a ready connection.
+        parsed.kind === "tab" ||
+        !snapshots.some((c) => c.id === parsed.connectionId && c.ready)
+      ) {
+        retained.add(leaf);
+      } else {
+        if (closed && leaf.command) retiredCommands.add(leaf);
+        // Pruning keeps launchers and command leaves. A dead native ref
+        // would reserve either one indefinitely and suppress its command.
+        forgetPendingRef(id);
+      }
+    }
     const compacted = pruneUnassignedPanes(
       root(),
       previous.assignments,
-      pendingTerminalLeaves,
+      retained,
+      retiredCommands,
     );
     if (!compacted) return;
 
     const nextPending: Record<string, string> = {};
-    for (const [oldPaneId, ref] of Object.entries(pendingRefs)) {
-      const nextPaneId = compacted.paneIdMap.get(oldPaneId);
-      if (nextPaneId && compacted.assignments[nextPaneId] != null) {
+    for (const { id, leaf } of panes()) {
+      const ref = pendingRefs[id];
+      const nextPaneId = compacted.paneIdMap.get(id);
+      if (
+        ref &&
+        nextPaneId &&
+        (previous.assignments[id] != null || retained.has(leaf))
+      ) {
         nextPending[nextPaneId] = ref;
       }
     }
-    const previousFocus = untrack(focusedPaneId);
     const nextPanes = enumeratePanes(compacted.root);
     const nextFocus =
-      (previousFocus ? compacted.paneIdMap.get(previousFocus) : null) ??
+      remapPaneHistory(compacted.paneIdMap, compacted.root) ??
       nextPanes.find(({ id }) => compacted.assignments[id] != null)?.id ??
       nextPanes[0]?.id ??
       null;
@@ -1010,23 +1312,52 @@ export function LayoutContainer(props: {
     },
   );
 
+  function paneOwner(value: string): string | undefined {
+    const ids = paneIds();
+    const previous = layoutState().assignments;
+    const shown = ids.find((id) => previous[id] === value);
+    if (shown) return shown;
+    const ref = placementRef(value);
+    if (!ref) return;
+    return ids.find((id) => previous[id] == null && pendingRefs[id] === ref);
+  }
+
+  // A local open or drop may supply the assignment before the catalogue
+  // watch does. Return the updated map too, since a move in this same turn
+  // would otherwise read an empty source until Solid flushes the write.
+  function resolvePaneOwner(value: string) {
+    const pane = paneOwner(value);
+    if (!pane) return;
+    const previous = layoutState().assignments;
+    if (previous[pane] === value) return { pane, assignments: previous };
+    awaitingCatalogue.delete(pendingRefs[pane]);
+    // Let Workspace register an explicitly opened tab even if its registry
+    // entry was missing. Native assignments keep their stable identities.
+    if (isTileAssignment(value) || isWebAssignment(value))
+      forgetPendingRef(pane);
+    const next = setLayoutState((prev) => ({
+      assignments: { ...prev.assignments, [pane]: value },
+    }));
+    return { pane, assignments: next.assignments };
+  }
+
+  function focusExistingPane(value: string): boolean {
+    const owner = resolvePaneOwner(value);
+    if (!owner) return false;
+    focusPane(owner.pane);
+    return true;
+  }
+
   // Allow Workspace to focus a specific session's pane (e.g. from menu).
   // If the session is already visible in a pane, focus that pane.
   // Otherwise swap it into the currently focused pane so sidebar clicks work.
   function focusBySession(sessionId: SessionId) {
-    const paneId = paneIds().find(
-      (id) => layoutState().assignments[id] === sessionId,
-    );
-    if (paneId) {
-      setFocusedPaneId(paneId);
-    } else {
-      if (restoreParkedWindow(sessionId)) return;
-      const fpId = focusedPaneId();
-      if (fpId && layoutState().assignments[fpId] != null) {
-        openInContainer(sessionId, fpId);
-      } else if (fpId) {
-        moveToPane(sessionId, fpId);
-      }
+    if (focusExistingPane(sessionId) || restoreParkedWindow(sessionId)) return;
+    const fpId = focusedPaneId();
+    if (fpId && paneOccupied(fpId)) {
+      openInContainer(sessionId, fpId);
+    } else if (fpId) {
+      moveToPane(sessionId, fpId);
     }
   }
 
@@ -1037,69 +1368,40 @@ export function LayoutContainer(props: {
     },
   );
 
+  // A peer can remove a target during a drag or terminal CREATE. Resolve
+  // its replacement before splitting so a stale path cannot turn a split
+  // into an assignment that evicts the remaining occupant.
+  function currentPaneId(requested: string): string {
+    const ids = paneIds();
+    if (ids.includes(requested)) return requested;
+    const focused = focusedPaneId();
+    return focused && ids.includes(focused) ? focused : (ids[0] ?? requested);
+  }
+
   function moveToPane(
     value: string,
     targetPaneId: string,
     fromPaneId?: string,
   ) {
-    // Guard against a stale pane id (e.g. a caller still holding a pane path
-    // from a previous layout): writing the tile to a non-existent pane would
-    // silently render nothing. Fall back to the focused pane, then the first.
     const valid = paneIds();
-    let pane = targetPaneId;
-    if (!valid.includes(pane)) {
-      const fp = focusedPaneId();
-      pane = fp && valid.includes(fp) ? fp : (valid[0] ?? targetPaneId);
-    }
-    const directSource =
-      fromPaneId &&
-      fromPaneId !== pane &&
-      valid.includes(fromPaneId) &&
-      layoutState().assignments[fromPaneId] === value
-        ? fromPaneId
-        : null;
-    if (directSource && layoutState().assignments[pane] != null) {
-      const movement = moveViewIntoStack(
-        root(),
-        layoutState().assignments,
-        directSource,
-        pane,
-      );
-      if (movement) {
-        applyLayoutMutation(movement);
-        return;
+    const pane = currentPaneId(targetPaneId);
+    // A peer may have moved or parked the dragged view. Both kinds of
+    // center drop use its current owner, irrespective of the source path.
+    if (fromPaneId && openTabInPane(value, pane)) return;
+    const owner = resolvePaneOwner(value);
+    const previous = owner?.assignments ?? layoutState().assignments;
+    const source = owner?.pane === pane ? undefined : owner?.pane;
+    // A locally opened tab may not yet have a stable ref. Move the
+    // displaced pane's ref independently so both owners stay in sync.
+    const sourceRef = source && pendingRefs[source];
+    const targetRef = pendingRefs[pane];
+    if (sourceRef || (targetRef && previous[pane] !== value)) {
+      if (sourceRef) pendingRefs[pane] = sourceRef;
+      else delete pendingRefs[pane];
+      if (source) {
+        if (targetRef) pendingRefs[source] = targetRef;
+        else delete pendingRefs[source];
       }
-    }
-    const markedSource =
-      fromPaneId &&
-      fromPaneId !== pane &&
-      valid.includes(fromPaneId) &&
-      layoutState().assignments[fromPaneId] === value
-        ? fromPaneId
-        : undefined;
-    const effectiveSource =
-      markedSource ??
-      (isSurfaceAssignment(value)
-        ? valid.find(
-            (paneId) =>
-              paneId !== pane && layoutState().assignments[paneId] === value,
-          )
-        : undefined);
-    const sourcePending = effectiveSource
-      ? pendingRefs[effectiveSource]
-      : undefined;
-    const targetPending = pendingRefs[pane];
-    // Batched (like splitPane): unbatched, the assignment write flushes
-    // independently from its stable identity and lets the identity-capture
-    // effect restore the old occupant over a drop. The still-focused OLD
-    // pane's focus effect can also re-assert DOM focus before focus moves,
-    // stealing the caret on every cross-pane open (Explorer click, dock
-    // restore). Publish the ref edit, assignment and focus as one state.
-    forgetPendingRef(pane);
-    if (effectiveSource && sourcePending) {
-      pendingRefs[pane] = sourcePending;
-      if (targetPending) pendingRefs[effectiveSource] = targetPending;
-      else delete pendingRefs[effectiveSource];
       touchPendingRefs();
     }
     setLayoutState((prev) => {
@@ -1107,12 +1409,23 @@ export function LayoutContainer(props: {
         prev.assignments,
         value,
         pane,
-        fromPaneId,
+        source,
         valid,
       );
       return assignments ? { ...prev, assignments } : prev;
     });
-    setFocusedPaneId(pane);
+    if (source) {
+      props.onWindowMoved?.(value);
+      const displaced = previous[pane];
+      if (displaced) props.onWindowMoved?.(displaced);
+      // Move pending launches and command settings with their owners.
+      // Leaving a command in the newly empty slot would start it again.
+      const current = root();
+      soloRoot = swapPaneLeaves(current, source, pane);
+      if (sameLayoutTree(current, soloRoot)) setRoot(soloRoot);
+      else updateRoot(soloRoot);
+    }
+    focusPane(pane);
   }
 
   function moveSessionToPane(sessionId: SessionId, targetPaneId: string) {
@@ -1137,17 +1450,47 @@ export function LayoutContainer(props: {
     sourcePaneId: string,
     activate: boolean,
   ): boolean {
-    const previous = layoutState();
-    const sourceValue = previous.assignments[sourcePaneId] ?? null;
-    if (!sourceValue || sourceValue === value) return false;
+    // Commands, measured terminals and watched resources own their slots
+    // before the live assignment arrives. Center drops must group with them.
+    if (!paneOccupied(sourcePaneId)) return false;
+    const sourceValue = layoutState().assignments[sourcePaneId] ?? null;
+    // A URL command opens through the same path as a dock drop. Let it
+    // fill its own reservation instead of grouping with its empty launcher.
+    const web = parseWebAssignment(value);
     if (
-      Object.entries(previous.assignments).some(
-        ([paneId, assignment]) =>
-          paneId !== sourcePaneId && assignment === value,
-      )
+      web?.connectionId === props.connectionId &&
+      canCreateTerminal(sourcePaneId)
     ) {
-      return false;
+      const leaf = panes().find(({ id }) => id === sourcePaneId)?.leaf;
+      if (leaf?.command === web.url) {
+        if (!focusExistingPane(value)) return false;
+        // A peer already placed this URL. A swap would leave the
+        // command in the old pane, reserving an empty view indefinitely.
+        retiredCommands.add(leaf);
+        touchPendingTerminals();
+        return true;
+      }
     }
+    // A dock drag carries no source path. If a peer has since restored
+    // that view, group the existing leaf instead of swapping the panes.
+    if (activate) {
+      const owner = resolvePaneOwner(value);
+      if (owner) {
+        if (owner.pane === sourcePaneId) {
+          focusPane(sourcePaneId);
+          return true;
+        }
+        const movement = moveViewIntoStack(
+          root(),
+          owner.assignments,
+          owner.pane,
+          sourcePaneId,
+        );
+        if (!movement) return false;
+        applyWindowMove(movement);
+        return true;
+      }
+    } else if (paneOwner(value)) return false;
     const inserted = insertTabAtPane(root(), sourcePaneId);
     if (!inserted) return false;
 
@@ -1192,23 +1535,15 @@ export function LayoutContainer(props: {
    * an explicit tabbed container or an explicit center-drop grouping action. */
   function openInContainer(value: string, targetPaneId: string): boolean {
     const ids = paneIds();
-    if (!ids.includes(targetPaneId)) return false;
-    const shown = ids.find(
-      (paneId) => layoutState().assignments[paneId] === value,
-    );
-    if (shown) {
-      setFocusedPaneId(shown);
-      return true;
-    }
-    if (layoutState().assignments[targetPaneId] == null) {
-      const occupied = ids.find(
-        (paneId) => layoutState().assignments[paneId] != null,
-      );
-      if (occupied) targetPaneId = occupied;
-    }
-    if (layoutState().assignments[targetPaneId] == null) {
-      moveToPane(value, targetPaneId);
-      return true;
+    targetPaneId = currentPaneId(targetPaneId);
+    if (focusExistingPane(value)) return true;
+    if (!paneOccupied(targetPaneId)) {
+      const occupied = ids.find(paneOccupied);
+      if (!occupied) {
+        moveToPane(value, targetPaneId);
+        return true;
+      }
+      targetPaneId = occupied;
     }
     if (paneIsFloating(root(), targetPaneId)) {
       return addFloatingWindow(value);
@@ -1261,6 +1596,9 @@ export function LayoutContainer(props: {
     targetPaneId: string,
     requestedDirection?: "horizontal" | "vertical",
   ) {
+    // A peer may have placed the terminal before CREATE returned.
+    if (focusExistingPane(value)) return;
+    targetPaneId = currentPaneId(targetPaneId);
     const targetElement = layoutElement?.querySelector<HTMLElement>(
       `[data-yas-pane-id="${targetPaneId}"]`,
     );
@@ -1308,6 +1646,7 @@ export function LayoutContainer(props: {
   );
 
   let terminalReservationSequence = 0;
+  let insertingTerminalPane = false;
 
   function terminalPaneSize(leaf: LayoutLeaf): {
     rows: number;
@@ -1349,13 +1688,24 @@ export function LayoutContainer(props: {
     requestedPaneId: string,
     placement: "container" | "split" = "container",
   ): Promise<TerminalPaneReservation | null> {
-    const currentPanes = enumeratePanes(root());
-    const target = currentPanes.find((pane) => pane.id === requestedPaneId);
+    const target = panes().find(({ id }) => id === requestedPaneId);
     if (!target) return null;
+    // A preceding split in this turn can change the target's path. Wait
+    // just for Solid to mount the new tree, never for a CREATE reply.
+    while (insertingTerminalPane) {
+      await Promise.resolve();
+      if (!layoutAlive) return null;
+      const moved = panes().find(({ leaf }) => leaf === target.leaf);
+      if (!moved) return null;
+      requestedPaneId = moved.id;
+    }
 
-    let leaf = target.leaf;
+    const launch: PendingTerminal = { leaf: target.leaf };
     let inserted = false;
-    if (layoutState().assignments[requestedPaneId] != null) {
+    if (
+      pendingTerminalLeaves.has(launch.leaf) ||
+      !canCreateTerminal(requestedPaneId)
+    ) {
       const marker = `yas-terminal-reservation:${++terminalReservationSequence}`;
       const targetElement = layoutElement?.querySelector<HTMLElement>(
         `[data-yas-pane-id="${requestedPaneId}"]`,
@@ -1407,59 +1757,95 @@ export function LayoutContainer(props: {
         (pane) => mutation.assignments[pane.id] === marker,
       );
       if (!reserved) return null;
-      leaf = reserved.leaf;
+      launch.leaf = reserved.leaf;
       mutation.assignments[reserved.id] = null;
-      pendingTerminalLeaves.add(leaf);
+      pendingTerminalLeaves.set(launch.leaf, launch);
       touchPendingTerminals();
       setNextSplitDirection(null);
       applyLayoutMutation(mutation);
       inserted = true;
     } else {
-      pendingTerminalLeaves.add(leaf);
+      pendingTerminalLeaves.set(launch.leaf, launch);
       touchPendingTerminals();
     }
 
     // Let Solid flush the new leaf before forcing browser layout through the
     // clientWidth/clientHeight reads above.
+    if (inserted) insertingTerminalPane = true;
     await Promise.resolve();
+    if (inserted) insertingTerminalPane = false;
 
     let settled = false;
-    const paneId = () =>
-      enumeratePanes(root()).find((candidate) => candidate.leaf === leaf)?.id ??
-      null;
-    const cancel = () => {
-      if (settled) return;
+    const release = () => {
+      if (settled) return null;
       settled = true;
-      if (!layoutAlive) return;
-      const currentPaneId = paneId();
-      pendingTerminalLeaves.delete(leaf);
+      if (!layoutAlive) return null;
+      // A sibling CREATE can commit or roll back in this same turn. Read
+      // its assignments and the resulting paths together before using ours.
+      flush();
+      if (!layoutAlive) return null;
+      if (pendingTerminalLeaves.get(launch.leaf) !== launch) return null;
+      pendingTerminalLeaves.delete(launch.leaf);
       touchPendingTerminals();
+      return (
+        panes().find((candidate) => candidate.leaf === launch.leaf)?.id ?? null
+      );
+    };
+    const cancel = () => {
+      const currentPaneId = release();
+      // A command is already in the watched tree before CREATE. Leaving
+      // it empty would keep its reservation and launch it again on reload.
       if (
-        inserted &&
+        (inserted || launch.leaf.command) &&
         currentPaneId &&
+        !pendingRefs[currentPaneId] &&
         layoutState().assignments[currentPaneId] == null
       )
-        removePaneWithPlacement(currentPaneId, false);
+        removePaneWithPlacement(
+          currentPaneId,
+          false,
+          inserted ? target.leaf : undefined,
+        );
     };
-    const size = terminalPaneSize(leaf);
-    if (!size) {
-      cancel();
-      return null;
-    }
-
     return {
-      ...size,
-      commit(assignment: string): boolean {
-        if (settled || !layoutAlive) return false;
-        settled = true;
-        const currentPaneId = paneId();
-        const canCommit =
-          currentPaneId != null &&
-          layoutState().assignments[currentPaneId] == null;
-        pendingTerminalLeaves.delete(leaf);
-        touchPendingTerminals();
-        if (canCommit) moveToPane(assignment, currentPaneId);
-        return canCommit;
+      size: terminalPaneSize(launch.leaf),
+      commit(assignment: string) {
+        if (settled) return false;
+        const currentPaneId = release();
+        // Switching workspaces disposes this layout while CREATE can still
+        // finish. Honor an explicit close via the shared protocol workspace.
+        if (launch.removed === "closed") {
+          const session = workspace.getSession(assignment);
+          if (session && session.state !== "closed")
+            void workspace.closeSession(assignment);
+          return "removed";
+        }
+        if (!layoutAlive) return "removed";
+        if (launch.removed) {
+          const ref = placementRef(assignment);
+          if (ref && !paneOwner(assignment))
+            rememberParkedPlacement(ref, launch.removed);
+          return "removed";
+        }
+        if (
+          currentPaneId == null ||
+          layoutState().assignments[currentPaneId] != null ||
+          pendingRefs[currentPaneId]
+        )
+          return false;
+        // A peer may have placed the terminal elsewhere. Follow it through
+        // compaction only if the reservation still owns focus. Otherwise a
+        // late CREATE could switch tabs or undo a sibling's solo.
+        const owner = resolvePaneOwner(assignment);
+        if (owner) {
+          if (focusedPaneId() === currentPaneId) focusPane(owner.pane);
+          if (launch.leaf.command) retiredCommands.add(launch.leaf);
+        } else {
+          setLayoutState((state) => ({
+            assignments: { ...state.assignments, [currentPaneId]: assignment },
+          }));
+        }
+        return true;
       },
       cancel,
     };
@@ -1478,13 +1864,7 @@ export function LayoutContainer(props: {
     const placement = parkedPlacement(value);
     requestedRect ??=
       placement?.mode === "floating" ? placement.rect : undefined;
-    const shown = paneIds().find(
-      (paneId) => layoutState().assignments[paneId] === value,
-    );
-    if (shown) {
-      setFocusedPaneId(shown);
-      return true;
-    }
+    if (focusExistingPane(value)) return true;
     const current = root();
     // Closing a floating frame deliberately leaves its top-level leaf in the
     // live tree. Reuse that stable slot before appending: the pane ids and DOM
@@ -1493,7 +1873,7 @@ export function LayoutContainer(props: {
       const paneId = reusableFloatingPaneId(
         current,
         layoutState().assignments,
-        new Set(Object.keys(pendingRefs)),
+        reservations().occupied,
       );
       if (paneId) {
         const index = Number(paneId);
@@ -1525,6 +1905,7 @@ export function LayoutContainer(props: {
       value,
       requestedRect ??
         cascadeRect(panesByFloatingMode(current).floating.length),
+      reservations().occupied,
     );
     if (!mutation) return false;
     applyLayoutMutation(mutation);
@@ -1535,21 +1916,13 @@ export function LayoutContainer(props: {
   /** Add one compositor toplevel beside the focused view, inheriting its
    * explicitly selected container layout. */
   function addManagedWindow(value: string): boolean {
-    const shown = paneIds().find(
-      (paneId) => layoutState().assignments[paneId] === value,
-    );
-    if (shown) {
-      setFocusedPaneId(shown);
-      return true;
-    }
+    if (focusExistingPane(value)) return true;
     if (restoreParkedWindow(value)) return true;
     const ids = paneIds();
     const focused = focusedPaneId();
     const currentRoot = root();
     const occupied = ids.filter(
-      (paneId) =>
-        layoutState().assignments[paneId] != null &&
-        !paneIsFloating(currentRoot, paneId),
+      (paneId) => paneOccupied(paneId) && !paneIsFloating(currentRoot, paneId),
     );
     if (
       occupied.length === 0 &&
@@ -1569,18 +1942,14 @@ export function LayoutContainer(props: {
       (focused && occupied.includes(focused) ? focused : null) ??
       occupied[0] ??
       ids[0];
-    if (!targetPaneId) return false;
-    if (layoutState().assignments[targetPaneId] == null) {
-      moveToPane(value, targetPaneId);
-    } else if (!openInContainer(value, targetPaneId)) {
-      return false;
-    }
-    return true;
+    return !!targetPaneId && openInContainer(value, targetPaneId);
   }
 
-  function clearPaneAssignment(paneId: string) {
-    removePane(paneId, false);
-  }
+  const clearPaneAssignment: ClearPaneAssignment = (target) => {
+    if (typeof target === "string") return removePane(target, false);
+    const pane = paneOwner(target.reservedTab);
+    if (pane && layoutState().assignments[pane] == null) removePane(pane, true);
+  };
 
   createEffect(
     () => props.onClearPaneAssignment,
@@ -1622,7 +1991,22 @@ export function LayoutContainer(props: {
     removePaneWithPlacement(paneId, closeContent);
   }
 
-  function removePaneWithPlacement(paneId: string, closeContent: boolean) {
+  function rememberParkedPlacement(ref: string, placement: PanePlacement) {
+    setParkedPlacements((previous) =>
+      Object.fromEntries(
+        [
+          ...Object.entries(previous).filter(([key]) => key !== ref),
+          [ref, placement],
+        ].slice(-LAYOUT_MAX_PANES),
+      ),
+    );
+  }
+
+  function removePaneWithPlacement(
+    paneId: string,
+    closeContent: boolean,
+    splitSource?: LayoutLeaf,
+  ) {
     const currentRoot = root();
     const currentPanes = enumeratePanes(currentRoot);
     const previous = layoutState();
@@ -1633,8 +2017,12 @@ export function LayoutContainer(props: {
       return;
     }
 
-    if (!closeContent && removed) {
-      const ref = pendingRefs[paneId] ?? placementRef(removed);
+    // A watcher can reserve a pane before the live alias is available.
+    // Parking it must preserve the frame and prevent automatic placement.
+    const ref = pendingRefs[paneId] ?? (removed && placementRef(removed));
+    const leaf = currentPanes.find(({ id }) => id === paneId)?.leaf;
+    const launch = leaf && pendingTerminalLeaves.get(leaf);
+    if (!closeContent && (ref || launch)) {
       const placement = panePlacement(currentRoot, paneId);
       const viewport = layoutElement?.getBoundingClientRect();
       if (
@@ -1645,27 +2033,35 @@ export function LayoutContainer(props: {
         const { left, top, width, height } = viewport;
         placement.viewport = { left, top, width, height };
       }
-      if (ref)
-        setParkedPlacements((previous) =>
-          Object.fromEntries(
-            [
-              ...Object.entries(previous).filter(([key]) => key !== ref),
-              [ref, placement],
-            ].slice(-LAYOUT_MAX_PANES),
-          ),
-        );
+      if (ref) rememberParkedPlacement(ref, placement);
+      else if (launch) launch.removed = placement;
+    }
+    if (launch && !ref) {
+      // Release the pane now. Only CREATE can supply the session to park
+      // or close, and a different launch may reuse the same empty leaf.
+      if (closeContent) launch.removed = "closed";
+      pendingTerminalLeaves.delete(launch.leaf);
+      touchPendingTerminals();
+    }
+
+    // A failed split should return to its source, even if a peer moved
+    // that pane while CREATE was pending. A newer focus choice wins.
+    let focusedBefore = untrack(focusedPaneId);
+    if (splitSource && focusedBefore === paneId) {
+      focusedBefore =
+        currentPanes.find(({ leaf }) => leafKey(leaf) === leafKey(splitSource))
+          ?.id ?? null;
     }
 
     // Clear a floating frame before closing its resource. The compactor removes
     // the empty leaf while preserving the surviving child objects, avoiding a
     // transient reassignment during synchronous catalogue/focus updates.
-    if (paneIsFloating(currentRoot, paneId)) {
+    // Command leaves are deliberately retained by the compactor. Remove
+    // them explicitly so a parked command cannot launch again on a peer.
+    const command = leaf?.command;
+    if (paneIsFloating(currentRoot, paneId) && !command) {
       const retained = currentPanes.filter(
-        (pane) =>
-          pane.id !== paneId &&
-          (previous.assignments[pane.id] != null ||
-            pendingRefs[pane.id] != null ||
-            pendingTerminalLeaves.has(pane.leaf)),
+        ({ id }) => id !== paneId && paneOccupied(id),
       );
       if (retained.length === 0) {
         forgetPendingRef(paneId);
@@ -1678,16 +2074,10 @@ export function LayoutContainer(props: {
         return;
       }
 
-      const focusedBefore = untrack(focusedPaneId);
       const nextFocus =
-        focusedBefore &&
-        focusedBefore !== paneId &&
-        previous.assignments[focusedBefore] != null
-          ? focusedBefore
-          : (retained.find((pane) => previous.assignments[pane.id] != null)
-              ?.id ??
-            retained[0]?.id ??
-            null);
+        retained.find(({ id }) => id === focusedBefore)?.id ??
+        retained.find(({ id }) => previous.assignments[id] != null)?.id ??
+        retained[0].id;
       forgetPendingRef(paneId);
       if (untrack(soloedPaneId) === paneId) setSoloedPaneId(null);
       setRaiseOrder((order) => order.filter((id) => id !== paneId));
@@ -1695,7 +2085,10 @@ export function LayoutContainer(props: {
         ...state,
         assignments: { ...state.assignments, [paneId]: null },
       }));
-      setFocusedPaneId(nextFocus);
+      // Once compaction is active it can recover the visible sibling
+      // before a fallback to the first live pane changes the active tab.
+      if (focusedBefore !== paneId || !initialPlacementPassComplete())
+        setFocusedPaneId(nextFocus);
       // Publish the stable visual state before a synchronous catalogue/focus
       // update from the close can arrive.
       if (closeContent) closeAssignment(removed);
@@ -1712,6 +2105,7 @@ export function LayoutContainer(props: {
         ...state,
         assignments: { ...state.assignments, [paneId]: null },
       }));
+      if (command) updateRoot({ type: "leaf" });
       setFocusedPaneId(paneId);
       return;
     }
@@ -1720,57 +2114,38 @@ export function LayoutContainer(props: {
     if (!nextRoot || nextRoot === currentRoot) return;
     const survivingPanes = currentPanes.filter((pane) => pane.id !== paneId);
     const nextPanes = enumeratePanes(nextRoot);
-    const nextAssignments = carryAssignmentsToPanes({
-      currentPanes: survivingPanes,
-      nextPanes,
-      previous,
-      liveSessionIds: liveSessionIds(),
-    });
+    // Keep live assignments and stable references on the same surviving
+    // leaves. Packing only live items would overwrite an unresolved pane.
+    const nextAssignments: LayoutAssignments = { assignments: {} };
     const nextPending: Record<string, string> = {};
+    const paneIdMap = new Map<string, string>();
     for (let index = 0; index < survivingPanes.length; index++) {
-      const ref = pendingRefs[survivingPanes[index].id];
+      const oldId = survivingPanes[index].id;
       const target = nextPanes[index];
-      if (ref && target) nextPending[target.id] = ref;
+      if (!target) continue;
+      paneIdMap.set(oldId, target.id);
+      nextAssignments.assignments[target.id] =
+        previous.assignments[oldId] ?? null;
+      if (pendingRefs[oldId]) nextPending[target.id] = pendingRefs[oldId];
     }
 
     const removedIndex = Math.max(
       0,
       currentPanes.findIndex((pane) => pane.id === paneId),
     );
-    const paneIdMap = new Map<string, string>();
-    for (let index = 0; index < survivingPanes.length; index++) {
-      const target = nextPanes[index];
-      if (target) paneIdMap.set(survivingPanes[index].id, target.id);
-    }
-    const focusedBefore = untrack(focusedPaneId);
     const retainedFocus = focusedBefore
       ? paneIdMap.get(focusedBefore)
       : undefined;
+    const visibleFocus = remapPaneHistory(paneIdMap, nextRoot);
     const nextFocus =
       retainedFocus ??
+      visibleFocus ??
       nextPanes[Math.min(removedIndex, nextPanes.length - 1)]?.id ??
       nextPanes[0]?.id ??
       null;
-    const nextRaiseOrder = untrack(raiseOrder).flatMap((raisedPaneId) => {
-      const mapped = paneIdMap.get(raisedPaneId);
-      if (mapped) return [mapped];
-
-      // Old nested floating state can use the top-level child id for stacking
-      // while enumeratePanes returns only descendant leaves. Map that frame
-      // through its first surviving leaf and retain the same path depth.
-      const prefix = `${raisedPaneId}.`;
-      const survivorIndex = survivingPanes.findIndex((pane) =>
-        pane.id.startsWith(prefix),
-      );
-      const target = nextPanes[survivorIndex];
-      if (!target) return [];
-      const depth = raisedPaneId.split(".").length;
-      return [target.id.split(".").slice(0, depth).join(".")];
-    });
     pendingRefs = nextPending;
     touchPendingRefs();
     setSoloedPaneId(null);
-    setRaiseOrder([...new Set(nextRaiseOrder)]);
     setLayoutState(nextAssignments);
     updateRoot(nextRoot);
     setFocusedPaneId(nextFocus);
@@ -1785,17 +2160,23 @@ export function LayoutContainer(props: {
   }
 
   function focusPane(paneId: string) {
+    // Selecting an existing pane leaves the tree intact, so the tree-change
+    // effect cannot reveal a sibling hidden behind a soloed pane.
+    setSoloedPaneId((solo) => (solo === paneId ? solo : null));
     setFocusedPaneId(paneId);
   }
 
-  function visiblePaneRects(): SpatialPaneRect[] {
+  function visiblePaneRects(origin: string): SpatialPaneRect[] {
     if (!layoutElement) return [];
     const assignments = layoutState().assignments;
     return Array.from(
       layoutElement.querySelectorAll<HTMLElement>("[data-yas-pane-id]"),
     ).flatMap((element) => {
       const paneId = element.dataset.yasPaneId;
-      if (!paneId || assignments[paneId] == null) return [];
+      // A peer may replace the focused view before its surface arrives.
+      // Keep that pane as the origin but skip unresolved destinations.
+      if (!paneId || (paneId !== origin && assignments[paneId] == null))
+        return [];
       const rect = element.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return [];
       return [
@@ -1814,10 +2195,10 @@ export function LayoutContainer(props: {
     const paneId = focusedPaneId();
     if (!paneId) return null;
     return spatialNeighbor(
-      visiblePaneRects(),
+      visiblePaneRects(paneId),
       paneId,
       direction,
-      recentPaneIds,
+      recentPaneIds(),
     );
   }
 
@@ -1826,7 +2207,7 @@ export function LayoutContainer(props: {
     if (target) focusPane(target);
   }
 
-  function applyLayoutMutation(movement: ViewMovement | LayoutMutation) {
+  function applyLayoutMutation(movement: LayoutMutation) {
     const nextPending: Record<string, string> = {};
     for (const [oldPaneId, ref] of Object.entries(pendingRefs)) {
       const newPaneId = movement.paneIdMap.get(oldPaneId);
@@ -1834,22 +2215,19 @@ export function LayoutContainer(props: {
     }
     pendingRefs = nextPending;
     touchPendingRefs();
-    recentPaneIds = recentPaneIds.flatMap((paneId) => {
-      const mapped = movement.paneIdMap.get(paneId);
-      return mapped ? [mapped] : [];
-    });
+    remapPaneHistory(movement.paneIdMap, movement.root);
     setLayoutState((previous) => ({
       ...previous,
       assignments: movement.assignments,
     }));
     updateRoot(movement.root);
     setFocusedPaneId(movement.focusedPaneId);
-    setRaiseOrder((order) =>
-      order.flatMap((paneId) => {
-        const mapped = movement.paneIdMap.get(paneId);
-        return mapped ? [mapped] : [];
-      }),
-    );
+  }
+
+  function applyWindowMove(movement: LayoutMutation) {
+    const assignment = movement.assignments[movement.focusedPaneId];
+    if (assignment) props.onWindowMoved?.(assignment);
+    applyLayoutMutation(movement);
   }
 
   function suggestedFloatingRect(paneId: string): LayoutRect {
@@ -1899,9 +2277,10 @@ export function LayoutContainer(props: {
       layoutState().assignments,
       paneId,
       suggestedFloatingRect(paneId),
+      reservations().occupied,
     );
     if (!mutation) return;
-    applyLayoutMutation(mutation);
+    applyWindowMove(mutation);
     if (!wasFloating) raisePane(mutation.focusedPaneId);
   }
 
@@ -1979,7 +2358,7 @@ export function LayoutContainer(props: {
       : modes.floating;
     if (targets.length === 0) return;
     const target =
-      recentPaneIds.find((paneId) => targets.includes(paneId)) ??
+      recentPaneIds().find((paneId) => targets.includes(paneId)) ??
       targets[targets.length - 1];
     focusPane(target);
     if (paneIsFloating(root(), target)) raisePane(target.split(".")[0]);
@@ -1997,8 +2376,9 @@ export function LayoutContainer(props: {
       layoutState().assignments,
       sourcePaneId,
       direction,
+      reservations().occupied,
     );
-    if (movement) applyLayoutMutation(movement);
+    if (movement) applyWindowMove(movement);
   }
 
   function dropAssignmentBeside(
@@ -2007,31 +2387,30 @@ export function LayoutContainer(props: {
     sourcePaneId: string | undefined,
     direction: SpatialDirection,
   ) {
-    const assignments = layoutState().assignments;
-    const recoveredSource =
-      sourcePaneId && assignments[sourcePaneId] === assignment
-        ? sourcePaneId
-        : paneIds().find((paneId) => assignments[paneId] === assignment);
-    const mutation =
-      recoveredSource && assignments[recoveredSource] === assignment
-        ? movePaneBeside(
-            root(),
-            assignments,
-            recoveredSource,
-            targetPaneId,
-            direction,
-          )
-        : splitPaneWithAssignment(
-            root(),
-            assignments,
-            targetPaneId,
-            assignment,
-            direction === "left" || direction === "right"
-              ? "horizontal"
-              : "vertical",
-            direction === "right" || direction === "down",
-          );
-    if (mutation) applyLayoutMutation(mutation);
+    const previous = layoutState().assignments;
+    const source =
+      sourcePaneId && previous[sourcePaneId] === assignment
+        ? { pane: sourcePaneId, assignments: previous }
+        : resolvePaneOwner(assignment);
+    const mutation = source
+      ? movePaneBeside(
+          root(),
+          source.assignments,
+          source.pane,
+          targetPaneId,
+          direction,
+        )
+      : splitPaneWithAssignment(
+          root(),
+          previous,
+          targetPaneId,
+          assignment,
+          direction === "left" || direction === "right"
+            ? "horizontal"
+            : "vertical",
+          direction === "right" || direction === "down",
+        );
+    if (mutation) applyWindowMove(mutation);
   }
 
   function changeContainerLayout(direction: TiledLayout) {
@@ -2145,20 +2524,37 @@ export function LayoutContainer(props: {
     (register) => register?.(restoreParkedWindow),
   );
 
-  // Remember last active tab per tabs container so switching away doesn't reset.
-  const tabMemory: Record<string, number> = {};
+  // Each tab group shows its most recently focused child, even when a
+  // peer reorders an unfocused group. Use current paths from local history.
+  const tabMemory = createMemo(() => {
+    const active: Record<string, number> = {};
+    for (const id of [focusedPaneId(), ...recentPaneIds()]) {
+      if (!id) continue;
+      let parent = "";
+      for (const index of id.split(".")) {
+        active[parent] ??= Number(index);
+        parent = parent ? `${parent}.${index}` : index;
+      }
+    }
+    return active;
+  });
 
   // Stack keys are registered only while a layout is mounted. This keeps the
   // action map honest: spatial commands do not appear without a tree to walk.
   createTrackedEffect(() => {
-    const ids = paneIds().filter(
-      (paneId) => layoutState().assignments[paneId] != null,
-    );
+    const order = paneIds();
+    const assignments = layoutState().assignments;
+    const ids = order.filter((id) => assignments[id] != null);
     const fpId = focusedPaneId();
     const cyclePane = (delta: 1 | -1) => {
-      if (ids.length === 0) return;
-      const index = fpId ? ids.indexOf(fpId) : -1;
-      focusPane(ids[(index + delta + ids.length) % ids.length]);
+      // The focused pane can be waiting on its catalogue. Count from
+      // its actual position, even though it has no number shortcut yet.
+      let index = fpId ? order.indexOf(fpId) : -1;
+      if (index < 0 && delta === -1) index = 0;
+      for (let i = 0; i < order.length; i++) {
+        index = (index + delta + order.length) % order.length;
+        if (assignments[order[index]] != null) return focusPane(order[index]);
+      }
     };
     const directionMenu = {
       token: "← ↑ ↓ →",
@@ -2305,9 +2701,11 @@ export function LayoutContainer(props: {
   });
 
   createEffect(
-    () => !resolvingRefs(),
-    (value) => {
-      props.onAssignmentsResolved?.(value);
+    // Hold back empty splits until CREATE supplies their assignment.
+    // Once a peer removes the reservation, the surviving tree can be saved.
+    () => ({ resolving: resolvingRefs(), creating: reservations().creating }),
+    ({ resolving, creating }) => {
+      props.onAssignmentsResolved?.(!resolving && !creating, creating);
     },
   );
 
@@ -2350,6 +2748,12 @@ export function LayoutContainer(props: {
     index: number,
     rect: LayoutRect,
   ) {
+    if (props.onWindowMoved) {
+      for (const [pane, value] of Object.entries(layoutState().assignments)) {
+        if (value && floatingFrameIndex(root(), pane) === index)
+          props.onWindowMoved(value);
+      }
+    }
     updateRoot(
       replaceSplit(
         split,
@@ -2382,14 +2786,17 @@ export function LayoutContainer(props: {
     );
   }
 
-  function updateRoot(next: LayoutNode, debounceHistory = false) {
+  function updateRoot(next: LayoutNode, geometryOnly = false) {
+    // Frame and divider resizes replace the root without moving pane paths.
+    // In particular, a viewport resize must not clear a restored solo.
+    if (geometryOnly) soloRoot = next;
     setRoot(next);
     const updated: WorkspaceLayout = { ...props.layout, root: next };
     lastLayout = updated;
     saveActiveLayout(updated);
     props.onLayoutChange(
       updated,
-      debounceHistory ? { debounceHistory: true } : undefined,
+      geometryOnly ? { debounceHistory: true } : undefined,
     );
   }
 
@@ -2513,6 +2920,7 @@ export function LayoutContainer(props: {
     get onHelp() {
       return props.onHelp;
     },
+    leafKey,
     onResize: handleResize,
     get palette() {
       return props.palette;
@@ -2532,7 +2940,19 @@ export function LayoutContainer(props: {
     get surfaceTouchMode() {
       return props.surfaceTouchMode ?? "direct";
     },
-    tabMemory,
+    get tabMemory() {
+      return tabMemory();
+    },
+    preferredPane(ids) {
+      if (ids.length === 1) return ids[0];
+      const focused = focusedPaneId();
+      if (focused && ids.includes(focused)) return focused;
+      return (
+        recentPaneIds().find((id) => ids.includes(id)) ??
+        ids.find(paneOccupied) ??
+        ids[0]
+      );
+    },
     get onRender() {
       return props.onRender;
     },
@@ -2562,6 +2982,9 @@ export function LayoutContainer(props: {
     floatingDepth,
     onRaisePane: raisePane,
     isFloatingPane: (paneId) => paneIsFloating(root(), paneId),
+    isPaneOccupied: paneOccupied,
+    paneOwner,
+    canCreateTerminal,
     onAddFloatingWindow: addFloatingWindow,
   };
   return (
@@ -2653,7 +3076,11 @@ function PaneNode(props: {
   const split = () => retainedSplit()!;
   const identifiedChildren = createMemo<IdentifiedLayoutChild[]>(
     (previous = []) =>
-      identifyLayoutChildren(previous, retainedSplit()?.children ?? []),
+      identifyLayoutChildren(
+        previous,
+        retainedSplit()?.children ?? [],
+        ctx.leafKey,
+      ),
   );
   const childKeys = createMemo(() =>
     identifiedChildren().map((child) => child.key),
@@ -2715,10 +3142,24 @@ function PaneNode(props: {
                           .child;
                       const solo = () => soloChild(split().children);
                       const hidden = () => solo() >= 0 && index() !== solo();
+                      // The right child owns the handle. End pointer capture
+                      // if its other neighbor or the resize axis changes.
+                      const divider = createMemo(
+                        () => ({
+                          before: childKeys()[index() - 1],
+                          axis: split().direction,
+                        }),
+                        {
+                          equals: (a, b) =>
+                            a?.before === b.before && a?.axis === b.axis,
+                        },
+                      );
                       return (
                         <>
-                          {/* No handle to drag while one pane fills the split. */}
-                          <Show when={index() > 0 && solo() < 0}>
+                          <Show
+                            keyed
+                            when={index() > 0 && solo() < 0 && divider()}
+                          >
                             <ResizeHandle
                               direction={
                                 split().direction as "horizontal" | "vertical"
@@ -2771,6 +3212,7 @@ function PaneNode(props: {
             >
               <WorkspaceScene
                 split={split()}
+                childKeys={childKeys()}
                 assignments={props.assignments}
                 focusedPaneId={props.focusedPaneId}
                 visible={props.visible}
@@ -2783,32 +3225,12 @@ function PaneNode(props: {
           {(() => {
             const theme = () => themeFor(ctx.palette);
             const scale = () => uiScale(ctx.fontSize);
-            const tabKey = () => path().join(".") || "root";
             let tabContainer!: HTMLDivElement;
-
-            const activeTab = () => {
-              const focusedPrefix = props.focusedPaneId ?? "";
-              const s = split();
-              let active = -1;
-              for (let i = 0; i < s.children.length; i++) {
-                const childPrefix = [...path(), i].join(".");
-                if (
-                  focusedPrefix === childPrefix ||
-                  focusedPrefix.startsWith(childPrefix + ".")
-                ) {
-                  active = i;
-                  break;
-                }
-              }
-              if (active >= 0) {
-                ctx.tabMemory[tabKey()] = active;
-                return active;
-              }
-              return Math.min(
-                ctx.tabMemory[tabKey()] ?? 0,
-                s.children.length - 1,
+            const activeTab = () =>
+              Math.min(
+                ctx.tabMemory[path().join(".")] ?? 0,
+                split().children.length - 1,
               );
-            };
 
             const childPaneIds = (
               child: LayoutChild,
@@ -2821,18 +3243,8 @@ function PaneNode(props: {
               );
             };
 
-            const paneForChild = (
-              child: LayoutChild,
-              index: number,
-            ): string => {
-              const ids = childPaneIds(child, index);
-              const focused = props.focusedPaneId;
-              return (
-                (focused && ids.includes(focused) ? focused : null) ??
-                ids.find((id) => props.assignments[id] != null) ??
-                ids[0]
-              );
-            };
+            const paneForChild = (child: LayoutChild, index: number): string =>
+              ctx.preferredPane(childPaneIds(child, index));
 
             const tabLabel = (child: LayoutChild, index: number): string => {
               if (child.label) return child.label;
@@ -2906,12 +3318,13 @@ function PaneNode(props: {
                     "font-size": `${scale().sm}px`,
                   }}
                 >
-                  <For each={split().children}>
-                    {(child, index) => {
-                      const sourcePaneId = () => paneForChild(child, index());
+                  <For each={childKeys()}>
+                    {(_key, index) => {
+                      const child = () => split().children[index()];
+                      const sourcePaneId = () => paneForChild(child(), index());
                       const assignment = () =>
                         props.assignments[sourcePaneId()] ?? null;
-                      const label = () => tabLabel(child, index());
+                      const label = () => tabLabel(child(), index());
                       return (
                         <button
                           title={label()}
@@ -2977,8 +3390,8 @@ function PaneNode(props: {
                       without waiting for the user to focus its tab. Persistent
                       bodies also preserve in-frame navigation when switching
                       between tabs; inactive bodies are only hidden. */}
-                  <For each={split().children}>
-                    {(child, index) => {
+                  <For each={childKeys()}>
+                    {(_key, index) => {
                       const active = () => index() === activeTab();
                       return (
                         <div
@@ -2989,7 +3402,7 @@ function PaneNode(props: {
                           }}
                         >
                           <PaneNode
-                            node={child.node}
+                            node={split().children[index()].node}
                             assignments={props.assignments}
                             focusedPaneId={props.focusedPaneId}
                             visible={props.visible && active()}
@@ -3094,6 +3507,9 @@ function LeafPane(props: PaneContentProps) {
     // an inactive command leaf should retain the old lazy-start behavior.
     if (!props.visible) return;
     if (props.sessionId || !props.leaf.command || autoCreated) return;
+    // The workspace watch can report this command's terminal before the
+    // local catalogue does. An assigned pane must not launch it again.
+    if (!ctx.canCreateTerminal(props.paneId)) return;
     if (connection()?.status !== "connected") return;
     autoCreated = true;
     ctx.onCreateInPane?.(props.paneId, props.leaf.command);
@@ -3153,17 +3569,13 @@ function LeafPane(props: PaneContentProps) {
       }}
       onDrop={(e) => {
         const assignment = tileDragAssignment(e);
-        const zone = tileDropZone() ?? dropZone(e);
         setTileDropZone(null);
         if (assignment && ctx.onDropTile) {
+          // A watched split may have resized this pane since the last dragover.
+          const zone = dropZone(e);
           e.preventDefault();
           e.stopPropagation();
           const sourcePaneId = paneDragSource(e) ?? undefined;
-          // A parked item dropped onto a floating pane becomes an independent
-          // window even when the
-          // pointer lands over an existing frame; treating that frame as an
-          // ordinary pane target replaces its occupant and briefly renders
-          // the displaced terminal both there and in the dock.
           if (zone !== "center") {
             ctx.onDropAssignmentBeside(
               assignment,
@@ -3172,8 +3584,10 @@ function LeafPane(props: PaneContentProps) {
               zone,
             );
           } else if (
+            // Only a still-parked item needs a new frame. A peer can
+            // restore a dock item while the drag has no source marker.
             ctx.isFloatingPane(props.paneId) &&
-            floatingDropAppendsWindow(sourcePaneId)
+            floatingDropAppendsWindow(sourcePaneId ?? ctx.paneOwner(assignment))
           ) {
             ctx.onAddFloatingWindow(assignment);
           } else {
@@ -3414,6 +3828,7 @@ function percentOf(pixels: number, total: number): number {
  */
 function WorkspaceScene(props: {
   split: LayoutSplit;
+  childKeys: readonly object[];
   assignments: Record<string, string | null>;
   focusedPaneId: string | null;
   visible: boolean;
@@ -3465,8 +3880,8 @@ function WorkspaceScene(props: {
     );
   };
   const isFrame = (child: LayoutChild) => child.rect != null;
-  const frameNodes = () =>
-    floatingFrameNodes(props.split.children.filter(isFrame));
+  const frameKeys = () =>
+    props.childKeys.filter((_, index) => isFrame(props.split.children[index]));
   const baseNode = () =>
     props.split.direction === "workspace"
       ? props.split.children.find((child) => child.rect == null)?.node
@@ -3478,12 +3893,12 @@ function WorkspaceScene(props: {
       : -1;
   };
   let layer!: HTMLDivElement;
-  // The frame being dragged, so the window follows the pointer without a
-  // round trip through the serialized layout on every pointermove.
+  // A peer can remove a sibling or resize a nested split during pointer
+  // capture. Follow the frame key through both index and node changes.
   const [dragging, setDragging] = createSignal<{
-    index: number;
-    rect: LayoutRect;
-  } | null>(null);
+    key: object;
+    preview: (current: LayoutRect) => LayoutRect;
+  } | null>(null, { ownedWrite: true });
   let previousLayerBox: DOMRect | null = null;
   let layerResizeFrame = 0;
   onSettled(() => {
@@ -3527,8 +3942,10 @@ function WorkspaceScene(props: {
 
   const rectOf = (child: LayoutChild, index: number): LayoutRect => {
     const live = dragging();
-    if (live && live.index === index) return live.rect;
-    return clampRect(child.rect ?? cascadeRect(index));
+    const rect = clampRect(child.rect ?? cascadeRect(index));
+    return live && live.key === props.childKeys[index]
+      ? live.preview(rect)
+      : rect;
   };
 
   const startDrag = createPointerDrag();
@@ -3539,37 +3956,60 @@ function WorkspaceScene(props: {
     mode: FloatingDragMode,
   ) => {
     if (event.button !== 0 && !(event.altKey && event.button === 2)) return;
+    const key = props.childKeys[index];
     const box = layer.getBoundingClientRect();
     const originX = event.clientX;
     const originY = event.clientY;
-    const move = (moved: PointerEvent) => {
-      const dx = percentOf(moved.clientX - originX, box.width);
-      const dy = percentOf(moved.clientY - originY, box.height);
-      const next =
+    // Pointer deltas are relative to the press. Keep peer edits to the
+    // other coordinates even between the last pointermove and pointerup.
+    const preview = (current: LayoutRect, dx: number, dy: number) => {
+      const local =
         mode === "move"
           ? { ...start, x: start.x + dx, y: start.y + dy }
           : resizeFloatingRect(start, dx, dy, mode);
+      // Only the dragged edges can change. Inferring this by comparing
+      // dimensions loses peer edits when subtracting fractional bounds
+      // rounds an untouched size, or when snapping moves the other axis.
+      const moving = mode === "move";
+      const horizontal = dx !== 0 && mode !== "n" && mode !== "s";
+      const vertical = dy !== 0 && mode !== "e" && mode !== "w";
+      const applyDrag = (rect: LayoutRect) => ({
+        x: horizontal && (moving || mode.includes("w")) ? rect.x : current.x,
+        y: vertical && (moving || mode.includes("n")) ? rect.y : current.y,
+        width: horizontal && !moving ? rect.width : current.width,
+        height: vertical && !moving ? rect.height : current.height,
+      });
+      const next = applyDrag(local);
       // Use a fixed physical capture radius so snapping feels the same on a
       // narrow phone and a desktop viewport. The stored geometry remains in
       // percentages.
       const snapX = percentOf(12, box.width);
       const snapY = percentOf(12, box.height);
       const neighbors = props.split.children.flatMap((child, at) => {
-        if (at === index || !isFrame(child)) return [];
+        if (props.childKeys[at] === key || !child.rect) return [];
         const occupied = floatingPaneIds(child.node, [...props.path, at]).some(
           (paneId) => props.assignments[paneId] != null,
         );
-        return occupied ? [rectOf(child, at)] : [];
+        return occupied ? [child.rect] : [];
       });
-      setDragging({
-        index,
-        rect: snapFloatingRect(next, mode, snapX, snapY, neighbors),
-      });
+      const snapped = snapFloatingRect(next, mode, snapX, snapY, neighbors);
+      return clampRect(applyDrag(snapped));
+    };
+    const move = (moved: PointerEvent) => {
+      const dx = percentOf(moved.clientX - originX, box.width);
+      const dy = percentOf(moved.clientY - originY, box.height);
+      setDragging({ key, preview: (current) => preview(current, dx, dy) });
     };
     const done = (completed: boolean) => {
       const live = dragging();
       setDragging(null);
-      if (completed && live) ctx.onRectChange(props.split, index, live.rect);
+      // Solo hides or maximizes every frame. Committing a stale drag
+      // would rewrite the tree and clear the peer's solo selection.
+      if (!completed || !live || ctx.soloedPaneId) return;
+      const at = props.childKeys.indexOf(live.key);
+      const rect = props.split.children[at]?.rect;
+      if (rect)
+        ctx.onRectChange(props.split, at, live.preview(clampRect(rect)));
     };
     if (startDrag(event, move, done)) ctx.onRaisePane(paneIdAt(index));
   };
@@ -3594,12 +4034,13 @@ function WorkspaceScene(props: {
       if (!Number.isInteger(index) || !child) return;
       const ids = floatingPaneIds(child.node, [...props.path, index]);
       if (ctx.soloedPaneId && ids.includes(ctx.soloedPaneId)) return;
+      // This capture handler bypasses LeafPane's ordinary focus request.
+      // Use frame history only for drags outside a pane, such as the title.
+      const clicked =
+        event.target.closest<HTMLElement>("[data-yas-pane-id]")?.dataset
+          .yasPaneId;
       const paneId =
-        (props.focusedPaneId && ids.includes(props.focusedPaneId)
-          ? props.focusedPaneId
-          : null) ??
-        ids.find((candidate) => props.assignments[candidate] != null) ??
-        ids[0];
+        clicked && ids.includes(clicked) ? clicked : ctx.preferredPane(ids);
       if (paneId) ctx.onFocusPane(paneId);
       event.stopPropagation();
       if (event.button === 0) {
@@ -3679,38 +4120,28 @@ function WorkspaceScene(props: {
           );
         }}
       </Show>
-      {/* Key floating windows by the node inside each layout child. The child
-          wrapper is rewritten whenever its rect is rebased, so keying by the
-          wrapper remounts every terminal/surface once per viewport resize.
-          The node survives both rect changes and sibling removal, while still
-          disposing exactly the subtree that is actually removed. */}
-      <For each={frameNodes()}>
-        {(node) => {
-          const index = () =>
-            props.split.children.findIndex((child) => child.node === node);
+      {/* Keep pointer capture inside a frame when a divider drag rewrites
+          its split node and when a peer changes another frame. */}
+      <For each={frameKeys()}>
+        {(key) => {
+          const index = () => props.childKeys.indexOf(key);
           const child = () => props.split.children[index()];
-          const paneIds = () => floatingPaneIds(node, [...props.path, index()]);
-          const paneId = () => {
-            const ids = paneIds();
-            const focused = props.focusedPaneId;
-            if (focused && ids.includes(focused)) return focused;
-            return (
-              ids.find((id) => props.assignments[id] != null) ??
-              ids[0] ??
-              paneIdAt(index())
-            );
-          };
+          const paneIds = () =>
+            floatingPaneIds(child().node, [...props.path, index()]);
+          const paneId = () => ctx.preferredPane(paneIds());
           const assignment = () => props.assignments[paneId()] ?? null;
-          const occupied = () =>
-            paneIds().some((id) => props.assignments[id] != null);
+          // A reserved frame needs to mount before CREATE so we can
+          // measure the terminal at its final size.
+          const occupied = () => paneIds().some(ctx.isPaneOccupied);
           const soloed = () =>
             ctx.soloedPaneId != null && paneIds().includes(ctx.soloedPaneId);
           const hidden = () =>
             ctx.soloedPaneId != null && !paneIds().includes(ctx.soloedPaneId);
-          const rect = () =>
+          const rect = createMemo(() =>
             soloed()
               ? { x: 0, y: 0, width: 100, height: 100 }
-              : rectOf(child(), index());
+              : rectOf(child(), index()),
+          );
           const focused = () => holdsFocus(index());
           const title = () => {
             const value = assignment();
@@ -3794,9 +4225,12 @@ function WorkspaceScene(props: {
                 onContextMenu={(event) => {
                   if (event.altKey) event.preventDefault();
                 }}
-                onPointerDown={() => {
+                onPointerDown={(event) => {
                   ctx.onRaisePane(paneIdAt(index()));
-                  ctx.onFocusPane(paneId());
+                  // LeafPane already requested focus. The frame still sees
+                  // the old selection until the pointer event finishes.
+                  if (!event.target.closest("[data-yas-pane-id]"))
+                    ctx.onFocusPane(paneId());
                 }}
               >
                 <div
@@ -3853,7 +4287,7 @@ function WorkspaceScene(props: {
                 </div>
                 <div style={{ flex: 1, position: "relative", "min-height": 0 }}>
                   <PaneNode
-                    node={node}
+                    node={child().node}
                     assignments={props.assignments}
                     focusedPaneId={props.focusedPaneId}
                     visible={props.visible && !hidden()}

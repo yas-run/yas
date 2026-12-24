@@ -46,13 +46,6 @@ export const floatingLayerStackingStyle = {
   "z-index": 0,
 } as const;
 
-/** Stable keys for floating frames across rect-wrapper rewrites. */
-export function floatingFrameNodes(
-  children: readonly LayoutChild[],
-): LayoutNode[] {
-  return children.map((child) => child.node);
-}
-
 /** Match a launch against identities that did not exist before its request.
  * Surface CREATE and app-id metadata are separate events, so the baseline is
  * launch-time state rather than the immediately preceding UI snapshot. */
@@ -268,11 +261,13 @@ export function togglePaneFloating(
   assignments: Readonly<Record<string, string | null>>,
   paneId: string,
   requestedRect: LayoutRect,
+  reservedPaneIds?: ReadonlySet<string>,
 ): FloatingLayoutMutation | null {
   const path = panePath(root, paneId);
   if (!path) return null;
   const focusedLeaf = leafAt(root, path);
-  if (!focusedLeaf || !assignments[paneId]) return null;
+  if (!focusedLeaf || (!assignments[paneId] && !reservedPaneIds?.has(paneId)))
+    return null;
 
   if (isFloatingPane(root, paneId) && root.type === "split") {
     const frameIndex = path[0];
@@ -362,6 +357,7 @@ export function addFloatingWindowToWorkspace(
   assignments: Readonly<Record<string, string | null>>,
   value: string,
   requestedRect: LayoutRect,
+  reservedPaneIds?: ReadonlySet<string>,
 ): FloatingLayoutMutation | null {
   if (Object.values(assignments).includes(value)) return null;
   const inserted: LayoutLeaf = { type: "leaf" };
@@ -379,9 +375,11 @@ export function addFloatingWindowToWorkspace(
       ],
     };
   } else {
-    const hasTiledContent = Object.values(assignments).some(
-      (assignment) => assignment != null,
-    );
+    // The first floating window may arrive before the tiled base's
+    // catalogue entry or terminal CREATE response.
+    const hasTiledContent =
+      !!reservedPaneIds?.size ||
+      Object.values(assignments).some((assignment) => assignment != null);
     nextRoot = {
       type: "split",
       direction: "workspace",

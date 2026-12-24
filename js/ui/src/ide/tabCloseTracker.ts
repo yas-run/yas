@@ -1,75 +1,115 @@
 import { createSignal } from "solid-js";
+import { stripConn } from "./tabRegistry";
 
 interface ClosingTab {
   operation: number;
-  settled: boolean;
+  bootGeneration: bigint | null;
+  deleteRevision?: bigint;
+  watchRevision?: bigint;
 }
 
-/** Hide a closed tab until both its KV deletion and the registry watch agree.
- *
- * Removing a pane is synchronous, while the shared tab registry is not. Without
- * this tombstone the registry's old record makes the closed pane appear in the
- * sidebar until the delete reaches the watch.
- */
+/** Hide a closed tab until the registry watch reaches its delete revision.
+ * The watch can lag behind several puts, skip the delete during recovery,
+ * or show a peer's subsequent reopen before the delete reply arrives. */
 export function createTabCloseTracker() {
   const [closing, setClosing] = createSignal<ReadonlyMap<string, ClosingTab>>(
     new Map(),
   );
   let nextOperation = 0;
 
-  const remove = (assignment: string, operation?: number) => {
-    setClosing((previous) => {
-      const current = previous.get(assignment);
-      if (!current || (operation != null && current.operation !== operation))
-        return previous;
-      const next = new Map(previous);
-      next.delete(assignment);
-      return next;
-    });
-  };
-
   return {
+    // A pending DELETE or a lagging live watch could reopen the old tab.
+    // Once DELETE commits, a fresh GET can resolve a peer's reopen during
+    // watch recovery. Keep the retained dock snapshot hidden meanwhile.
+    *blockedReads(hasLiveWatch: (connectionId: string) => boolean) {
+      for (const [assignment, state] of closing()) {
+        const tab = stripConn(assignment);
+        if (
+          state.deleteRevision == null ||
+          (tab && hasLiveWatch(tab.connectionId))
+        )
+          yield assignment;
+      }
+    },
     isClosing(assignment: string): boolean {
       return closing().has(assignment);
     },
-    begin(assignment: string): number {
+    begin(assignment: string, bootGeneration: bigint | null = null): number {
       const operation = ++nextOperation;
       setClosing((previous) => {
         const next = new Map(previous);
-        next.set(assignment, { operation, settled: false });
+        next.set(assignment, { operation, bootGeneration });
         return next;
       });
       return operation;
     },
     /** A new open wins over an older close still awaiting its watch delta. */
     reopen(assignment: string): void {
-      remove(assignment);
+      setClosing((previous) => {
+        if (!previous.has(assignment)) return previous;
+        const next = new Map(previous);
+        next.delete(assignment);
+        return next;
+      });
     },
     settle(
       assignment: string,
       operation: number,
-      succeeded: boolean,
-      stillRegistered: boolean,
+      deleteRevision?: bigint,
+      bootGeneration: bigint | null = null,
     ): void {
-      if (!succeeded || !stillRegistered) {
-        remove(assignment, operation);
-        return;
-      }
       setClosing((previous) => {
         const current = previous.get(assignment);
         if (!current || current.operation !== operation) return previous;
         const next = new Map(previous);
-        next.set(assignment, { ...current, settled: true });
+        if (
+          deleteRevision === undefined ||
+          (current.watchRevision ?? 0n) >= deleteRevision
+        )
+          next.delete(assignment);
+        else
+          next.set(assignment, {
+            ...current,
+            bootGeneration: current.bootGeneration ?? bootGeneration,
+            deleteRevision,
+          });
         return next;
       });
     },
-    reconcile(registered: ReadonlySet<string>): void {
+    reconcile(
+      connectionId: string,
+      revision: bigint | undefined,
+      bootGeneration: bigint | null = null,
+    ): void {
       setClosing((previous) => {
         let next: Map<string, ClosingTab> | undefined;
         for (const [assignment, state] of previous) {
-          if (!state.settled || registered.has(assignment)) continue;
-          next ??= new Map(previous);
-          next.delete(assignment);
+          if (stripConn(assignment)?.connectionId !== connectionId) continue;
+          // A restarted server may have recovered an older revision.
+          if (
+            bootGeneration != null &&
+            state.bootGeneration != null &&
+            bootGeneration !== state.bootGeneration
+          ) {
+            (next ??= new Map(previous)).delete(assignment);
+          } else if (revision !== undefined) {
+            if (
+              state.deleteRevision != null &&
+              revision >= state.deleteRevision
+            )
+              (next ??= new Map(previous)).delete(assignment);
+            else if (
+              state.deleteRevision == null ||
+              state.bootGeneration == null
+            )
+              // A close begun before HELLO learns its boot from the first
+              // snapshot, even if the DELETE reply arrived first.
+              (next ??= new Map(previous)).set(assignment, {
+                ...state,
+                bootGeneration: state.bootGeneration ?? bootGeneration,
+                watchRevision: revision,
+              });
+          }
         }
         return next ?? previous;
       });

@@ -509,6 +509,7 @@ export class YasNativeWorkspaceConnection {
   >();
   /** Latest Surface catalogue snapshot applied to SurfaceStore. */
   private surfaceCatalogRevision = 0n;
+  private surfaceCatalogBoot?: bigint;
   /** Successful RESIZE results waiting for the matching catalogue snapshot.
    * The canvas must not fall back to catalogue geometry before that snapshot:
    * it may still describe an older, smaller pane transition. */
@@ -785,9 +786,7 @@ export class YasNativeWorkspaceConnection {
     return this.workspaceKv.kvDelete(key, options);
   }
 
-  kvFetch(
-    key: string,
-  ): Promise<{ hash: Uint8Array; value: Uint8Array } | null> {
+  kvFetch(key: string) {
     return this.workspaceKv.kvFetch(key);
   }
 
@@ -2722,6 +2721,11 @@ export class YasNativeWorkspaceConnection {
       ...this.snapshot,
       status: this.connectionStatus,
       ready: false,
+      // KV can commit as soon as HELLO completes, before the terminal
+      // and surface catalogues release the readiness barrier.
+      bootGeneration: this.session.hello
+        ? bootIdAsBigInt(this.session.hello.bootId)
+        : null,
       generation: this.generation,
       error: this.familyInitializationError ?? this.transport.lastError,
     };
@@ -2819,6 +2823,9 @@ export class YasNativeWorkspaceConnection {
   ): Promise<void> {
     if (!this.isCurrentFamilyInitialization(epoch)) return;
     if (bumpGeneration) this.generation++;
+    const boot = this.session.hello
+      ? bootIdAsBigInt(this.session.hello.bootId)
+      : undefined;
     this.removeCatalog?.();
     this.removeCatalog = null;
     if (this.supportsTerminalCatalogue()) {
@@ -2830,7 +2837,7 @@ export class YasNativeWorkspaceConnection {
         // deleted its terminals. Keep the last presentation through reconnect
         // until a complete authoritative snapshot replaces it.
         if (catalog.revision !== 0n)
-          this.applyTerminalCatalog(catalog.terminals);
+          this.applyTerminalCatalog(catalog.terminals, boot);
       });
       // Installing WATCH is not hydration. Its Result can arrive before the
       // initial STATE snapshot, and publishing `ready` in that gap lets the UI
@@ -2859,7 +2866,7 @@ export class YasNativeWorkspaceConnection {
       this.pendingSurfaceResizeApplied = [];
       this.removeSurfaceCatalog = surface.catalog.subscribe((catalog) => {
         if (catalog.revision !== 0n)
-          this.applySurfaceCatalog(catalog.surfaces, catalog.revision);
+          this.applySurfaceCatalog(catalog.surfaces, catalog.revision, boot);
       });
       this.removeSurfaceRemoteInput?.();
       this.removeSurfaceRemoteInput = surface.onRemoteInput((event) => {
@@ -2968,7 +2975,10 @@ export class YasNativeWorkspaceConnection {
     }
   }
 
-  private applyTerminalCatalog(records: readonly YasTerminalRecord[]): void {
+  private applyTerminalCatalog(
+    records: readonly YasTerminalRecord[],
+    boot?: bigint,
+  ): void {
     const live = new Set(records.map((record) => record.handle));
     for (const [handle, previous] of this.records) {
       if (live.has(handle)) continue;
@@ -2986,7 +2996,7 @@ export class YasNativeWorkspaceConnection {
       const previous = this.records.get(record.handle);
       this.records.set(record.handle, record);
       const id = this.sessionId(record.handle);
-      this.sessions.set(id, this.publicSession(record));
+      this.sessions.set(id, this.publicSession(record, boot));
       // Initial hydration establishes a baseline. A bell that rang hours
       // before this viewer attached must not light up on every reload.
       if (
@@ -3019,6 +3029,7 @@ export class YasNativeWorkspaceConnection {
   private applySurfaceCatalog(
     records: readonly YasSurfaceRecord[],
     catalogRevision?: bigint,
+    boot?: bigint,
   ): void {
     const live = new Set(records.map((record) => record.surfaceHandle));
     for (const handle of this.surfaceRecords.keys()) {
@@ -3028,6 +3039,12 @@ export class YasNativeWorkspaceConnection {
       if (this.focusedSurfaceId === handle) this.focusedSurfaceId = null;
       this.surfaceStore.handleSurfaceDestroyed(handle);
       void this.closeSurfaceView(handle);
+    }
+    // Removals from the previous boot's last snapshot are not evidence
+    // that the new compositor has already closed those handles.
+    if (boot !== this.surfaceCatalogBoot) {
+      this.surfaceCatalogBoot = boot;
+      this.surfaceStore.clearDestroyedSurfaces();
     }
     for (const record of records) {
       const previous = this.surfaceRecords.get(record.surfaceHandle);
@@ -3840,13 +3857,14 @@ export class YasNativeWorkspaceConnection {
     await state.view.close().catch(() => undefined);
   }
 
-  private publicSession(record: YasTerminalRecord): YasSession {
+  private publicSession(record: YasTerminalRecord, boot?: bigint): YasSession {
     const id = this.sessionId(record.handle);
     const previous = this.sessions.get(id);
     return {
       id,
       connectionId: this.id,
       ptyId: record.handle,
+      bootGeneration: boot,
       generation: record.generation,
       progress: record.progress,
       badge: record.badge,

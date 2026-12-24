@@ -1,3 +1,16 @@
+/** Both live aliases and stable refs are keyed by pane, independent of order. */
+export function sameAssignments(
+  left: Readonly<Record<string, string | null>>,
+  right: Readonly<Record<string, string | null>>,
+): boolean {
+  if (left === right) return true;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((id) => left[id] === right[id])
+  );
+}
+
 /**
  * Keep the first pane owning each non-empty value. Pane assignments and their
  * stable backend references both describe visual ownership, so neither may be

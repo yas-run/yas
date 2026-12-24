@@ -13,15 +13,21 @@ export interface WorkspaceSessionKvEntry {
 export interface WorkspaceSessionKvMirror {
   readonly live: ReadonlyMap<string, WorkspaceSessionKvEntry>;
   snapshotDone: boolean;
+  /** Store revision represented by the last complete native snapshot or delta. */
+  revision?: bigint;
 }
 
 export interface WorkspaceSessionKvPutOptions {
+  /** Match a successful write to its position in native KV watches. */
+  onCommitted?: (revision: bigint) => void;
   ifHash?: WorkspaceSessionHash;
   create?: boolean;
   durable?: boolean;
 }
 
 export interface WorkspaceSessionKvDeleteOptions {
+  /** Match a successful deletion to its position in native KV watches. */
+  onCommitted?: (revision: bigint) => void;
   ifHash?: WorkspaceSessionHash;
   durable?: boolean;
 }
@@ -49,9 +55,11 @@ export interface WorkspaceSessionKv {
     key: string,
     options?: WorkspaceSessionKvDeleteOptions,
   ): Promise<void>;
-  kvFetch(
-    key: string,
-  ): Promise<{ hash: WorkspaceSessionHash; value: Uint8Array } | null>;
+  kvFetch(key: string): Promise<{
+    hash: WorkspaceSessionHash;
+    value: Uint8Array;
+    modificationRevision?: bigint;
+  } | null>;
   watchKv(
     prefix: string,
     options?: WorkspaceSessionKvWatchOptions,

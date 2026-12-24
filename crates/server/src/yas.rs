@@ -42376,6 +42376,17 @@ mod tests {
         }
     }
 
+    fn decode_kv_state(frame: Frame) -> StateEvent {
+        assert_eq!(
+            frame.header,
+            FrameHeader {
+                sensitive: true,
+                ..FrameHeader::event(family::KV, yas_wire::schema::kv::event::STATE)
+            }
+        );
+        StateEvent::decode(&frame.payload).unwrap()
+    }
+
     async fn next_kv_result_collecting_state(
         client: &mut DuplexStream,
         codec: &FrameCodec,
@@ -42401,14 +42412,7 @@ mod tests {
                 );
                 return (ResultPrefix::decode(&frame.payload).unwrap(), state);
             }
-            assert_eq!(
-                frame.header,
-                FrameHeader {
-                    sensitive: true,
-                    ..FrameHeader::event(family::KV, yas_wire::schema::kv::event::STATE,)
-                }
-            );
-            state.push(StateEvent::decode(&frame.payload).unwrap());
+            state.push(decode_kv_state(frame));
         }
     }
 
@@ -42513,14 +42517,7 @@ mod tests {
                 continue;
             }
             let frame = next_frame(client, codec).await;
-            assert_eq!(
-                frame.header,
-                FrameHeader {
-                    sensitive: true,
-                    ..FrameHeader::event(family::KV, yas_wire::schema::kv::event::STATE)
-                }
-            );
-            let event = StateEvent::decode(&frame.payload).unwrap();
+            let event = decode_kv_state(frame);
             assert_eq!(event.phase, Phase::Delta);
             if !event.records.is_empty() {
                 return event;
@@ -46051,6 +46048,14 @@ mod tests {
         let mut received = Vec::new();
         loop {
             let frame = next_frame(&mut client, &codec).await;
+            // Writes outside this watch's prefix advance the global KV
+            // revision. Empty deltas can also interleave with GET chunks.
+            if frame.header.family == family::KV {
+                let event = decode_kv_state(frame);
+                assert_eq!(event.subscription_id, watch.subscription_id);
+                assert_no_kv_records(&[event]);
+                continue;
+            }
             assert_eq!(frame.header.family, family::TRANSFER);
             match frame.header.kind {
                 yas_wire::schema::transfer::event::BYTE_DATA => {

@@ -23,18 +23,15 @@ export function ResizeHandle(props: {
   function handlePointerDown(e: PointerEvent) {
     const isHoriz = props.direction === "horizontal";
     let startPos = isHoriz ? e.clientX : e.clientY;
-    const container = props.measureElement?.() ?? host?.parentElement;
-    const containerSize = container
-      ? isHoriz
-        ? container.clientWidth
-        : container.clientHeight
-      : 1;
-
     const onMove = (me: PointerEvent) => {
       const current = isHoriz ? me.clientX : me.clientY;
       const delta = current - startPos;
       startPos = current;
-      props.onDrag(delta / containerSize);
+      // A peer can resize the enclosing split or frame during capture.
+      const container = props.measureElement?.() ?? host?.parentElement;
+      if (!container) return;
+      const extent = isHoriz ? container.clientWidth : container.clientHeight;
+      if (extent > 0) props.onDrag(delta / extent);
     };
 
     if (startDrag(e, onMove, () => setActive(false))) setActive(true);

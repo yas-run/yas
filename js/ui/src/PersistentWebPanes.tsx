@@ -24,6 +24,7 @@ export interface WebPaneHostRegistry {
   register: WebPaneHostRegistrar;
   hosts: (assignment: string) => readonly RegisteredHost[];
   version: () => number;
+  refresh: () => void;
 }
 
 /** Registry shared by lightweight hosts and the persistent iframe layer. */
@@ -70,6 +71,7 @@ export function createWebPaneHostRegistry(): WebPaneHostRegistry {
         ...registration,
       })),
     version,
+    refresh: bump,
   };
 }
 
@@ -182,6 +184,25 @@ export function PersistentWebPanes(props: {
             const placement = createMemo(() =>
               placementFor(props.registry, assignment),
             );
+            let overlay!: HTMLDivElement;
+            // A peer can remove the focused sibling while this iframe stays
+            // mounted. Claim unowned focus before workspace recovery picks an
+            // unrelated editor or terminal outside the surviving pane.
+            // Keep shortcuts in YAS until the user clicks into the page.
+            createEffect(
+              () => {
+                const host = placement()?.host;
+                return !!host?.interactive && host.focused;
+              },
+              (focused, wasFocused) => {
+                if (
+                  focused &&
+                  wasFocused === false &&
+                  document.activeElement === document.body
+                )
+                  overlay.focus({ preventScroll: true });
+              },
+            );
             const style = (): JSX.CSSProperties => {
               const current = placement();
               if (!current) return { display: "none" };
@@ -202,7 +223,11 @@ export function PersistentWebPanes(props: {
                 // The iframe is portaled outside its logical pane. Keep it
                 // in the workspace focus graph so pane/session shortcuts can
                 // hand focus away from it without treating it as app chrome.
+                ref={overlay}
+                tabindex={-1}
                 data-yas-workspace-focus-owner="web-pane"
+                // The portal is outside the dock card's inert subtree.
+                inert={!placement()?.host.interactive}
                 style={style()}
               >
                 <WebPane

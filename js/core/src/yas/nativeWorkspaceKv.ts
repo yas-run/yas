@@ -94,6 +94,9 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
           precondition: mutationPrecondition(options.ifHash, options.create),
         },
       );
+      invokeLifecycleCallback(() =>
+        options.onCommitted?.(result.modificationRevision),
+      );
       return {
         hash: copyWorkspaceSessionHash(result.contentHash),
         mtimeNs: result.modifiedUnixNs,
@@ -109,7 +112,7 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
   ): Promise<void> {
     const namespace = await this.namespace();
     try {
-      await namespace.delete(encodeKey(key, false), {
+      const result = await namespace.delete(encodeKey(key, false), {
         durable: options.durable,
         precondition:
           options.ifHash === undefined
@@ -119,20 +122,33 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
                 contentHash: copyWorkspaceSessionHash(options.ifHash),
               },
       });
+      invokeLifecycleCallback(() =>
+        options.onCommitted?.(result.modificationRevision),
+      );
     } catch (error) {
       throw mutationError(error);
     }
   }
 
-  async kvFetch(
-    key: string,
-  ): Promise<{ hash: Uint8Array; value: Uint8Array } | null> {
+  async kvFetch(key: string): Promise<{
+    hash: Uint8Array;
+    value: Uint8Array;
+    modificationRevision: bigint;
+  } | null> {
+    const generation = this.generation;
     const namespace = await this.namespace();
     const result = await namespace.get(encodeKey(key, false));
+    // GET can finish verifying a value after the connection has reset.
+    // Its data and revision belong to the previous catalogue.
+    if (generation !== this.generation)
+      throw new YasProtocolError(
+        "native Workspace KV changed while GET was pending",
+      );
     return result
       ? {
           hash: copyWorkspaceSessionHash(result.contentHash),
           value: new Uint8Array(result.bytes),
+          modificationRevision: result.modificationRevision,
         }
       : null;
   }
@@ -234,6 +250,7 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
       watch.staging?.clear();
       watch.staging = null;
       watch.mirror.snapshotDone = false;
+      watch.mirror.revision = undefined;
     } else if (update.phase === YAS_STATE_SNAPSHOT_BEGIN) {
       watch.staging = new Map();
     } else if (update.phase === YAS_STATE_SNAPSHOT_RECORDS) {
@@ -249,8 +266,10 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
         watch.mirror.live.set(key, entry);
       watch.staging = null;
       watch.mirror.snapshotDone = true;
+      watch.mirror.revision = update.toRevision;
     } else if (update.phase === YAS_STATE_DELTA) {
       applyChanges(watch.prefix, watch.mirror.live, update.changes);
+      watch.mirror.revision = update.toRevision;
     } else {
       throw new YasProtocolError("unknown KV state phase");
     }
@@ -261,6 +280,8 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
     if (watch.closed) return;
     watch.closed = true;
     watch.mirror.live.clear();
+    watch.mirror.snapshotDone = false;
+    watch.mirror.revision = undefined;
     watch.staging?.clear();
     watch.staging = null;
     this.watches.delete(watch);
@@ -274,19 +295,16 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
   }
 
   private closeGeneration(error: Error): void {
-    for (const watch of [...this.watches]) {
-      watch.closed = true;
-      watch.mirror.live.clear();
-      watch.staging?.clear();
-      watch.staging = null;
-      invokeLifecycleCallback(() => watch.options.onClosed?.(error));
-      void watch.namespace.close().catch(() => undefined);
-    }
-    this.watches.clear();
+    // A store can synchronously dispose its adapter from onClosed.
+    // Retire the entire generation before notifying any listener.
+    const watches = [...this.watches];
     const namespace = this.namespacePromise;
     this.namespacePromise = null;
     if (namespace)
       void namespace.then((value) => value.close()).catch(() => {});
+    for (const watch of watches) this.closeWatch(watch);
+    for (const watch of watches)
+      invokeLifecycleCallback(() => watch.options.onClosed?.(error));
   }
 
   private assertOpen(): void {

@@ -202,7 +202,11 @@ function surfaceTestConnection(openView: ReturnType<typeof vi.fn>) {
         { promise: Promise<void>; cancelled: boolean }
       >;
       surfaceViews: Map<bigint, unknown>;
-      applySurfaceCatalog(records: readonly unknown[]): void;
+      applySurfaceCatalog(
+        records: readonly unknown[],
+        revision?: bigint,
+        boot?: bigint,
+      ): void;
       onSessionInvalidation(event: { family?: number; error: Error }): void;
     },
   };
@@ -329,6 +333,51 @@ describe("YasNativeWorkspaceConnection", () => {
       await initializing;
     },
   );
+
+  it("keeps a closed terminal on the boot where it was live", () => {
+    const connection = Object.assign(
+      Object.create(YasNativeWorkspaceConnection.prototype),
+      {
+        id: "home",
+        records: new Map(),
+        sessions: new Map(),
+        store: { freeTerminal: vi.fn() },
+        desiredTerminalViews: new Set(),
+        closeView: vi.fn(),
+        refreshSnapshot: vi.fn(),
+      },
+    );
+    connection.applyTerminalCatalog([{ handle: 1n, lifecycle: 0 }], 1n);
+    // A restarted server initially reports an empty catalogue.
+    connection.applyTerminalCatalog([], 2n);
+    expect(connection.sessions.get("home:terminal:1")).toMatchObject({
+      state: "closed",
+      bootGeneration: 1n,
+    });
+  });
+
+  it("only carries surface closes across snapshots of the same server boot", () => {
+    const { connection, lifecycle } = surfaceTestConnection(vi.fn());
+    const store = new SurfaceStore();
+    const records = new Map();
+    Object.assign(connection, {
+      surfaceRecords: records,
+      surfaceStore: store,
+      closeSurfaceView: vi.fn(),
+    });
+    lifecycle.applySurfaceCatalog([], undefined, 1n);
+    records.set(1n, { surfaceHandle: 1n });
+    lifecycle.applySurfaceCatalog([], undefined, 1n);
+    lifecycle.applySurfaceCatalog([], undefined, 1n);
+    expect(store.wasSurfaceDestroyed(1n)).toBe(true);
+    // The old catalogue remains visible until the first complete snapshot.
+    // Its removals don't describe a close on the restarted server.
+    records.set(2n, { surfaceHandle: 2n });
+    lifecycle.applySurfaceCatalog([], undefined, 2n);
+    expect(store.wasSurfaceDestroyed(1n)).toBe(false);
+    expect(store.wasSurfaceDestroyed(2n)).toBe(false);
+    store.destroy();
+  });
 
   it.each([undefined, YAS_FAMILY_SURFACE])(
     "reopens an unchanged mounted window after invalidation of %s",
@@ -3738,7 +3787,7 @@ describe("YasNativeWorkspaceConnection", () => {
     let terminalCatalogueAvailable = true;
     const session = {
       ready: true,
-      hello: null,
+      hello: null as { bootId: Uint8Array } | null,
       families: new Map([[YAS_FAMILY_TERMINAL, {}]]),
       family: vi.fn(() => ({})),
       operationAdvertised: vi.fn((family: number) => {
@@ -3839,8 +3888,14 @@ describe("YasNativeWorkspaceConnection", () => {
         ready: false,
       });
       session.ready = true;
+      session.hello = { bootId: new Uint8Array(16).fill(7) };
 
       lifecycle.onSessionReady();
+      // KV writes waiting for HELLO can finish before the first catalogue.
+      expect(lifecycle.snapshot).toMatchObject({
+        ready: false,
+        bootGeneration: 0x0707_0707_0707_0707_0707_0707_0707_0707n,
+      });
       expect(firstTerminalSnapshot).toHaveBeenCalledOnce();
       await Promise.resolve();
       expect(surfaceWireWatches).toHaveBeenCalledOnce();
@@ -3856,17 +3911,24 @@ describe("YasNativeWorkspaceConnection", () => {
       expect(firstSurfaceSnapshot).toHaveBeenCalledOnce();
 
       session.ready = false;
+      session.hello = null;
       transport.status = "disconnected";
       lifecycle.onSessionInvalidation({
         error: new Error("link disconnected"),
       });
+      expect(lifecycle.snapshot).toMatchObject({ bootGeneration: null });
       resolveFirstSurfaceWatch();
       await flush();
       expect(surfaceUnwatch).toHaveBeenCalledOnce();
 
       session.ready = true;
+      session.hello = { bootId: new Uint8Array(16).fill(8) };
       transport.status = "connected";
       lifecycle.onSessionReady();
+      expect(lifecycle.snapshot).toMatchObject({
+        ready: false,
+        bootGeneration: 0x0808_0808_0808_0808_0808_0808_0808_0808n,
+      });
       await flush();
 
       expect(firstTerminalSnapshot).toHaveBeenCalledTimes(2);

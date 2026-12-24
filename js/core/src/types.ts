@@ -147,6 +147,8 @@ export type YasSession = {
   id: SessionId;
   connectionId: ConnectionId;
   ptyId: TerminalId;
+  /** Server boot on which this terminal was last present in the catalogue. */
+  bootGeneration?: bigint;
   generation?: number;
   progress?: import("./yas/terminal.js").YasTerminalProgress;
   badge?: string;

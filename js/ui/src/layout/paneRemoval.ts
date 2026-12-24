@@ -6,6 +6,8 @@ export interface PrunedLayout {
   assignments: Record<string, string | null>;
   /** Every retained old pane id mapped to its new tree path. */
   paneIdMap: ReadonlyMap<string, string>;
+  /** Put the removed slots back around an update with the same pane paths. */
+  restoreSlots: (updated: LayoutNode) => LayoutNode;
 }
 
 /**
@@ -17,24 +19,25 @@ export function pruneUnassignedPanes(
   root: LayoutNode,
   assignments: Readonly<Record<string, string | null>>,
   retainedEmptyLeaves: ReadonlySet<LayoutLeaf> = new Set(),
+  retiredCommands?: WeakSet<LayoutLeaf>,
 ): PrunedLayout | null {
   const oldPanes = enumeratePanes(root);
-  const retained = new Set<LayoutLeaf>(
+  const retained = new Set<LayoutNode>(
     oldPanes
       .filter(
         ({ id, leaf }) =>
           assignments[id] != null ||
-          !!leaf.command ||
+          (!!leaf.command && !retiredCommands?.has(leaf)) ||
           retainedEmptyLeaves.has(leaf),
       )
       .map(({ leaf }) => leaf),
   );
+  // Check before keeping a launcher. Even with a single leaf, an empty
+  // floating frame must collapse so its launcher is visible and full size.
+  if (retained.size === oldPanes.length) return null;
   const launcherOnly = retained.size === 0;
   if (launcherOnly && oldPanes[0]) retained.add(oldPanes[0].leaf);
-  // The pruning walk rebuilds split objects even when it retains every leaf.
-  // Avoid publishing a structurally identical tree (and remounting children)
-  // when there is nothing to remove.
-  if (retained.size === oldPanes.length) return null;
+  const collapsed = new Set<LayoutNode>();
 
   const prune = (node: LayoutNode, isRoot: boolean): LayoutNode | null => {
     if (node.type === "leaf") return retained.has(node) ? node : null;
@@ -43,6 +46,7 @@ export function pruneUnassignedPanes(
       return kept ? [{ ...child, node: kept }] : [];
     });
     if (children.length === 0) return null;
+    retained.add(node);
     if (children.length === 1) {
       if (
         isRoot &&
@@ -52,12 +56,17 @@ export function pruneUnassignedPanes(
       ) {
         return { ...node, children };
       }
+      collapsed.add(node);
       return children[0].node;
     }
     return { ...node, children };
   };
 
-  const nextRoot = prune(root, true);
+  // An empty launcher must never start a previously occupied command.
+  const nextRoot =
+    launcherOnly && oldPanes[0]?.leaf.command
+      ? { type: "leaf" as const }
+      : prune(root, true);
   if (!nextRoot) return null;
   const nextPanes = enumeratePanes(nextRoot);
   const oldIds = new Map(oldPanes.map(({ id, leaf }) => [leaf, id]));
@@ -69,13 +78,36 @@ export function pruneUnassignedPanes(
     if (oldId) paneIdMap.set(oldId, id);
   }
 
+  // A watched edit can change the weights, frames and occupants of the
+  // surviving panes. Only the local, temporary branches keep their old data.
+  function restore(node: LayoutNode, updated: LayoutNode): LayoutNode {
+    if (node.type === "leaf") return updated;
+    const split =
+      !collapsed.has(node) && updated.type === "split" ? updated : null;
+    let index = 0;
+    return {
+      ...(split ?? node),
+      children: node.children.map((child) => {
+        if (!retained.has(child.node)) return child;
+        if (!split) return { ...child, node: restore(child.node, updated) };
+        const peer = split.children[index++];
+        return { ...peer, node: restore(child.node, peer.node) };
+      }),
+    };
+  }
+
   const unchanged =
     nextRoot === root &&
     oldPanes.length === nextPanes.length &&
     oldPanes.every(({ id }) => paneIdMap.get(id) === id);
   return unchanged
     ? null
-    : { root: nextRoot, assignments: nextAssignments, paneIdMap };
+    : {
+        root: nextRoot,
+        assignments: nextAssignments,
+        paneIdMap,
+        restoreSlots: (updated) => restore(root, updated),
+      };
 }
 
 /** Show one startup hint when a managed layout has no occupants at all. */
