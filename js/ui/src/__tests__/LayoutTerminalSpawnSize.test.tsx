@@ -1153,3 +1153,58 @@ it.each(["group", "extract"])(
     expect(frame(1)).toBe(raised);
   },
 );
+
+it.each(["local", "peer"])(
+  "keeps a pending launch through a %s swap of identical command panes",
+  async (source) => {
+    const mounted = mountLayout(true);
+    await Promise.resolve();
+    const live = terminalWorkspaceRef("dev", 1n);
+    const layout: WorkspaceLayout = {
+      name: "Two commands",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: [
+          { node: { type: "leaf", command: "top" }, weight: 1 },
+          { node: { type: "leaf", command: "top" }, weight: 1 },
+        ],
+      },
+    };
+    mounted.restore({ "0": live }, layout);
+    expect(mounted.create).toHaveBeenCalledExactlyOnceWith("1", "top");
+    const reservation = await mounted.reserve()("1");
+    if (source === "local") {
+      mounted.move("old", "1");
+      flush();
+    } else mounted.restore({ "1": live });
+    expect(mounted.create).toHaveBeenCalledTimes(1);
+    expect(reservation?.commit("new")).toBe(true);
+    flush();
+    expect(mounted.assignments()).toEqual({ "0": "new", "1": "old" });
+  },
+);
+
+it("keeps a measured split through a local swap with its pending terminal", async () => {
+  const mounted = mountLayout(true);
+  await Promise.resolve();
+  const reservation = await mounted.reserve()("0");
+  mounted.move("old", "1");
+  flush();
+  expect(mounted.resolved()).toBe(false);
+  mounted.restore({ "1": terminalWorkspaceRef("dev", 1n) });
+  expect(mounted.resolved()).toBe(false);
+  expect(reservation?.commit("new")).toBe(true);
+  flush();
+  expect(mounted.assignments()).toEqual({ "0": "new", "1": "old" });
+});
+
+it("releases a measured split when a peer replaces it with an empty launcher", async () => {
+  const mounted = mountLayout(true);
+  await Promise.resolve();
+  const reservation = await mounted.reserve()("0");
+  mounted.restore({}, { name: "Launcher", root: { type: "leaf" } });
+  expect(mounted.resolved()).toBe(true);
+  expect(reservation?.commit("new")).toBe(false);
+  expect(mounted.assignments()).toEqual({ "0": null });
+});

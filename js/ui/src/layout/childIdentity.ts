@@ -17,15 +17,17 @@ export function retainAssignedLeaves(
   previousRefs: Readonly<Record<string, string | null>>,
   next: LayoutNode,
   nextRefs: Readonly<Record<string, string | null>>,
+  pendingTerminals?: ReadonlySet<LayoutLeaf>,
 ): LayoutNode {
   const available = new Map<string, LayoutLeaf>();
-  const unassignedCommands = new Map<string, LayoutLeaf>();
+  const unassignedLaunches = new Map<string, LayoutLeaf>();
   const oldLeaves = new Map<LayoutLeaf, string | undefined>();
   for (const { id, leaf } of enumeratePanes(previous)) {
     if (oldLeaves.has(leaf)) continue;
     const ref = previousRefs[id] ?? undefined;
     if (ref && !available.has(ref)) available.set(ref, leaf);
-    if (!ref && leaf.command) unassignedCommands.set(id, leaf);
+    if (!ref && (leaf.command || pendingTerminals?.has(leaf)))
+      unassignedLaunches.set(id, leaf);
     oldLeaves.set(leaf, ref);
   }
 
@@ -40,29 +42,38 @@ export function retainAssignedLeaves(
   indexGroups(previous);
 
   const panes = enumeratePanes(next);
-  // A command has no stable ref until CREATE returns. Keep its reservation
-  // and launch flag across both resizes and path changes. Match existing
-  // leaf objects first, then identical paths, then remaining commands in order.
-  const retainedCommands = new Map<string, LayoutLeaf>();
-  if (unassignedCommands.size) {
-    const incomingLeaves = new Set(panes.map(({ leaf }) => leaf));
-    for (const [id, leaf] of unassignedCommands)
-      if (incomingLeaves.has(leaf)) unassignedCommands.delete(id);
-    const commands = panes.filter(
-      ({ id, leaf }) => !nextRefs[id] && leaf.command && !oldLeaves.has(leaf),
+  // A terminal launch has no stable ref until CREATE returns. Match
+  // surviving leaf objects first, then unchanged paths, then moves.
+  const retainedLaunches = new Map<string, LayoutLeaf>();
+  if (unassignedLaunches.size) {
+    // An assignment-only swap reuses both leaf objects. Only an object
+    // that stays unassigned can keep a pending launch by identity.
+    const incoming = panes.filter(({ id }) => !nextRefs[id]);
+    const incomingLeaves = new Set(incoming.map(({ leaf }) => leaf));
+    for (const [id, leaf] of unassignedLaunches)
+      if (incomingLeaves.has(leaf)) unassignedLaunches.delete(id);
+    const destinations = incoming.filter(
+      ({ leaf }) => !oldLeaves.has(leaf) || oldLeaves.get(leaf) != null,
     );
-    for (const { id, leaf } of commands) {
-      const old = unassignedCommands.get(id);
+    for (const { id, leaf } of destinations) {
+      const old = unassignedLaunches.get(id);
       if (!old || !sameLayoutTree(old, leaf)) continue;
-      retainedCommands.set(id, old);
-      unassignedCommands.delete(id);
+      retainedLaunches.set(id, old);
+      unassignedLaunches.delete(id);
     }
-    for (const { id, leaf } of commands) {
-      if (retainedCommands.has(id)) continue;
-      for (const [oldId, old] of unassignedCommands) {
+    for (const { id, leaf } of destinations) {
+      if (retainedLaunches.has(id)) continue;
+      for (const [oldId, old] of unassignedLaunches) {
+        // Only move a plain measured slot across paths when we can follow
+        // the other side of a swap. An unrelated launcher must stay free.
+        if (
+          !old.command &&
+          (!nextRefs[oldId] || nextRefs[oldId] !== previousRefs[id])
+        )
+          continue;
         if (!sameLayoutTree(old, leaf)) continue;
-        retainedCommands.set(id, old);
-        unassignedCommands.delete(oldId);
+        retainedLaunches.set(id, old);
+        unassignedLaunches.delete(oldId);
         break;
       }
     }
@@ -72,7 +83,7 @@ export function retainAssignedLeaves(
     if (node.type === "leaf") {
       const id = panes[index++].id;
       const ref = nextRefs[id];
-      const retained = ref ? available.get(ref) : retainedCommands.get(id);
+      const retained = ref ? available.get(ref) : retainedLaunches.get(id);
       if (retained && sameLayoutTree(retained, node)) {
         if (ref) available.delete(ref);
         return retained;

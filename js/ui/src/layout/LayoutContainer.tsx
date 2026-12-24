@@ -997,6 +997,7 @@ export function LayoutContainer(props: {
       previousRefs,
       layout.root,
       nextRefs,
+      pendingTerminalLeaves,
     );
     // Until CREATE returns, a command has no ref. Its retained leaf still
     // identifies the pane that owns local focus and tab selection.
@@ -1305,7 +1306,8 @@ export function LayoutContainer(props: {
     // If a peer parked the source mid-drag, this is now a parked-card
     // drop. Keep the target in its group even if it took the old source id.
     if (fromPaneId && !owner && openTabInPane(value, pane)) return;
-    if (fromPaneId && source && paneOccupied(pane)) {
+    const occupied = paneOccupied(pane);
+    if (fromPaneId && source && occupied) {
       const movement = moveViewIntoStack(root(), previous, source, pane);
       if (movement) {
         applyLayoutMutation(movement);
@@ -1335,7 +1337,7 @@ export function LayoutContainer(props: {
       );
       return assignments ? { ...prev, assignments } : prev;
     });
-    if (source && (previous[pane] != null || targetRef)) {
+    if (source && occupied) {
       // A swap changes ownership without changing the saved tree. Keep
       // both mounted views on their own leaves, as on a watched swap.
       soloRoot = retainAssignedLeaves(
@@ -1343,6 +1345,7 @@ export function LayoutContainer(props: {
         previous,
         root(),
         next.assignments,
+        pendingTerminalLeaves,
       );
       setRoot(soloRoot);
     }
