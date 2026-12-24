@@ -3,6 +3,7 @@ import type {
   StoredWorkspaceSession,
   StoredWorkspaceSessionDevice,
   WorkspaceSessionPatch,
+  WorkspaceSessionPatchBase,
   WorkspaceSessionWorkspace,
 } from "@yas-run/core";
 import { WORKSPACE_SESSION_KEY_PREFIX } from "@yas-run/core";
@@ -21,8 +22,7 @@ export interface WorkspaceSessionBinding {
   readonly restoring: Accessor<boolean>;
   patch(
     patch: WorkspaceSessionPatch,
-    baseLayout?: WorkspaceSessionWorkspace["layout"],
-    baseAssignments?: WorkspaceSessionWorkspace["assignments"],
+    base?: WorkspaceSessionPatchBase,
   ): Promise<void>;
   setRemoteActive(name: string, active: boolean): Promise<void>;
   /** Workspace calls after its first stable-reference resolution pass. */
@@ -65,8 +65,7 @@ export interface WorkspaceSessionStoreLike {
   update(
     id: string,
     patch: WorkspaceSessionPatch,
-    baseLayout?: WorkspaceSessionWorkspace["layout"],
-    baseAssignments?: WorkspaceSessionWorkspace["assignments"],
+    base?: WorkspaceSessionPatchBase,
   ): Promise<StoredWorkspaceSession>;
   setRemoteActive(
     id: string,
@@ -410,11 +409,20 @@ export function createWorkspaceSessionController(
     });
   };
 
-  // A watch can publish a later write before this promise settles. The store
-  // advances updatedAtUnixMs on every change. A no-op can also return a newer
-  // fetched record before the watch has delivered it.
-  const applyMutationResult = (updated: StoredWorkspaceSession) => {
-    if (attachment?.id !== updated.id) return;
+  // The attachment publishes writes before their promises settle. A peer can
+  // even restore an older document in that interval, so its timestamp alone
+  // cannot order the responses. Use the result only if the watch stayed put.
+  const runMutation = async (mutate: () => Promise<StoredWorkspaceSession>) => {
+    const selected = attachment;
+    const before = selected?.getSnapshot();
+    const updated = await mutate();
+    syncStore();
+    if (
+      attachment !== selected ||
+      selected?.id !== updated.id ||
+      selected.getSnapshot() !== before
+    )
+      return;
     setCurrent((previous) =>
       previous && previous.updatedAtUnixMs < updated.updatedAtUnixMs
         ? updated
@@ -425,23 +433,15 @@ export function createWorkspaceSessionController(
   const patchSession = async (
     id: string,
     value: WorkspaceSessionPatch,
-    baseLayout?: WorkspaceSessionWorkspace["layout"],
-    baseAssignments?: WorkspaceSessionWorkspace["assignments"],
+    base?: WorkspaceSessionPatchBase,
   ) => {
     setActionError(null);
     try {
-      const updated = await options.store.update(
-        id,
-        value,
-        baseLayout,
-        baseAssignments,
-      );
+      await runMutation(() => options.store.update(id, value, base));
       failedAction = null;
-      syncStore();
-      applyMutationResult(updated);
     } catch (cause) {
       setActionError(message(cause));
-      failedAction = () => patchSession(id, value, baseLayout, baseAssignments);
+      failedAction = () => patchSession(id, value, base);
       throw cause;
     }
   };
@@ -454,10 +454,8 @@ export function createWorkspaceSessionController(
     if (name === "local") return;
     setActionError(null);
     try {
-      const updated = await options.store.setRemoteActive(id, name, active);
+      await runMutation(() => options.store.setRemoteActive(id, name, active));
       failedAction = null;
-      syncStore();
-      applyMutationResult(updated);
     } catch (cause) {
       setActionError(message(cause));
       failedAction = () => enqueueRemoteActiveFor(id, name, active);
@@ -576,8 +574,7 @@ export function createWorkspaceSessionController(
           return lastValue;
         },
         restoring: () => attachment === next && restoring(),
-        patch: (patchValue, baseLayout, baseAssignments) =>
-          patchSession(id, patchValue, baseLayout, baseAssignments),
+        patch: (patchValue, base) => patchSession(id, patchValue, base),
         setRemoteActive: (name, active) =>
           enqueueRemoteActiveFor(id, name, active),
         finishRestoring: () => {
@@ -926,12 +923,11 @@ export function createWorkspaceSessionController(
       if (!trimmed) return;
       setActionError(null);
       try {
-        const updated =
+        await runMutation(() =>
           attachment?.id === id
-            ? await attachment.rename(trimmed)
-            : await options.store.rename(id, trimmed);
-        applyMutationResult(updated);
-        syncStore();
+            ? attachment.rename(trimmed)
+            : options.store.rename(id, trimmed),
+        );
       } catch (cause) {
         setActionError(message(cause));
         throw cause;

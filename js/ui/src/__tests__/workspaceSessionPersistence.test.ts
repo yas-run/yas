@@ -174,7 +174,7 @@ describe("workspace semantic persistence", () => {
       {
         workspace: { soloedPaneId: null },
       },
-      baseline.layout,
+      { layout: baseline.layout },
     );
   });
 
@@ -199,8 +199,7 @@ describe("workspace semantic persistence", () => {
       {
         workspace: { assignments: local.assignments },
       },
-      baseline.layout,
-      peer.assignments,
+      { layout: baseline.layout, assignments: peer.assignments },
     );
   });
 
@@ -237,14 +236,87 @@ describe("workspace semantic persistence", () => {
               timing === "in flight" ? local.assignments : expected.assignments,
           },
         },
-        baseline.layout,
-        timing === "in flight" ? baseline.assignments : peer.assignments,
+        {
+          layout: baseline.layout,
+          assignments:
+            timing === "in flight" ? baseline.assignments : peer.assignments,
+        },
       );
       expect(sequencer.receiveLayout(expected, expected)).toBeNull();
       sequencer.submit(target, expected);
       expect(target.patch).toHaveBeenCalledTimes(timing === "queued" ? 2 : 1);
     },
   );
+
+  it.each(["unsent", "in flight"])(
+    "keeps both restored windows out of parked placements during an %s edit",
+    async (timing) => {
+      const first = "surface:dev:7";
+      const second = "surface:dev:8";
+      const tiled = { mode: "tiled" as const };
+      const baseline = {
+        ...state(),
+        assignments: {},
+        parkedPlacements: { [first]: tiled, [second]: tiled },
+      };
+      const local = {
+        ...baseline,
+        assignments: { "0": first },
+        parkedPlacements: { [second]: tiled },
+      };
+      const peer = {
+        ...baseline,
+        assignments: { "1": second },
+        parkedPlacements: { [first]: tiled },
+      };
+      const gate = deferred();
+      const target = { patch: vi.fn(() => gate.promise) };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      if (timing === "in flight") sequencer.submit(target, local);
+      const merged = sequencer.receiveLayout(peer, local);
+      expect(merged).toEqual({
+        ...baseline,
+        assignments: { "0": first, "1": second },
+        parkedPlacements: {},
+      });
+      sequencer.submit(target, merged!);
+      gate.resolve();
+      await gate.promise;
+      const base = timing === "in flight" ? baseline : peer;
+      expect(target.patch).toHaveBeenCalledExactlyOnceWith(
+        {
+          workspace: {
+            assignments:
+              timing === "in flight" ? local.assignments : merged!.assignments,
+            parkedPlacements:
+              timing === "in flight" ? local.parkedPlacements : {},
+          },
+        },
+        {
+          layout: base.layout,
+          assignments: base.assignments,
+          parkedPlacements: base.parkedPlacements,
+        },
+      );
+    },
+  );
+
+  it("does not keep a parked frame for a window retained by a conflicting move", () => {
+    const baseline = state();
+    const local = {
+      ...baseline,
+      assignments: { "0": "pty:dev:2", "1": "pty:dev:1" },
+    };
+    const peer = {
+      ...baseline,
+      assignments: { "0": "pty:dev:1" },
+      parkedPlacements: { "pty:dev:2": { mode: "tiled" as const } },
+    };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset({ patch: vi.fn() }, baseline);
+    expect(sequencer.receiveLayout(peer, local)).toBeNull();
+  });
 
   it("adopts a later peer assignment after the local echo but before the write resolves", async () => {
     const baseline = state();

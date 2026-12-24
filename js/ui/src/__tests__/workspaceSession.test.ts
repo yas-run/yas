@@ -503,6 +503,27 @@ describe("workspace controller", () => {
     },
   );
 
+  it("keeps a watched restore with an older timestamp than the delayed response", async () => {
+    const original = record(A, "Original", 10);
+    const store = new FakeStore([original]);
+    const { controller, dispose } = setup(store, `#session=${A}`);
+    await controller.start();
+    const update = store.update.bind(store);
+    vi.spyOn(store, "update").mockImplementationOnce(async (id, patch) => {
+      const saved = await update(id, patch);
+      store.sessions = [structuredClone(original)];
+      store.publish();
+      store.publishAttachment(id);
+      return saved;
+    });
+
+    await controller.binding()!.patch({
+      workspace: { assignments: { "0": "terminal:dev:1" } },
+    });
+    expect(controller.current()).toEqual(original);
+    dispose();
+  });
+
   it("accepts a newer no-op patch result before the watch catches up", async () => {
     const store = new FakeStore([record(A, "Backend", 10)]);
     const { controller, dispose } = setup(store, `#session=${A}`);

@@ -264,7 +264,7 @@ it("publishes the latest resize while edits keep arriving", async () => {
     {
       workspace: { layout: resize(6) },
     },
-    record.workspace.layout,
+    { layout: record.workspace.layout },
   );
 });
 
@@ -290,7 +290,7 @@ it.each([true, false])(
     window.dispatchEvent(new Event("pagehide"));
     expect(patch).toHaveBeenCalledExactlyOnceWith(
       { workspace: { layout: resize(2) } },
-      record.workspace.layout,
+      { layout: record.workspace.layout },
     );
   },
 );

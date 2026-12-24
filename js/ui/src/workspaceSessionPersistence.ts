@@ -1,6 +1,7 @@
 import {
-  rebaseWorkspaceAssignments,
+  rebaseWorkspacePatch,
   type WorkspaceSessionPatch,
+  type WorkspaceSessionPatchBase,
   type WorkspaceSessionWorkspace,
 } from "@yas-run/core";
 import { sameLayoutTree, samePanePaths } from "@yas-run/core/layout";
@@ -23,17 +24,13 @@ function stringSetJson(value: readonly string[]): string {
   return json([...new Set(value)].sort());
 }
 
-type LayoutPatch = Partial<
-  Pick<
-    WorkspaceSessionWorkspace,
-    "layout" | "assignments" | "parkedPlacements" | "soloedPaneId"
-  >
+type LayoutState = Pick<
+  WorkspaceSessionWorkspace,
+  "layout" | "assignments" | "parkedPlacements" | "soloedPaneId"
 >;
+type LayoutPatch = Partial<LayoutState>;
 
-function layoutPatch(
-  stored: WorkspaceSessionWorkspace,
-  current: WorkspaceSessionWorkspace,
-): LayoutPatch {
+function layoutPatch(stored: LayoutState, current: LayoutState): LayoutPatch {
   const workspace: LayoutPatch = {};
   if (stored === current) return workspace;
   if (
@@ -64,50 +61,42 @@ function layoutPatch(
   return workspace;
 }
 
-/** Rebase a local edit onto a watched snapshot. Paths only have meaning in
- * their own tree. A split or collapse takes precedence over a stale resize,
- * assignment or solo change, whichever client made the structural edit. */
+/** A structural edit replaces all paths together. Other edits carry just
+ * the starting values needed to reapply them to the latest workspace. */
+function prepareLayoutPatch(
+  committed: LayoutState,
+  desired: LayoutState,
+  edit: LayoutPatch,
+): WorkspaceSessionPatchBase {
+  const base: WorkspaceSessionPatchBase = {};
+  if ("layout" in edit && !samePanePaths(committed.layout, desired.layout)) {
+    edit.assignments = desired.assignments;
+    edit.soloedPaneId = desired.soloedPaneId ?? null;
+  } else if (
+    "layout" in edit ||
+    "assignments" in edit ||
+    "soloedPaneId" in edit
+  ) {
+    base.layout = committed.layout;
+    if (edit.assignments) base.assignments = committed.assignments;
+  }
+  if (edit.parkedPlacements)
+    base.parkedPlacements = committed.parkedPlacements ?? {};
+  return base;
+}
+
 function rebaseLayout(
   base: WorkspaceSessionWorkspace,
   local: WorkspaceSessionWorkspace,
   remote: WorkspaceSessionWorkspace,
 ): WorkspaceSessionWorkspace {
   if (base === remote) return local;
-  const incoming = layoutPatch(base, remote);
-  if (!Object.keys(incoming).length) return local;
   const edits = layoutPatch(base, local);
-  if ("layout" in edits && !samePanePaths(base.layout, local.layout)) {
-    delete incoming.layout;
-    delete incoming.assignments;
-    delete incoming.soloedPaneId;
-  } else if (
-    "layout" in incoming &&
-    !samePanePaths(base.layout, remote.layout)
-  ) {
-    // Include unchanged fields too. A concurrent local edit may have
-    // changed exactly the assignment or solo path the peer left alone.
-    return {
-      ...local,
-      ...incoming,
-      layout: remote.layout,
-      assignments: remote.assignments,
-      soloedPaneId: remote.soloedPaneId,
-      // Discard the placement that accompanied an invalidated park.
-      ...("assignments" in edits
-        ? { parkedPlacements: remote.parkedPlacements }
-        : {}),
-    };
-  } else if (edits.assignments && incoming.assignments) {
-    incoming.assignments = rebaseWorkspaceAssignments(
-      base.assignments,
-      edits.assignments,
-      incoming.assignments,
-    );
-    if (incoming.assignments !== edits.assignments) delete edits.assignments;
-  }
-  for (const key of Object.keys(edits) as (keyof LayoutPatch)[]) {
-    delete incoming[key];
-  }
+  const original = prepareLayoutPatch(base, local, edits);
+  const rebased = rebaseWorkspacePatch(original, edits, remote);
+  // Only install changed layout fields. Keep local focus, panels and the
+  // identities of mounted leaves when a watch merely echoes our own write.
+  const incoming = layoutPatch(local, { ...remote, ...rebased });
   return Object.keys(incoming).length ? { ...local, ...incoming } : local;
 }
 
@@ -158,8 +147,7 @@ export function workspaceSessionPatch(
 export interface WorkspaceSessionPatchTarget {
   patch(
     patch: WorkspaceSessionPatch,
-    baseLayout?: WorkspaceSessionWorkspace["layout"],
-    baseAssignments?: WorkspaceSessionWorkspace["assignments"],
+    base?: WorkspaceSessionPatchBase,
   ): Promise<void>;
 }
 
@@ -284,20 +272,10 @@ export class WorkspaceSessionPatchSequencer {
     const generation = this.generation;
     this.inFlight = desired;
     const edit = patch.workspace!;
-    const replacesTree =
-      "layout" in edit && !samePanePaths(committed.layout, desired.layout);
-    if (replacesTree) {
-      edit.assignments = desired.assignments;
-      edit.soloedPaneId = desired.soloedPaneId ?? null;
-    }
-    const relative =
-      !replacesTree &&
-      ("layout" in edit || "assignments" in edit || "soloedPaneId" in edit);
-    const write = !relative
-      ? target.patch(patch)
-      : "assignments" in edit
-        ? target.patch(patch, committed.layout, committed.assignments)
-        : target.patch(patch, committed.layout);
+    const base = prepareLayoutPatch(committed, desired, edit);
+    const write = Object.keys(base).length
+      ? target.patch(patch, base)
+      : target.patch(patch);
     void write.then(
       () => {
         if (this.disposed || generation !== this.generation) return;

@@ -146,6 +146,12 @@ export interface WorkspaceSessionPatch {
   workspace?: WorkspaceSessionWorkspacePatch;
 }
 
+/** Starting values for a relative edit. A complete replacement omits the
+ * layout guard, but can still merge parked windows by stable reference. */
+export type WorkspaceSessionPatchBase = Partial<
+  Pick<WorkspaceSessionWorkspace, "layout" | "assignments" | "parkedPlacements">
+>;
+
 export interface CreateStoredWorkspaceSessionOptions {
   id: string;
   name?: string;
@@ -525,7 +531,7 @@ function assignments(value: unknown): Record<string, string> {
 
 /** Merge independent edits to the same pane paths. A move can displace an
  * entire chain of occupants, so keep the local result for that whole chain. */
-export function rebaseWorkspaceAssignments(
+function rebaseWorkspaceAssignments(
   base: Record<string, string>,
   local: Record<string, string>,
   remote: Record<string, string>,
@@ -558,6 +564,72 @@ export function rebaseWorkspaceAssignments(
     else merged[id] = remote[id];
   }
   return merged;
+}
+
+/** A restore consumes only its own slot. Keep other clients' additions and
+ * removals, with the same oldest-first eviction policy as the window manager. */
+function rebaseWorkspacePlacements(
+  base: WorkspacePanePlacements,
+  local: WorkspacePanePlacements,
+  remote: WorkspacePanePlacements,
+): WorkspacePanePlacements {
+  const merged = new Map(Object.entries(remote));
+  for (const ref of Object.keys(base)) {
+    if (!has(local, ref)) merged.delete(ref);
+  }
+  for (const [ref, placement] of Object.entries(local)) {
+    if (JSON.stringify(base[ref]) === JSON.stringify(placement)) continue;
+    merged.delete(ref);
+    merged.set(ref, placement);
+  }
+  return Object.fromEntries(
+    [...merged].slice(-WORKSPACE_SESSION_MAX_ASSIGNMENTS),
+  );
+}
+
+/** Use the same conflict rules for a watched layout and each CAS attempt.
+ * Changes to pane paths invalidate relative edits, including a park paired
+ * with a now-stale assignment. Unrelated panel edits can still commit. */
+export function rebaseWorkspacePatch(
+  base: WorkspaceSessionPatchBase,
+  edit: WorkspaceSessionWorkspacePatch,
+  current: WorkspaceSessionWorkspace,
+): WorkspaceSessionWorkspacePatch {
+  const workspace = { ...edit };
+  if (
+    base.layout !== undefined &&
+    !samePanePaths(base.layout, current.layout)
+  ) {
+    if (workspace.assignments) delete workspace.parkedPlacements;
+    delete workspace.layout;
+    delete workspace.assignments;
+    delete workspace.soloedPaneId;
+  } else if (base.assignments && workspace.assignments) {
+    workspace.assignments = rebaseWorkspaceAssignments(
+      base.assignments,
+      workspace.assignments,
+      current.assignments,
+    );
+  }
+  if (base.parkedPlacements && workspace.parkedPlacements) {
+    workspace.parkedPlacements = rebaseWorkspacePlacements(
+      base.parkedPlacements,
+      workspace.parkedPlacements,
+      current.parkedPlacements ?? {},
+    );
+  }
+  // A move can win against a simultaneous park of that same window.
+  const parked = workspace.parkedPlacements ?? current.parkedPlacements;
+  if (parked && (workspace.assignments || workspace.parkedPlacements)) {
+    const visible = new Set(
+      Object.values(workspace.assignments ?? current.assignments),
+    );
+    const entries = Object.entries(parked);
+    const remaining = entries.filter(([ref]) => !visible.has(ref));
+    if (remaining.length !== entries.length)
+      workspace.parkedPlacements = Object.fromEntries(remaining);
+  }
+  return workspace;
 }
 
 function panels(value: unknown): WorkspaceSessionPanels {
@@ -864,7 +936,7 @@ export class WorkspaceSessionStore {
   >();
   private entries = new Map<string, IndexedSession>();
   private pending = new Map<string, PendingSession>();
-  private pendingDeletes = new Map<string, WorkspaceSessionHash>();
+  private readonly recentDeletes = new Map<string, WorkspaceSessionHash>();
   private invalidRecords = new Map<string, WorkspaceSessionInvalidRecord>();
   private watch: WorkspaceSessionKvWatch | null = null;
   private started = false;
@@ -951,7 +1023,7 @@ export class WorkspaceSessionStore {
     }
     if (
       mirrored &&
-      workspaceSessionHashesEqual(mirrored.hash, this.pendingDeletes.get(id))
+      workspaceSessionHashesEqual(mirrored.hash, this.recentDeletes.get(id))
     )
       return "absent";
     return mirrored ? "quarantined" : "absent";
@@ -1058,45 +1130,25 @@ export class WorkspaceSessionStore {
   async update(
     id: string,
     patchValue: WorkspaceSessionPatch,
-    /** Require these pane paths for edits relative to an existing tree. */
-    baseLayout?: WorkspaceSessionLayout | null,
-    baseAssignments?: Readonly<Record<string, string>>,
+    base?: WorkspaceSessionPatchBase,
   ): Promise<StoredWorkspaceSession> {
     assertSessionId(id);
     const patch = parseWorkspaceSessionPatch(patchValue);
-    const expected = baseLayout === undefined ? undefined : layout(baseLayout);
-    const base = baseAssignments && assignments(baseAssignments);
+    const original: WorkspaceSessionPatchBase = {};
+    if (base?.layout !== undefined) original.layout = layout(base.layout);
+    if (base?.assignments) original.assignments = assignments(base.assignments);
+    if (base?.parkedPlacements)
+      original.parkedPlacements = parseWorkspacePanePlacements(
+        base.parkedPlacements,
+      );
     return this.mutateSession(id, (current) => {
-      // Recheck on every CAS attempt. A concurrent split can invalidate a
-      // resize, assignment or solo path while unrelated edits remain valid.
-      if (
-        expected !== undefined &&
-        patch.workspace &&
-        !samePanePaths(expected, current.workspace.layout)
-      ) {
-        const workspace = { ...patch.workspace };
-        if ("assignments" in workspace) delete workspace.parkedPlacements;
-        delete workspace.layout;
-        delete workspace.assignments;
-        delete workspace.soloedPaneId;
-        return applyPatch(current, { ...patch, workspace }, this.now);
-      }
-      if (expected !== undefined && base && patch.workspace?.assignments) {
-        const merged = rebaseWorkspaceAssignments(
-          base,
-          patch.workspace.assignments,
-          current.workspace.assignments,
-        );
-        return applyPatch(
-          current,
-          {
-            ...patch,
-            workspace: { ...patch.workspace, assignments: merged },
-          },
-          this.now,
-        );
-      }
-      return applyPatch(current, patch, this.now);
+      if (!patch.workspace) return applyPatch(current, patch, this.now);
+      const workspace = rebaseWorkspacePatch(
+        original,
+        patch.workspace,
+        current.workspace,
+      );
+      return applyPatch(current, { ...patch, workspace }, this.now);
     });
   }
 
@@ -1175,11 +1227,7 @@ export class WorkspaceSessionStore {
       for (let attempt = 0; attempt <= this.casRetries; attempt++) {
         const current = await kv.kvFetch(workspaceSessionKey(id));
         if (!current) {
-          const previousHash = this.entries.get(id)?.hash;
-          this.pending.delete(id);
-          if (previousHash !== undefined)
-            this.pendingDeletes.set(id, previousHash);
-          this.removeLocal(id, false);
+          this.removeLocal(id);
           return;
         }
         try {
@@ -1187,9 +1235,7 @@ export class WorkspaceSessionStore {
             ifHash: current.hash,
             durable: true,
           });
-          this.pending.delete(id);
-          this.pendingDeletes.set(id, current.hash);
-          this.removeLocal(id, false);
+          this.removeLocal(id, current.hash);
           return;
         } catch (error) {
           if (!(error instanceof WorkspaceSessionKvConflictError)) throw error;
@@ -1218,9 +1264,7 @@ export class WorkspaceSessionStore {
         usingLastGood = true;
       }
       if (!indexed) {
-        this.pending.delete(id);
-        if (previous) this.pendingDeletes.set(id, previous.hash);
-        this.removeLocal(id, false);
+        this.removeLocal(id);
         throw new WorkspaceSessionNotFoundError(id);
       }
       if (
@@ -1433,47 +1477,26 @@ export class WorkspaceSessionStore {
         quarantine(quarantined, key, "workspace key suffix is not a UUID");
         continue;
       }
-      const deletedHash = this.pendingDeletes.get(id);
-      if (workspaceSessionHashesEqual(entry.hash, deletedHash)) continue;
       const pending = this.pending.get(id);
-      if (pending) {
-        if (workspaceSessionHashesEqual(entry.hash, pending.indexed.hash)) {
-          this.pending.delete(id);
-          if (
-            retainedBytes + pending.indexed.retainedBytes >
-            WORKSPACE_SESSION_MAX_RETAINED_BYTES
-          ) {
-            quarantine(
-              quarantined,
-              key,
-              "workspace retained-byte limit exceeded",
-            );
-            continue;
-          }
-          retainedBytes += pending.indexed.retainedBytes;
-          next.set(id, pending.indexed);
-          continue;
-        }
-        if (
-          pending.previousHash !== null &&
-          workspaceSessionHashesEqual(entry.hash, pending.previousHash)
-        ) {
-          if (
-            retainedBytes + pending.indexed.retainedBytes >
-            WORKSPACE_SESSION_MAX_RETAINED_BYTES
-          ) {
-            quarantine(
-              quarantined,
-              key,
-              "workspace retained-byte limit exceeded",
-            );
-            continue;
-          }
-          retainedBytes += pending.indexed.retainedBytes;
-          next.set(id, pending.indexed);
-          continue;
-        }
+      if (
+        pending &&
+        workspaceSessionHashesEqual(entry.hash, pending.indexed.hash)
+      ) {
         this.pending.delete(id);
+        if (
+          retainedBytes + pending.indexed.retainedBytes >
+          WORKSPACE_SESSION_MAX_RETAINED_BYTES
+        ) {
+          quarantine(
+            quarantined,
+            key,
+            "workspace retained-byte limit exceeded",
+          );
+          continue;
+        }
+        retainedBytes += pending.indexed.retainedBytes;
+        next.set(id, pending.indexed);
+        continue;
       }
       try {
         if (
@@ -1488,21 +1511,20 @@ export class WorkspaceSessionStore {
           preserveLastGood(id);
           continue;
         }
-        // Several writes can outrun the watch. An unfamiliar hash may be
-        // older than even the preceding write. Confirm it before replacing
-        // a pending record or bringing back a deleted workspace.
+        // Several writes can outrun the watch. Even the preceding hash can
+        // represent a later restore of the same bytes. Verify any mismatch
+        // and keep the pending guard until the result is usable.
         const loaded = await this.loadMirrorEntry(
           kv,
           key,
           id,
           entry,
-          pending !== undefined || deletedHash !== undefined,
+          pending !== undefined || this.recentDeletes.has(id),
         );
         if (!loaded) {
-          this.pendingDeletes.set(id, copyWorkspaceSessionHash(entry.hash));
+          this.rememberDelete(id, entry.hash);
           continue;
         }
-        this.pendingDeletes.delete(id);
         if (
           retainedBytes + loaded.indexed.retainedBytes >
           WORKSPACE_SESSION_MAX_RETAINED_BYTES
@@ -1517,18 +1539,18 @@ export class WorkspaceSessionStore {
         }
         retainedBytes += loaded.indexed.retainedBytes;
         const current = this.entries.get(id);
-        next.set(
-          id,
+        const indexed =
           current &&
-            workspaceSessionHashesEqual(current.hash, loaded.indexed.hash)
+          workspaceSessionHashesEqual(current.hash, loaded.indexed.hash)
             ? current
-            : loaded.indexed,
-        );
-        if (loaded.previousHash !== undefined)
-          this.pending.set(id, {
-            indexed: loaded.indexed,
-            previousHash: loaded.previousHash,
-          });
+            : loaded.indexed;
+        next.set(id, indexed);
+        this.recentDeletes.delete(id);
+        if (loaded.previousHash !== undefined) {
+          this.pending.set(id, { indexed, previousHash: loaded.previousHash });
+        } else {
+          this.pending.delete(id);
+        }
       } catch (error) {
         quarantine(quarantined, key, asError(error).message);
         preserveLastGood(id);
@@ -1553,6 +1575,7 @@ export class WorkspaceSessionStore {
       try {
         const fetched = await this.fetchIndexed(kv, id);
         if (!fetched) {
+          this.rememberDelete(id, pending.indexed.hash);
           this.pending.delete(id);
           continue;
         }
@@ -1579,10 +1602,6 @@ export class WorkspaceSessionStore {
     // retained out-of-band in `pending` after their visible entry is removed.
     for (const id of this.pending.keys()) {
       if (!next.has(id)) this.pending.delete(id);
-    }
-    for (const id of this.pendingDeletes.keys()) {
-      if (!mirror.live.has(workspaceSessionKey(id)))
-        this.pendingDeletes.delete(id);
     }
     if (!this.started || generation !== this.openGeneration) return;
     this.commitCatalog(next, quarantined);
@@ -1669,7 +1688,7 @@ export class WorkspaceSessionStore {
     previousHash: WorkspaceSessionHash | null,
   ): void {
     const id = indexed.record.id;
-    this.pendingDeletes.delete(id);
+    this.recentDeletes.delete(id);
     this.pending.set(id, { indexed, previousHash });
     const next = new Map(this.entries);
     next.set(id, indexed);
@@ -1679,11 +1698,20 @@ export class WorkspaceSessionStore {
     this.updateReadyQuarantineError();
   }
 
-  private removeLocal(id: string, clearPending = true): void {
-    if (clearPending) {
-      this.pending.delete(id);
-      this.pendingDeletes.delete(id);
+  private rememberDelete(id: string, hash: WorkspaceSessionHash): void {
+    // An absent watch entry can still predate both CREATE and DELETE. Keep
+    // a bounded history until we verify a recreation against the server.
+    this.recentDeletes.delete(id);
+    this.recentDeletes.set(id, copyWorkspaceSessionHash(hash));
+    if (this.recentDeletes.size > WORKSPACE_SESSION_MAX_CATALOG_ENTRIES) {
+      const oldest = this.recentDeletes.keys().next().value;
+      if (oldest !== undefined) this.recentDeletes.delete(oldest);
     }
+  }
+
+  private removeLocal(id: string, hash = this.entries.get(id)?.hash): void {
+    this.pending.delete(id);
+    if (hash) this.rememberDelete(id, hash);
     const key = workspaceSessionKey(id);
     if (!this.entries.has(id) && !this.invalidRecords.has(key)) return;
     const next = new Map(this.entries);

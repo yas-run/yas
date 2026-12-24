@@ -143,16 +143,22 @@ attempt so unrelated edits such as panel toggles can still commit.
 When pane paths are unchanged, the browser and the store merge independent
 assignment edits against the same starting assignments. A conflicting move
 or swap keeps the local edit across all affected panes so each view has one
-owner. The store checks an unexpected or missing watch entry against the
-server before replacing a pending write or restoring a deleted workspace.
+owner. Parked placements merge by resource reference, so restoring one
+window keeps the saved frame of a window parked by a peer.
+
+The store checks an unexpected or missing watch entry against the server
+before replacing a pending write. If verification fails, the pending write
+stays protected on the next watch update. The store remembers up to 4,096
+recently deleted IDs and verifies any that reappear, since a delayed create
+can arrive after its deletion.
 
 A terminal, surface or editor tab can reach the workspace watch before its
 own catalogue or registry. The receiving browser reserves that pane while
 allowing other panes to open and close. A missing tab keeps its pane until
 the registry entry arrives or the pane is reassigned or removed. Resolving
 a tab from the registry leaves its recency and other open views unchanged.
-A late surface arrival respects a peer's placement or parking decision for
-that compositor boot.
+For each compositor boot, a peer's placement or parking decision takes
+precedence over an automatic placement that the browser has yet to publish.
 
 Discrete edits publish after the current UI turn. During a resize, the
 browser sends the latest geometry at most once per 50 ms. Initial hydration
