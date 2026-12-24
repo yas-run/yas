@@ -489,14 +489,23 @@ export class WorkspaceSessionPatchSequencer {
     const generation = this.generation;
     const edit = patch.workspace!;
     const base = prepareLayoutPatch(committed, desired, edit, this.queuedBase);
-    this.queuedBase = undefined;
-    if (this.unsentBase) {
-      if (edit.assignments) {
-        delete this.unsentBase.assignments;
+    if (this.unsentBase === this.queuedBase) {
+      this.unsentBase = undefined;
+    } else if (this.unsentBase) {
+      // A watch may have rebased a newer edit still waiting for its UI
+      // timer. Advance its baseline by just the queued change. Taking the
+      // entire sent snapshot would include unrelated peer conflicts.
+      const sent = rebaseWorkspacePatch(base, edit, {
+        ...committed,
+        ...this.unsentBase,
+      });
+      if (sent.assignments) {
+        this.unsentBase.assignments = sent.assignments;
         delete this.unsentBase.autoFill;
       }
-      if ("layout" in edit) delete this.unsentBase.layout;
+      if ("layout" in sent) this.unsentBase.layout = sent.layout;
     }
+    this.queuedBase = undefined;
     const pending = { expected: desired, intent: { base, edit } };
     this.inFlight = pending;
     const write = Object.keys(base).length

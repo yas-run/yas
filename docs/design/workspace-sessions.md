@@ -199,7 +199,8 @@ owner. Commands and font settings follow the winning assignments, including
 when one client swaps two panes with identical settings.
 The browser tracks which panes were edited locally, including while
 an edit waits for the save timer or an earlier write. A temporary peer
-swap or replacement cannot expand that set. For example, if two clients
+swap or replacement cannot expand that set, even when a queued save starts
+before the next edit reaches its save timer. For example, if two clients
 replace the same pane and one moves its new occupant to another pane,
 the other client's save preserves that move. Once the peer matches an
 independent assignment or divider position, later peer changes to it

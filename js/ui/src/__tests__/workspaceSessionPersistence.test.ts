@@ -685,6 +685,62 @@ describe("workspace semantic persistence", () => {
     },
   );
 
+  it.each([
+    {
+      edit: "assignment",
+      initial: {
+        ...row(1, 1, 1, 1),
+        assignments: { "0": "a", "1": "b", "2": "c", "3": "d" },
+      },
+      queued: { assignments: { "0": "x", "1": "b", "2": "c", "3": "d" } },
+      live: { assignments: { "0": "x", "1": "b", "2": "y", "3": "d" } },
+      conflict: { assignments: { "0": "a", "1": "b", "2": "d", "3": "c" } },
+      latest: { assignments: { "0": "x", "1": "b", "2": "c", "3": "w" } },
+      expected: { assignments: { "0": "x", "1": "b", "2": "y", "3": "w" } },
+    },
+    {
+      edit: "resize",
+      initial: row(1, 1, 1, 1, 1, 1),
+      queued: { layout: row(1.5, 0.5, 1, 1, 1, 1).layout },
+      live: { layout: row(1.5, 0.5, 1.5, 0.5, 1, 1).layout },
+      conflict: { layout: row(1, 1, 1, 0.75, 1.25, 1).layout },
+      latest: { layout: row(1.5, 0.5, 1, 1, 0.75, 1.25).layout },
+      expected: { layout: row(1.5, 0.5, 1.5, 0.5, 0.75, 1.25).layout },
+    },
+  ])(
+    "keeps a temporary conflict out of an unsent $edit when an earlier save drains",
+    async ({ initial, queued, live, conflict, latest, expected }) => {
+      const gate = deferred();
+      const target = {
+        patch: vi.fn(async () => {}).mockReturnValueOnce(gate.promise),
+      };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, initial);
+
+      // The panel save holds one edit in the queue. A second edit is
+      // already on screen but still waiting for its save timer.
+      const editing = {
+        ...initial,
+        panels: { ...initial.panels, debugOpen: true },
+      };
+      const current = { ...editing, ...live };
+      sequencer.submit(target, editing);
+      sequencer.submit(target, { ...editing, ...queued });
+      expect(
+        sequencer.receiveLayout({ ...editing, ...conflict }, current),
+      ).toBeNull();
+      gate.resolve();
+      await gate.promise;
+      expect(target.patch).toHaveBeenCalledTimes(2);
+
+      // The peer undoes the conflict and changes a neighboring pane.
+      // Only the second local edit is still pending.
+      expect(
+        sequencer.receiveLayout({ ...editing, ...latest }, current),
+      ).toEqual({ ...editing, ...expected });
+    },
+  );
+
   it("merges nested resizes while a newer local drag position is queued", async () => {
     const split = (
       outer: number,
