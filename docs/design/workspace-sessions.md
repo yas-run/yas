@@ -127,6 +127,8 @@ restored the exact contents of the last good record.
 During reconnect, saves wait for the recovery watch to finish its snapshot.
 If the watch resets while the store fetches a large record, the store keeps
 the previous catalogue and subscriptions until a complete snapshot arrives.
+It discards the interrupted fetch even if the replacement snapshot finishes
+first.
 
 ## Concurrency
 
@@ -193,7 +195,9 @@ preserving resizes inside its children.
 When pane paths are unchanged, the browser and the store merge independent
 assignment edits against the same starting assignments. A conflicting move
 or swap keeps the local edit across all affected panes so each view has one
-owner. The browser tracks which panes were edited locally, including while
+owner. Commands and font settings follow the winning assignments, including
+when one client swaps two panes with identical settings.
+The browser tracks which panes were edited locally, including while
 an edit waits for the save timer or an earlier write. A temporary peer
 swap or replacement cannot expand that set. For example, if two clients
 replace the same pane and one moves its new occupant to another pane,
@@ -242,7 +246,10 @@ The dock keeps a locally closed tab hidden until a complete registry
 snapshot or delta reaches the KV revision of the delete. A delayed
 registration cannot bring back the closed tab. A peer can reopen the
 tab even if a watch reset hides the intervening delete and both
-registrations have the same timestamp. After a server restart, the
+registrations have the same timestamp. For a local open, the dock compares
+the registration revision with the watch revision. This prevents a delayed
+delete from hiding a reopened tab and removes a closed preview even when
+the watch missed both its registration and deletion. After a server restart, the
 first complete snapshot takes precedence over the old revision.
 
 For each compositor boot, a peer's placement or parking decision takes
@@ -270,12 +277,14 @@ pane without relaunching the command, even if the layout arrives later.
 A new boot can reuse the same terminal handle. A surface that closes before
 its pane resolves also releases the pane, even when the layout update
 arrives after the close. A new surface using that handle or a server
-restart clears the close record.
+restart clears the close record. Turning off app windows on one device
+keeps shared panes reserved while the compositor still lists their surfaces.
 
 Dragging a view into another pane or onto the dock follows that view when
 a peer moves it during the drag. If the peer parks the dragged view, a
 center drop still groups it with the target, even while the target is
-waiting for its resource.
+waiting for its resource. If a peer restores a dragged dock item, a center
+drop moves that existing pane into the target group.
 
 ## Bootstrap
 
