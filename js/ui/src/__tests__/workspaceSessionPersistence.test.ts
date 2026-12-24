@@ -318,6 +318,77 @@ describe("workspace semantic persistence", () => {
     expect(sequencer.receiveLayout(peer, local)).toBeNull();
   });
 
+  const row = (...weights: number[]): WorkspaceSessionWorkspace => ({
+    ...state(),
+    layout: {
+      name: "Row",
+      root: {
+        type: "split",
+        direction: "horizontal",
+        children: weights.map((weight) => ({
+          node: { type: "leaf" },
+          weight,
+        })),
+      },
+    },
+  });
+
+  it("releases a divider the peer has matched while another stays pending", () => {
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset({ patch: vi.fn() }, row(1, 1, 1, 1));
+    const local = row(1.5, 0.5, 0.75, 1.25);
+    expect(sequencer.receiveLayout(row(1, 1, 0.75, 1.25), local)).toBeNull();
+    expect(sequencer.receiveLayout(row(1, 1, 1, 1), local)).toEqual(
+      row(1.5, 0.5, 1, 1),
+    );
+  });
+
+  it("writes the original resize with independent peer weights already applied", () => {
+    const target = { patch: vi.fn(async () => {}) };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, row(1, 1, 1, 1, 1));
+    const local = row(1.5, 0.5, 1, 1, 1);
+    const peer = row(1, 0.75, 1.25, 0.75, 1.25);
+    const merged = sequencer.receiveLayout(peer, local);
+    expect(merged?.layout).toEqual(row(1.5, 0.5, 1, 0.75, 1.25).layout);
+    sequencer.submit(target, merged!);
+    expect(target.patch).toHaveBeenCalledExactlyOnceWith(
+      { workspace: { layout: merged!.layout } },
+      { layout: row(1, 1, 1, 0.75, 1.25).layout },
+    );
+  });
+
+  it.each(["unsent", "queued"])(
+    "keeps a temporary overlapping drag out of a pending divider resize (%s)",
+    async (timing) => {
+      const baseline = row(1, 1, 1, 1);
+      const local = row(1.5, 0.5, 1, 1);
+      const gate = deferred();
+      const target = { patch: vi.fn(() => gate.promise) };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      if (timing === "queued") {
+        local.panels.debugOpen = true;
+        sequencer.submit(target, { ...baseline, panels: local.panels });
+        sequencer.submit(target, local);
+      }
+
+      // The middle divider overlaps our left one. The peer resets it
+      // and then drags the independent right divider before we write.
+      expect(sequencer.receiveLayout(row(1, 0.75, 1.25, 1), local)).toBeNull();
+      const peer = row(1, 1, 0.75, 1.25);
+      const merged = sequencer.receiveLayout(peer, local);
+      expect(merged?.layout).toEqual(row(1.5, 0.5, 0.75, 1.25).layout);
+      if (timing === "unsent") sequencer.submit(target, merged!);
+      gate.resolve();
+      await gate.promise;
+      expect(target.patch).toHaveBeenLastCalledWith(
+        { workspace: { layout: merged!.layout } },
+        { layout: peer.layout },
+      );
+    },
+  );
+
   it("merges nested resizes while a newer local drag position is queued", async () => {
     const split = (
       outer: number,

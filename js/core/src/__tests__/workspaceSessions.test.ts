@@ -1338,11 +1338,25 @@ describe("WorkspaceSessionStore", () => {
   it.each([
     { peer: [1, 1, 1, 0.75, 1.25], expected: [1.5, 0.5, 1, 0.75, 1.25] },
     { peer: [1, 0.75, 1.25, 1, 1], expected: [1.5, 0.5, 1, 1, 1] },
+    // Two adjacent dividers moving together leave the middle pane's
+    // weight unchanged. A conflict at one end must not resize the other.
+    { peer: [1, 0.75, 1, 1.25, 1], expected: [1.5, 0.5, 1, 1, 1] },
+    {
+      local: [1.5, 1, 1, 0.5, 1],
+      peer: [1, 0.75, 1.25, 1, 1],
+      expected: [1.5, 1, 1, 0.5, 1],
+    },
+    {
+      local: [1, 1, 1, 0.5, 1.5],
+      peer: [2, 0.1, 1, 1, 1],
+      expected: [2, 0.1, 1, 0.5, 1.5],
+    },
+    { peer: [1, 1, 1.25, 1, 0.75], expected: [1.5, 0.5, 1.25, 1, 0.75] },
     { peer: [1, 0.5, 1.5, 0.75, 1.25], expected: [1.5, 0.5, 1, 0.75, 1.25] },
     { peer: [1.5, 0.5, 0.75, 1.25, 1], expected: [1.5, 0.5, 0.75, 1.25, 1] },
   ])(
     "merges independent divider drags without splitting an overlapping pair ($peer)",
-    async ({ peer, expected }) => {
+    async ({ local = [1.5, 0.5, 1, 1, 1], peer, expected }) => {
       const row = (weights: number[]) => ({
         name: "Row",
         root: {
@@ -1362,7 +1376,7 @@ describe("WorkspaceSessionStore", () => {
       await store.update(created.id, { workspace: { layout: row(peer) } });
       const updated = await store.update(
         created.id,
-        { workspace: { layout: row([1.5, 0.5, 1, 1, 1]) } },
+        { workspace: { layout: row(local) } },
         { layout: initial.layout },
       );
       expect(updated.workspace.layout).toEqual(row(expected));

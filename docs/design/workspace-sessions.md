@@ -147,9 +147,11 @@ The store checks this on every CAS attempt so unrelated edits such as
 panel toggles can still commit. Resizes of separate splits and moves of
 different floating frames merge independently. In a single row or column,
 two divider drags merge when they affect separate pairs of panes. If the
-pairs overlap, the local drag wins on both sides of the divider. Changing
-a split to tabs discards a pending resize of that split while preserving
-resizes inside its children.
+pairs overlap, the local drag wins on both sides of the divider. When
+several adjacent dividers move together, the group stays intact even if
+a middle pane keeps its original width. A temporary conflict does not
+turn a neighboring pane into a local edit. Changing a split to tabs discards
+a pending resize of that split while preserving resizes inside its children.
 
 When pane paths are unchanged, the browser and the store merge independent
 assignment edits against the same starting assignments. A conflicting move

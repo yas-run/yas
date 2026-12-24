@@ -533,9 +533,45 @@ function assignments(value: unknown): Record<string, string> {
   return out;
 }
 
-/** A divider transfers weight between adjacent children. Its two sides
- * must win or lose together. A peer can send several drags in one update:
- * at an unchanged boundary the next drag is independent. */
+/** A divider transfers weight between adjacent children. Equal drags of
+ * consecutive dividers leave the middle weights unchanged, so only a return
+ * to the original cumulative weight separates independent edits. */
+function resizedRanges(
+  base: LayoutSplit,
+  next: LayoutSplit,
+): [number, number][] {
+  const total = (split: LayoutSplit) =>
+    split.children.reduce((sum, child) => sum + child.weight, 0);
+  const equal = (a: number, b: number) =>
+    Math.abs(a - b) <= Number.EPSILON * Math.max(a, b);
+  // Clamping at the minimum weight can change the total. In that case
+  // an unchanged pane still separates unrelated runs of changed weights.
+  const balanced = equal(total(base), total(next));
+  const changed = (i: number) =>
+    base.children[i].weight !== next.children[i].weight;
+  const ranges: [number, number][] = [];
+  for (let i = 0; i < next.children.length; ) {
+    if (!changed(i)) {
+      i++;
+      continue;
+    }
+    const start = i;
+    let before = 0;
+    let after = 0;
+    do {
+      before += base.children[i].weight;
+      after += next.children[i].weight;
+      i++;
+    } while (
+      i < next.children.length &&
+      !equal(before, after) &&
+      (balanced || changed(i))
+    );
+    ranges.push([start, i]);
+  }
+  return ranges;
+}
+
 function rebaseWeights(
   base: LayoutSplit,
   local: LayoutSplit,
@@ -546,24 +582,12 @@ function rebaseWeights(
     return winner.children.map((child) => child.weight);
   }
   const weights = local.children.map((child) => child.weight);
-  for (let i = 0; i < weights.length; ) {
-    const start = i;
-    let before = 0;
-    let after = 0;
-    let conflict = false;
-    do {
-      before += base.children[i].weight;
-      after += remote.children[i].weight;
-      if (weights[i] !== base.children[i].weight) conflict = true;
-      i++;
-    } while (
-      i < weights.length &&
-      Math.abs(before - after) > Number.EPSILON * Math.max(before, after) &&
-      base.children[i].weight !== remote.children[i].weight
-    );
-    if (!conflict) {
-      for (let j = start; j < i; j++) weights[j] = remote.children[j].weight;
-    }
+  const edited = new Array<boolean>(weights.length).fill(false);
+  for (const [start, end] of resizedRanges(base, local))
+    edited.fill(true, start, end);
+  for (const [start, end] of resizedRanges(base, remote)) {
+    if (edited.slice(start, end).some(Boolean)) continue;
+    for (let i = start; i < end; i++) weights[i] = remote.children[i].weight;
   }
   return weights;
 }
