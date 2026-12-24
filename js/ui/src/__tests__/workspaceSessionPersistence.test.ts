@@ -629,6 +629,44 @@ describe("workspace semantic persistence", () => {
     },
   );
 
+  it.each(["float", "tile"])(
+    "keeps command settings with a peer swap during a local %s",
+    (action) => {
+      const pair = (floating: boolean, swapped: boolean) => {
+        const workspace = floating ? frames(null, 30) : row(1, 1);
+        const layout = workspace.layout!;
+        layout.name = "Working";
+        if (layout.root.type !== "split") throw new Error("expected a pair");
+        layout.root.children[swapped ? 0 : 1].node = {
+          type: "leaf",
+          command: "top",
+          fontSize: 18,
+        };
+        workspace.assignments = swapped
+          ? { "0": "b", "1": "a" }
+          : { "0": "a", "1": "b" };
+        return workspace;
+      };
+      const floating = action === "float";
+      const baseline = pair(!floating, false);
+      const local = pair(floating, false);
+      const peer = pair(!floating, true);
+      const expected = pair(floating, true);
+      const target = {
+        patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
+      };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      sequencer.submit(target, local);
+      const [{ workspace }, base] = target.patch.mock.calls[0];
+      expect({
+        ...peer,
+        ...rebaseWorkspacePatch(base!, workspace!, peer),
+      }).toEqual(expected);
+      expect(sequencer.receiveLayout(peer, local)).toEqual(expected);
+    },
+  );
+
   it("releases a divider the peer has matched while another stays pending", () => {
     const sequencer = new WorkspaceSessionPatchSequencer();
     sequencer.reset({ patch: vi.fn() }, row(1, 1, 1, 1));

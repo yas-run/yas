@@ -113,11 +113,11 @@ function prepareLayoutPatch(
           ? assignmentBase
           : committed.assignments;
     } else if (
-      edit.layout?.root.type === "split" &&
-      edit.layout.root.direction === "workspace"
+      edit.layout &&
+      (frameLayer(edit.layout) || frameLayer(committed.layout))
     ) {
-      // A peer can tile a window while we drag another. Even identical
-      // rectangles can belong to different windows after the move.
+      // When entering or leaving floating mode, a peer can swap the panes
+      // even if this client only changes their frames.
       base.assignments = committed.assignments;
     }
   }

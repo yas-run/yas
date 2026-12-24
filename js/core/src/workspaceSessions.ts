@@ -774,10 +774,10 @@ function rebasePaneSettings(
   merged: WorkspaceSessionWorkspacePatch,
 ): void {
   const localRefs = local.assignments;
-  const mergedRefs = merged.assignments;
+  const mergedRefs = merged.assignments ?? remote.assignments;
   if (
     !localRefs ||
-    !mergedRefs ||
+    localRefs === remote.assignments ||
     !local.layout ||
     !remote.layout ||
     sameLayoutTree(local.layout.root, remote.layout.root) ||
@@ -903,8 +903,14 @@ export function rebaseWorkspacePatch(
       delete workspace.layout;
     }
   }
-  if (base.assignments && workspace.assignments)
-    rebasePaneSettings({ layout: base.layout, ...edit }, current, workspace);
+  // A mode change can keep every pane path and assignment. Its new frames
+  // still contain the old leaves, even if a peer has since swapped panes.
+  if (base.assignments && (workspace.assignments || workspace.layout))
+    rebasePaneSettings(
+      { layout: base.layout, assignments: base.assignments, ...edit },
+      current,
+      workspace,
+    );
   if (base.parkedPlacements && workspace.parkedPlacements) {
     workspace.parkedPlacements = rebaseWorkspacePlacements(
       base.parkedPlacements,
