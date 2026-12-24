@@ -1138,12 +1138,17 @@ export function LayoutContainer(props: {
         closed = sessionMaps().closedRefs.has(ref);
       if (parsed?.kind === "surface") {
         surfaceCatalogueRevision();
-        closed =
-          workspace
-            .getConnection(parsed.connectionId)
-            ?.surfaceStore.wasSurfaceDestroyed(
-              surfaceIdForWorkspaceRef(parsed),
-            ) ?? false;
+        const store = workspace.getConnection(
+          parsed.connectionId,
+        )?.surfaceStore;
+        const surfaceId = surfaceIdForWorkspaceRef(parsed);
+        // Hiding app windows empties this client's display list while the
+        // server still reports the surface. Keep its shared assignment.
+        if (store?.getSurfaces().has(surfaceId)) {
+          retained.add(leaf);
+          continue;
+        }
+        closed = store?.wasSurfaceDestroyed(surfaceId) ?? false;
       }
       if (
         (awaitingCatalogue.has(ref) && !closed) ||
@@ -1299,22 +1304,12 @@ export function LayoutContainer(props: {
   ) {
     const valid = paneIds();
     const pane = currentPaneId(targetPaneId);
+    // A peer may have moved or parked the dragged view. Both kinds of
+    // center drop use its current owner, irrespective of the source path.
+    if (fromPaneId && openTabInPane(value, pane)) return;
     const owner = resolvePaneOwner(value);
     const previous = owner?.assignments ?? layoutState().assignments;
-    // The watch can rekey a pane during a drag. Use the same live owner for
-    // grouping, swapping and moving stable refs, even if the browser dropped
-    // the source marker. Only explicit pane drags request a tab group.
     const source = owner?.pane === pane ? undefined : owner?.pane;
-    // If a peer parked the source mid-drag, this is now a parked-card
-    // drop. Keep the target in its group even if it took the old source id.
-    if (fromPaneId && !owner && openTabInPane(value, pane)) return;
-    if (fromPaneId && source && paneOccupied(pane)) {
-      const movement = moveViewIntoStack(root(), previous, source, pane);
-      if (movement) {
-        applyLayoutMutation(movement);
-        return;
-      }
-    }
     // A locally opened tab may not yet have a stable ref. Move the
     // displaced pane's ref independently so both owners stay in sync.
     const sourceRef = source && pendingRefs[source];
@@ -1373,7 +1368,7 @@ export function LayoutContainer(props: {
   ): boolean {
     // Commands, measured terminals and watched resources own their slots
     // before the live assignment arrives. Center drops must group with them.
-    if (!paneOccupied(sourcePaneId) || paneOwner(value)) return false;
+    if (!paneOccupied(sourcePaneId)) return false;
     const sourceValue = layoutState().assignments[sourcePaneId] ?? null;
     // A URL command opens through the same path as a dock drop. Let it
     // fill its own reservation instead of grouping with its empty launcher.
@@ -1384,6 +1379,26 @@ export function LayoutContainer(props: {
       panes().find(({ id }) => id === sourcePaneId)?.leaf.command === web.url
     )
       return false;
+    // A dock drag carries no source path. If a peer has since restored
+    // that view, group the existing leaf instead of swapping the panes.
+    if (activate) {
+      const owner = resolvePaneOwner(value);
+      if (owner) {
+        if (owner.pane === sourcePaneId) {
+          focusPane(sourcePaneId);
+          return true;
+        }
+        const movement = moveViewIntoStack(
+          root(),
+          owner.assignments,
+          owner.pane,
+          sourcePaneId,
+        );
+        if (!movement) return false;
+        applyLayoutMutation(movement);
+        return true;
+      }
+    } else if (paneOwner(value)) return false;
     const inserted = insertTabAtPane(root(), sourcePaneId);
     if (!inserted) return false;
 

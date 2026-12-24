@@ -8,6 +8,7 @@ import {
   type YasWorkspaceConnection,
 } from "@yas-run/core";
 import { Workspace } from "../Workspace";
+import { SURFACE_STREAMING_KEY } from "../storage";
 import { handlePrefixKey } from "../keyPrefix";
 import { PANE_SOURCE_DND_MIME, TILE_DND_MIME } from "../ide/tileDrag";
 import { surfaceAssignment, surfaceWorkspaceRef } from "../layout/store";
@@ -68,6 +69,7 @@ function mount(bootGeneration: bigint | null = 1n) {
     setFontSize() {},
     setFontFamily() {},
     setSurfaceMaxFpsCap() {},
+    setSurfaceStreamingEnabled() {},
     setVisibleSessionIds() {},
     getDebugStats: () => null,
     close() {},
@@ -162,6 +164,40 @@ it("keeps each workspace's parked windows when switching over a ready connection
   flush();
   expect(windowIds("[data-yas-pane-id]")).toContain(11n);
   expect(windowIds("[data-yas-preview-assignment]")).toEqual([9n]);
+});
+
+it("keeps live assignments on a client that hides app windows", async () => {
+  localStorage.setItem(SURFACE_STREAMING_KEY, "0");
+  const { select, arrive, destroy } = mount();
+  arrive(7n);
+  const session = binding(7n);
+  select(session);
+  await vi.advanceTimersByTimeAsync(300);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([]);
+  for (const [patch] of vi.mocked(session.patch).mock.calls) {
+    expect(patch.workspace?.assignments).toBeUndefined();
+  }
+  vi.mocked(session.patch).mockClear();
+
+  document.querySelector<HTMLElement>('[aria-label="More"]')?.click();
+  flush();
+  document.querySelector<HTMLElement>('[data-status-tool="media"]')!.click();
+  flush();
+  const options = document.querySelectorAll<HTMLButtonElement>(
+    '[aria-label="Show app windows"] button',
+  );
+  for (const shown of [true, false, true, false]) {
+    options[Number(shown)].click();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(windowIds("[data-yas-pane-id]")).toEqual(shown ? [7n] : []);
+    expect(session.patch).not.toHaveBeenCalled();
+  }
+
+  destroy(7n);
+  await vi.advanceTimersByTimeAsync(300);
+  expect(
+    vi.mocked(session.patch).mock.calls.at(-1)?.[0].workspace?.assignments,
+  ).toEqual({});
 });
 
 it("places the first new window after an empty initial catalogue", () => {
@@ -603,6 +639,42 @@ it("respects a peer moving a surface while the compositor reuses assigned handle
   await vi.advanceTimersByTimeAsync(300);
   expect(windowIds("[data-yas-pane-id]")).toEqual([9n, 7n]);
   expect(session.patch).not.toHaveBeenCalled();
+});
+
+it("groups a dock drop after a peer restores the dragged surface", async () => {
+  const { current, publish, session } = await mountSurfacePair(null, 11n);
+  const dragged = surfaceAssignment("dev", 11n);
+  // A dock drag has no pane source, even if a peer has since restored it.
+  publish({
+    ...current(),
+    workspace: {
+      ...current().workspace,
+      assignments: {
+        "0": surfaceWorkspaceRef("dev", 7n),
+        "1": surfaceWorkspaceRef("dev", 11n),
+      },
+      parkedPlacements: {},
+    },
+  });
+  flush();
+  const pane = document.querySelector<HTMLElement>('[data-yas-pane-id="0"]')!;
+  pane.getBoundingClientRect = () => new DOMRect(0, 0, 500, 300);
+  const event = new MouseEvent("drop", {
+    bubbles: true,
+    clientX: 250,
+    clientY: 150,
+  });
+  Object.defineProperty(event, "dataTransfer", {
+    value: { getData: (key: string) => (key === TILE_DND_MIME ? dragged : "") },
+  });
+  pane.dispatchEvent(event);
+  flush();
+  expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 11n]);
+  expect(windowIds("[data-yas-pane-focused]")).toEqual([11n]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(
+    vi.mocked(session.patch).mock.calls.at(-1)?.[0].workspace?.layout?.root,
+  ).toMatchObject({ type: "split", direction: "tabs" });
 });
 
 it("parks a dragged surface when a peer swaps the panes before the drop", async () => {
