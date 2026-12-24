@@ -886,6 +886,49 @@ describe("WorkspaceSessionStore", () => {
     expect(attachment.getSnapshot()).toEqual(repaired);
   });
 
+  it("keeps a subscription when a pending create falls outside the byte budget before its watch arrives", async () => {
+    const backend = new FakeKvBackend();
+    const size = (WORKSPACE_SESSION_MAX_RETAINED_BYTES / 16 - 4_096) / 4;
+    for (let i = 1; i < 16; i++) {
+      const session = createDefaultStoredWorkspaceSession({ id: id(i) });
+      backend.setRaw(
+        `${WORKSPACE_SESSION_KEY_PREFIX}${session.id}`,
+        document(session),
+        size,
+      );
+    }
+    const store = new WorkspaceSessionStore(backend.client());
+    await store.start();
+    const [watch] = backend.watches;
+    backend.watches.delete(watch);
+    const created = await store.create({ id: id(17) });
+    const attachment = await store.attach(created.id);
+
+    // An older catalogue fills the budget, then repeats before it catches
+    // up with the create. Drop the snapshot but keep the subscription.
+    const extra = createDefaultStoredWorkspaceSession({ id: id(16) });
+    const key = `${WORKSPACE_SESSION_KEY_PREFIX}${extra.id}`;
+    const value = document(extra);
+    watch.mirror.live.set(key, {
+      hash: testHash(100n),
+      mtimeNs: 100n,
+      size,
+      value,
+    });
+    for (let i = 0; i < 2; i++) {
+      watch.options.onUpdate?.(watch.mirror);
+      await settle();
+      expect(attachment.getSnapshot()).toBeNull();
+      expect(attachment.detached).toBe(false);
+      expect(store.getPresence(created.id)).toBe("quarantined");
+    }
+
+    backend.watches.add(watch);
+    backend.finishSnapshot();
+    await settle();
+    expect(attachment.getSnapshot()).toEqual(created);
+  });
+
   it("reuses unchanged large workspaces when other layouts change", async () => {
     const backend = new FakeKvBackend();
     const large = createDefaultStoredWorkspaceSession({

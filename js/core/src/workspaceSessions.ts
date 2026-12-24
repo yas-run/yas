@@ -1619,13 +1619,17 @@ export class WorkspaceSessionStore {
     const records = [...mirror.live.entries()]
       .filter(([key]) => key.startsWith(WORKSPACE_SESSION_KEY_PREFIX))
       .sort(([a], [b]) => a.localeCompare(b));
-    const admittedMirrorKeys = new Set(
-      records
-        .slice(0, WORKSPACE_SESSION_MAX_CATALOG_ENTRIES)
-        .map(([key]) => key),
-    );
+    // Track omissions from this snapshot. The live mirror can advance
+    // while a metadata-only entry for a different workspace is fetched.
+    const unseen = new Set([
+      ...this.pending.keys(),
+      ...this.attachments.keys(),
+    ]);
     const next = new Map<string, IndexedSession>();
-    const confirmedDeletes = new Map<string, WorkspaceSessionHash>();
+    const confirmedDeletes = new Map<
+      string,
+      WorkspaceSessionHash | undefined
+    >();
     const quarantined = new Map<string, WorkspaceSessionInvalidRecord>();
     let retainedBytes = 0;
     const preserveLastGood = (id: string): void => {
@@ -1643,11 +1647,12 @@ export class WorkspaceSessionStore {
     };
     for (let index = 0; index < records.length; index++) {
       const [key, entry] = records[index];
+      const id = key.slice(WORKSPACE_SESSION_KEY_PREFIX.length);
+      unseen.delete(id);
       if (index >= WORKSPACE_SESSION_MAX_CATALOG_ENTRIES) {
         quarantine(quarantined, key, "workspace catalogue limit exceeded");
         continue;
       }
-      const id = key.slice(WORKSPACE_SESSION_KEY_PREFIX.length);
       if (!isWorkspaceSessionId(id)) {
         quarantine(quarantined, key, "workspace key suffix is not a UUID");
         continue;
@@ -1734,36 +1739,38 @@ export class WorkspaceSessionStore {
         preserveLastGood(id);
       }
     }
-    for (const [id, pendingValue] of [...this.pending]) {
-      let pending = pendingValue;
-      const key = workspaceSessionKey(id);
-      // Check the snapshot we actually processed. The live mirror can advance
-      // while a metadata-only entry for a different workspace is fetched.
-      if (next.has(id) || admittedMirrorKeys.has(key)) continue;
-      if (
-        next.size >= WORKSPACE_SESSION_MAX_CATALOG_ENTRIES ||
-        records.length >= WORKSPACE_SESSION_MAX_CATALOG_ENTRIES
-      ) {
-        this.pending.delete(id);
-        quarantine(quarantined, key, "workspace catalogue limit exceeded");
+    for (const id of unseen) {
+      let pending = this.pending.get(id);
+      // A pending create can lose its cached document to the catalogue budget
+      // before its watch arrives. Keep verifying the attachment after eviction.
+      if (!pending && (this.entries.has(id) || !this.attachments.has(id)))
         continue;
-      }
-      // The first watch event for a create can lag subsequent edits too.
-      // Confirm a missing pending record before detaching its subscribers.
+      const key = workspaceSessionKey(id);
       try {
         const fetched = await this.fetchIndexed(kv, id);
         if (!fetched) {
-          confirmedDeletes.set(id, pending.indexed.hash);
+          confirmedDeletes.set(id, pending?.indexed.hash);
           this.pending.delete(id);
           continue;
         }
-        if (!workspaceSessionHashesEqual(fetched.hash, pending.indexed.hash)) {
+        if (
+          !pending ||
+          !workspaceSessionHashesEqual(fetched.hash, pending.indexed.hash)
+        ) {
           pending = { indexed: fetched, previousHash: null };
         }
       } catch (error) {
         // As with an older inline entry, one failed verification leaves
         // this write pending and the watch available for the next update.
         quarantine(quarantined, key, asError(error).message);
+        if (!pending) continue;
+      }
+      if (
+        next.size >= WORKSPACE_SESSION_MAX_CATALOG_ENTRIES ||
+        records.length >= WORKSPACE_SESSION_MAX_CATALOG_ENTRIES
+      ) {
+        quarantine(quarantined, key, "workspace catalogue limit exceeded");
+        continue;
       }
       if (
         retainedBytes + pending.indexed.retainedBytes >
@@ -1787,7 +1794,7 @@ export class WorkspaceSessionStore {
       for (const id of this.attachments.keys()) {
         const key = workspaceSessionKey(id);
         if (
-          !admittedMirrorKeys.has(key) &&
+          unseen.has(id) &&
           !confirmedDeletes.has(id) &&
           this.pendingReconcile.mirror.live.has(key)
         )
