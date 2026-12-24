@@ -269,7 +269,7 @@ it("splits beside the survivor when a peer removes the CREATE target", async () 
   expect(mounted.refs()).toEqual({ "0": terminal });
 });
 
-it.each(["resize", "collapse"])(
+it.each(["resize", "collapse", "reorder"])(
   "keeps a pending command launch through a watched %s",
   async (edit) => {
     const mounted = mountLayout(true);
@@ -287,19 +287,32 @@ it.each(["resize", "collapse"])(
     const refs = { "0": terminalWorkspaceRef("dev", 1n) };
     mounted.restore(refs, layout(1));
     expect(mounted.create).toHaveBeenCalledExactlyOnceWith("1", "top");
+    const commandPane = document.querySelector('[data-yas-pane-id="1"]')!;
+    commandPane.dispatchEvent(
+      new PointerEvent("pointerdown", { bubbles: true }),
+    );
     const reservation = await mounted.reserve()("1");
 
     if (edit === "resize") mounted.restore(refs, layout(2));
-    else
+    else if (edit === "reorder") {
+      const reordered = layout(1);
+      if (reordered.root.type === "split") reordered.root.children.reverse();
+      mounted.restore({ "1": refs["0"] }, reordered);
+    } else
       mounted.restore(
         {},
         { name: "Command", root: { type: "leaf", command: "top" } },
       );
     expect(mounted.create).toHaveBeenCalledTimes(1);
+    expect(commandPane.hasAttribute("data-yas-pane-focused")).toBe(true);
     expect(reservation?.commit("new")).toBe(true);
     flush();
     expect(mounted.assignments()).toEqual(
-      edit === "resize" ? { "0": "old", "1": "new" } : { "0": "new" },
+      edit === "resize"
+        ? { "0": "old", "1": "new" }
+        : edit === "reorder"
+          ? { "0": "new", "1": "old" }
+          : { "0": "new" },
     );
   },
 );
@@ -396,22 +409,46 @@ it.each(["close", "park"])(
   },
 );
 
-it("releases the launcher when its last surface closes", async () => {
-  const mounted = mountLayout(false);
-  await Promise.resolve();
-  const ref = surfaceWorkspaceRef("dev", 2n);
-  mounted.restore({ "0": ref });
-  expect(mounted.refs()).toEqual({ "0": ref });
-  mounted.arrive(2n);
-  expect(mounted.assignments()).toEqual({ "0": surfaceAssignment("dev", 2n) });
+it.each(["tiled", "floating"])(
+  "releases the launcher when its last %s surface closes",
+  async (mode) => {
+    const mounted = mountLayout(false);
+    await Promise.resolve();
+    const ref = surfaceWorkspaceRef("dev", 2n);
+    mounted.restore(
+      { "0": ref },
+      mode === "floating"
+        ? {
+            name: "Floating",
+            root: {
+              type: "split",
+              direction: "workspace",
+              children: [
+                {
+                  node: { type: "leaf" },
+                  weight: 1,
+                  rect: { x: 10, y: 10, width: 40, height: 50 },
+                },
+              ],
+            },
+          }
+        : undefined,
+    );
+    expect(mounted.refs()).toEqual({ "0": ref });
+    mounted.arrive(2n);
+    expect(mounted.assignments()).toEqual({
+      "0": surfaceAssignment("dev", 2n),
+    });
 
-  mounted.close(2n);
-  expect(mounted.assignments()).toEqual({ "0": null });
-  expect(mounted.refs()).toEqual({});
-  const reservation = await mounted.reserve()("0");
-  expect(reservation).toMatchObject({ rows: 20, cols: 80 });
-  reservation?.cancel();
-});
+    mounted.close(2n);
+    expect(mounted.assignments()).toEqual({ "0": null });
+    expect(mounted.refs()).toEqual({});
+    expect(document.querySelector('[data-yas-pane-id="0"]')).toBeTruthy();
+    const reservation = await mounted.reserve()("0");
+    expect(reservation).toMatchObject({ rows: 20, cols: 80 });
+    reservation?.cancel();
+  },
+);
 
 it("carries a late first pane and a live sibling together through a preset", async () => {
   const mounted = mountLayout(false);

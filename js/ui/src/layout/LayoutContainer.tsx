@@ -159,6 +159,7 @@ import {
 import { terminalFocusRequest } from "./terminalFocus";
 import {
   mergeUniquePaneAssignments,
+  sameAssignments,
   uniquePaneValues,
 } from "./assignmentOwnership";
 
@@ -181,19 +182,6 @@ function resolveLeafFontSize(leaf: LayoutLeaf, baseFontSize: number): number {
     resolved = baseFontSize;
   }
   return Math.max(6, Math.min(72, Math.round(resolved)));
-}
-
-function sameAssignments(
-  left: LayoutAssignments,
-  right: LayoutAssignments,
-): boolean {
-  const leftKeys = Object.keys(left.assignments);
-  const rightKeys = Object.keys(right.assignments);
-  if (leftKeys.length !== rightKeys.length) return false;
-  for (const key of leftKeys) {
-    if (left.assignments[key] !== right.assignments[key]) return false;
-  }
-  return true;
 }
 
 export interface TerminalPaneReservation {
@@ -791,7 +779,9 @@ export function LayoutContainer(props: {
         sessionReplacements: replacements,
         sessionConnectionIds: sessionConns,
       });
-      return sameAssignments(previous, next) ? previous : next;
+      return sameAssignments(previous.assignments, next.assignments)
+        ? previous
+        : next;
     });
   });
 
@@ -900,7 +890,32 @@ export function LayoutContainer(props: {
     paths: ReadonlyMap<string, string>,
     nextRoot: LayoutNode,
   ) {
-    setRecentPaneIds((ids) => ids.flatMap((id) => paths.get(id) ?? []));
+    // A group that has never had focus still has a visible first tab.
+    // Remember it behind explicit selections before its index can change.
+    const history = new Set(untrack(recentPaneIds));
+    const selected = untrack(tabMemory);
+    function rememberDefaults(
+      node: LayoutNode,
+      path: string,
+      firstInGroup = false,
+    ) {
+      if (node.type === "leaf") {
+        if (firstInGroup) history.add(path);
+        return;
+      }
+      const unvisited =
+        (node.direction === "tabs" || node.direction === "stacking") &&
+        selected[path] == null;
+      node.children.forEach(({ node }, i) => {
+        rememberDefaults(
+          node,
+          path ? `${path}.${i}` : String(i),
+          i === 0 && (firstInGroup || unvisited),
+        );
+      });
+    }
+    rememberDefaults(untrack(root), "");
+    setRecentPaneIds([...history].flatMap((id) => paths.get(id) ?? []));
     setRaiseOrder((order) => {
       if (!order.length) return order;
       // A frame containing tabs is raised as a unit. Follow its first
@@ -934,17 +949,23 @@ export function LayoutContainer(props: {
       layout.root,
       nextRefs,
     );
-    const oldIds = new Map(
-      Object.entries(previousRefs).map(([id, ref]) => [ref, id]),
+    // Until CREATE returns, a command has no ref. Its retained leaf still
+    // identifies the pane that owns local focus and tab selection.
+    const oldIds = new Map<string | LayoutLeaf, string>(
+      panes().map(({ id, leaf }) => [previousRefs[id] ?? leaf, id]),
     );
     const assignments: Record<string, string | null> = {};
     const paths = new Map<string, string>();
+    let moved = false;
     awaitingCatalogue.clear();
-    for (const id of ids) {
+    for (const { id, leaf } of enumeratePanes(nextRoot)) {
       const ref = nextRefs[id];
-      const oldId = oldIds.get(ref);
-      if (oldId) paths.set(oldId, id);
-      assignments[id] = oldId ? (previous[oldId] ?? null) : null;
+      const oldId = oldIds.get(ref ?? leaf);
+      if (oldId) {
+        paths.set(oldId, id);
+        if (oldId !== id) moved = true;
+      }
+      assignments[id] = ref && oldId ? (previous[oldId] ?? null) : null;
       if (!assignments[id] && ref) awaitingCatalogue.add(ref);
     }
     // A structural change can detach the old slot before PersistentPanes
@@ -964,15 +985,11 @@ export function LayoutContainer(props: {
         }
       });
     }
-    setRoot(nextRoot);
-    setLayoutState({ assignments });
-    setParkedPlacements(props.storedParkedPlacements ?? {});
     // Resizing and soloing leave the reference map intact. Avoid restarting
     // tab fetches or waiting for catalogue resolution on every mouse move.
-    if (
-      !sameAssignments({ assignments: pendingRefs }, { assignments: nextRefs })
-    ) {
-      remapPaneHistory(paths, nextRoot);
+    const refsChanged = !sameAssignments(pendingRefs, nextRefs);
+    if (refsChanged || moved) remapPaneHistory(paths, nextRoot);
+    if (refsChanged) {
       pendingRefs = nextRefs;
       restoreGeneration += 1;
       tabFetchesInFlight.clear();
@@ -980,6 +997,9 @@ export function LayoutContainer(props: {
       touchPendingRefs();
       setResolvingRefs(Object.keys(pendingRefs).length > 0);
     }
+    setRoot(nextRoot);
+    setLayoutState({ assignments });
+    setParkedPlacements(props.storedParkedPlacements ?? {});
     // The solo path belongs to the incoming tree. Install them together so
     // the local tree-change effect cannot clear a freshly received solo.
     const solo = restoredSoloedPaneId(ids);

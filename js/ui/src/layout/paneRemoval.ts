@@ -29,12 +29,11 @@ export function pruneUnassignedPanes(
       )
       .map(({ leaf }) => leaf),
   );
+  // Check before keeping a launcher. Even with a single leaf, an empty
+  // floating frame must collapse so its launcher is visible and full size.
+  if (retained.size === oldPanes.length) return null;
   const launcherOnly = retained.size === 0;
   if (launcherOnly && oldPanes[0]) retained.add(oldPanes[0].leaf);
-  // The pruning walk rebuilds split objects even when it retains every leaf.
-  // Avoid publishing a structurally identical tree (and remounting children)
-  // when there is nothing to remove.
-  if (retained.size === oldPanes.length) return null;
 
   const prune = (node: LayoutNode, isRoot: boolean): LayoutNode | null => {
     if (node.type === "leaf") return retained.has(node) ? node : null;

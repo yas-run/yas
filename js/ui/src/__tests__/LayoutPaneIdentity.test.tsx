@@ -338,14 +338,21 @@ it.each(["stale", "missing"] as const)(
   },
 );
 
-it.each([
-  { direction: "tabs", floating: false },
-  { direction: "stacking", floating: false },
-  { direction: "tabs", floating: true },
-  { direction: "stacking", floating: true },
-] as const)(
-  "keeps the active child of unfocused $direction when a peer reorders it (floating: $floating)",
-  async ({ direction, floating }) => {
+it.each(
+  (
+    [
+      { direction: "tabs", floating: false },
+      { direction: "stacking", floating: false },
+      { direction: "tabs", floating: true },
+      { direction: "stacking", floating: true },
+    ] as const
+  ).flatMap((options) => [
+    { ...options, visited: true },
+    { ...options, visited: false },
+  ]),
+)(
+  "keeps the active child of unfocused $direction when a peer reorders it (floating: $floating, visited: $visited)",
+  async ({ direction, floating, visited }) => {
     const layout: WorkspaceLayout = {
       name: "Tabs and sibling",
       root: {
@@ -382,7 +389,7 @@ it.each([
             "1.0": terminalWorkspaceRef("dev", reordered() ? 3n : 2n),
             "1.1": terminalWorkspaceRef("dev", reordered() ? 2n : 3n),
           }}
-          storedFocusedPaneId="1.1"
+          storedFocusedPaneId={visited ? "1.1" : "0"}
           onLayoutChange={() => {}}
           connectionId="dev"
           palette={PALETTES[0]}
@@ -402,15 +409,17 @@ it.each([
     focus("0");
     await Promise.resolve();
     const active = document.querySelector(
-      'canvas[data-resource="terminal:3"]',
+      `canvas[data-resource="terminal:${visited ? 3 : 2}"]`,
     )!;
     expect(active.closest('[style*="display: none"]')).toBeNull();
     reorder(true);
     await Promise.resolve();
-    expect(active.closest('[data-yas-pane-id="1.0"]')).toBeTruthy();
+    expect(
+      active.closest(`[data-yas-pane-id="1.${visited ? 0 : 1}"]`),
+    ).toBeTruthy();
     expect(active.closest('[style*="display: none"]')).toBeNull();
     if (floating) {
-      // Return the same resource to the second tab while the frame is unfocused.
+      // Return the same resource to the original tab while the frame is unfocused.
       reorder(false);
       await Promise.resolve();
       const frame = active.closest("[data-yas-floating-frame-index]")!;
