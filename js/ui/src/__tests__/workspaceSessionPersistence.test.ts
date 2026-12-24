@@ -343,6 +343,49 @@ describe("workspace semantic persistence", () => {
     expect(sequencer.receiveLayout(peer, local)).toBeNull();
   });
 
+  it("keeps a third frame move while two clients tile different windows", () => {
+    const frames = (
+      ...positions: (number | null)[]
+    ): WorkspaceSessionWorkspace => ({
+      ...state(),
+      assignments: { ...state().assignments, "2": "pty:dev:3" },
+      layout: {
+        name: "Floating",
+        root: {
+          type: "split",
+          direction: "workspace",
+          children: positions.map((x) => ({
+            node: { type: "leaf" },
+            weight: 1,
+            ...(x === null
+              ? {}
+              : { rect: { x, y: 10, width: 30, height: 40 } }),
+          })),
+        },
+      },
+    });
+    const target = { patch: vi.fn(async () => {}) };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    const baseline = frames(10, 30, 50);
+    const local = frames(null, 30, 60);
+    const assignments = {
+      "0": "pty:dev:2",
+      "1": "pty:dev:1",
+      "2": "pty:dev:3",
+    };
+    const peer = { ...frames(null, 10, 50), assignments };
+    sequencer.reset(target, baseline);
+    sequencer.submit(target, local);
+    expect(target.patch).toHaveBeenCalledExactlyOnceWith(
+      { workspace: { layout: local.layout } },
+      { layout: baseline.layout, assignments: baseline.assignments },
+    );
+    expect(sequencer.receiveLayout(peer, local)).toEqual({
+      ...frames(null, 10, 60),
+      assignments,
+    });
+  });
+
   const row = (...weights: number[]): WorkspaceSessionWorkspace => ({
     ...state(),
     layout: {

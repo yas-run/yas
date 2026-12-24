@@ -1371,13 +1371,19 @@ describe("WorkspaceSessionStore", () => {
     expect(backendRecord(backend, created.id)).toEqual(updated);
   });
 
-  it.each(["local", "peer"])(
-    "keeps an independent frame move across a %s switch to tiling",
-    async (source) => {
+  it.each([
+    { source: "local", second: 30 },
+    { source: "peer", second: 30 },
+    { source: "local", second: 10 },
+    { source: "peer", second: 10 },
+  ])(
+    "keeps an independent frame move across a $source switch to tiling (second frame at $second)",
+    async ({ source, second }) => {
       const backend = new FakeKvBackend();
       const store = new WorkspaceSessionStore(backend.client());
       await store.start();
-      const initial = workspace(frames(10, 30, 50));
+      // Coincident frames can change occupants without changing geometry.
+      const initial = workspace(frames(10, second, 50));
       initial.assignments = {
         "0": "terminal:dev:1",
         "1": "terminal:dev:2",
@@ -1405,6 +1411,35 @@ describe("WorkspaceSessionStore", () => {
       );
       expect(updated.workspace.assignments).toEqual(tiled.assignments);
       expect(updated.workspace.layout).toEqual(frames(null, 10, 55));
+    },
+  );
+
+  it.each(["local", "peer"])(
+    "keeps the frames with the winning assignments when the %s client tiles the second window",
+    async (source) => {
+      const backend = new FakeKvBackend();
+      const store = new WorkspaceSessionStore(backend.client());
+      await store.start();
+      const initial = workspace(frames(10, 30, 50));
+      const [a, b, c] = [1, 2, 3].map((n) => `terminal:dev:${n}`);
+      initial.assignments = { "0": a, "1": b, "2": c };
+      const created = await store.create({ id: id(1), workspace: initial });
+      // Tiling A in place leaves assignments unchanged. Tiling B moves
+      // A and its frame together to slot 1.
+      const first = { layout: frames(null, 30, 50) };
+      const second = {
+        layout: frames(null, 10, 50),
+        assignments: { "0": b, "1": a, "2": c },
+      };
+      await store.update(created.id, {
+        workspace: source === "local" ? first : second,
+      });
+      const updated = await store.update(
+        created.id,
+        { workspace: source === "local" ? second : first },
+        source === "local" ? initial : { layout: initial.layout },
+      );
+      expect(updated.workspace).toMatchObject(second);
     },
   );
 

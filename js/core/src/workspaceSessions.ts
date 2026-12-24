@@ -603,6 +603,11 @@ function rebaseLayoutNode(
   base: LayoutNode,
   local: LayoutNode,
   remote: LayoutNode,
+  owners?: {
+    local: Record<string, string>;
+    remote: Record<string, string>;
+    merged: Record<string, string>;
+  },
 ): LayoutNode {
   if (base === local) return remote;
   if (base.type === "leaf") return sameLayoutTree(base, local) ? remote : local;
@@ -616,12 +621,30 @@ function rebaseLayoutNode(
   // Switching a window to tiled mode can move several frames to new
   // indices. Keep that placement together without discarding changes to
   // independent frames. Two competing switches must leave one tiled base.
-  const changedMode = (split: LayoutSplit) =>
-    split.children.some((child, i) => !!child.rect !== !!base.children[i].rect);
+  const changedMode = (split: LayoutSplit, before = base) =>
+    split.children.some(
+      (child, i) => !!child.rect !== !!before.children[i].rect,
+    );
   const localMode = changedMode(local);
   const remoteMode = changedMode(remote);
-  if (localMode && remoteMode) return local;
-  const placement = localMode ? local : remoteMode ? remote : null;
+  if (localMode && remoteMode) {
+    if (changedMode(local, remote)) return local;
+    if (!owners) return remote;
+  }
+  const placement =
+    localMode === remoteMode ? null : localMode ? local : remote;
+  // Tiling the first window changes no assignments. Tiling a different
+  // window shifts its predecessors, even when their frames are identical.
+  // Take displaced frames from the client that supplied their occupants.
+  let moved: Map<number, LayoutSplit> | undefined;
+  if ((localMode || remoteMode) && owners) {
+    moved = new Map();
+    for (const [pane, ref] of Object.entries(owners.merged)) {
+      const index = Number.parseInt(pane, 10);
+      if (owners.local[pane] !== ref) moved.set(index, remote);
+      else if (owners.remote[pane] !== ref) moved.set(index, local);
+    }
+  }
 
   // Changing a tiled container's direction invalidates a resize of that
   // split only. Its children can still have independent edits.
@@ -634,6 +657,8 @@ function rebaseLayoutNode(
       const before = base.children[i];
       const placed = placement?.children[i];
       if (placed && !sameLayoutRect(before.rect, placed.rect)) return placed;
+      const movedFrame = moved?.get(i)?.children[i];
+      if (movedFrame) return movedFrame;
       const edited = local.children[i];
       const next = {
         ...child,
@@ -748,6 +773,14 @@ export function rebaseWorkspacePatch(
     (current.assignments["0"] || current.parkedPlacements?.[first])
   )
     delete workspace.assignments;
+  const localAssignments = workspace.assignments ?? base.assignments;
+  if (base.assignments && workspace.assignments) {
+    workspace.assignments = rebaseWorkspaceAssignments(
+      base.assignments,
+      workspace.assignments,
+      current.assignments,
+    );
+  }
   if (
     base.layout &&
     workspace.layout &&
@@ -760,6 +793,11 @@ export function rebaseWorkspacePatch(
           base.layout.root,
           workspace.layout.root,
           current.layout.root,
+          localAssignments && {
+            local: localAssignments,
+            remote: current.assignments,
+            merged: workspace.assignments ?? current.assignments,
+          },
         ),
       };
     } else if (
@@ -769,13 +807,6 @@ export function rebaseWorkspacePatch(
       // A single floating frame and an unconfigured workspace both use "0".
       delete workspace.layout;
     }
-  }
-  if (base.assignments && workspace.assignments) {
-    workspace.assignments = rebaseWorkspaceAssignments(
-      base.assignments,
-      workspace.assignments,
-      current.assignments,
-    );
   }
   if (base.parkedPlacements && workspace.parkedPlacements) {
     workspace.parkedPlacements = rebaseWorkspacePlacements(

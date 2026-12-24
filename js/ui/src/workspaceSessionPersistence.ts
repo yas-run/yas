@@ -95,6 +95,13 @@ function prepareLayoutPatch(
         assignmentBase && !sameAssignments(assignmentBase, edit.assignments)
           ? assignmentBase
           : committed.assignments;
+    } else if (
+      edit.layout?.root.type === "split" &&
+      edit.layout.root.direction === "workspace"
+    ) {
+      // A peer can tile a window while we drag another. Even identical
+      // rectangles can belong to different windows after the move.
+      base.assignments = committed.assignments;
     }
   }
   if (edit.parkedPlacements)
