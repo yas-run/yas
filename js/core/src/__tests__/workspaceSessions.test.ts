@@ -1587,15 +1587,19 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
-  it.each(["arriving", "unrelated"])(
-    "rebases an automatic split when a peer parks the %s window during CAS",
-    async (which) => {
+  it.each([
+    { which: "arriving", resize: false },
+    { which: "arriving", resize: true },
+    { which: "unrelated", resize: false },
+  ])(
+    "rebases an automatic split when a peer parks a window during CAS (%j)",
+    async ({ which, resize }) => {
       const backend = new FakeKvBackend();
       const local = new WorkspaceSessionStore(backend.client());
       const peer = new WorkspaceSessionStore(backend.client());
       await Promise.all([local.start(), peer.start()]);
-      const initial = workspace({ name: "Working", root: { type: "leaf" } });
-      initial.assignments = { "0": "terminal:dev:1" };
+      const initial = workspace(split("horizontal"));
+      initial.assignments = { "0": "terminal:dev:1", "1": "terminal:dev:2" };
       const ref = "surface:dev:2";
       const sameWindow = which === "arriving";
       // A previous boot can leave a frame under the new window's handle.
@@ -1610,10 +1614,12 @@ describe("WorkspaceSessionStore", () => {
           },
         });
       };
+      const priorLayout = split("horizontal", resize ? 1.25 : 1);
       const inserted = {
-        layout: split("horizontal"),
-        assignments: { ...initial.assignments, "1": ref },
+        layout: structuredClone(priorLayout),
+        assignments: { ...initial.assignments, "2": ref },
       };
+      inserted.layout.root.children.push({ node: { type: "leaf" }, weight: 1 });
       const updated = await local.update(
         created.id,
         {
@@ -1624,16 +1630,19 @@ describe("WorkspaceSessionStore", () => {
           },
         },
         {
-          autoPlace: true,
+          autoPlace: resize ? { priorLayout } : {},
           layout: initial.layout,
           assignments: initial.assignments,
           parkedPlacements: initial.parkedPlacements,
         },
       );
       expect(backend.conflicts).toBe(1);
-      const expected = sameWindow ? initial : inserted;
-      expect(updated.workspace.layout).toEqual(expected.layout);
-      expect(updated.workspace.assignments).toEqual(expected.assignments);
+      expect(updated.workspace.layout).toEqual(
+        sameWindow ? priorLayout : inserted.layout,
+      );
+      expect(updated.workspace.assignments).toEqual(
+        sameWindow ? initial.assignments : inserted.assignments,
+      );
       expect(updated.workspace.parkedPlacements).toEqual(parked);
       expect(updated.workspace.panels.debugOpen).toBe(true);
     },

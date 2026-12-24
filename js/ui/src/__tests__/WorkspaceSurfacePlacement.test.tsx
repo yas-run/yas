@@ -1030,6 +1030,40 @@ it.each([
   },
 );
 
+it("keeps a local resize and a peer park when a new window beats the resize timer", async () => {
+  const { arrive, session, current, publish } = await mountSurfacePair();
+  const ref = surfaceWorkspaceRef("dev", 11n);
+  const initial = current().workspace;
+  const parkedPlacements = { [ref]: { mode: "tiled" as const } };
+  const patch = vi.mocked(session.patch);
+  patch.mockImplementation(async ({ workspace }, base) => {
+    const stored = { ...current().workspace, parkedPlacements };
+    publish({
+      ...current(),
+      workspace: {
+        ...stored,
+        ...rebaseWorkspacePatch(base ?? {}, workspace!, stored),
+        panels: stored.panels,
+      },
+    });
+    flush();
+  });
+  handlePrefixKey(new KeyboardEvent("keydown", { key: "b", ctrlKey: true }));
+  handlePrefixKey(
+    new KeyboardEvent("keydown", { key: "ArrowRight", altKey: true }),
+  );
+  await vi.advanceTimersByTimeAsync(10);
+  expect(patch).not.toHaveBeenCalled();
+  arrive(11n);
+  await vi.advanceTimersByTimeAsync(150);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 9n]);
+  expect(windowIds("[data-yas-preview-assignment]")).toEqual([11n]);
+  expect(current().workspace.assignments).toEqual(initial.assignments);
+  expect(current().workspace.parkedPlacements).toEqual(parkedPlacements);
+  expect(current().workspace.layout).not.toEqual(initial.layout);
+  expect(patch).toHaveBeenCalledTimes(1);
+});
+
 it.each(["before", "after", "with another arrival"])(
   "honors a peer parking a new surface around a failed save (%s)",
   async (timing) => {

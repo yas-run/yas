@@ -158,8 +158,8 @@ export type WorkspaceSessionPatchBase = Partial<
 > & {
   /** Initial occupant still pending after the launcher itself was saved. */
   autoFill?: string;
-  /** Automatic insertions can be replayed against a peer's layout. */
-  autoPlace?: boolean;
+  /** Automatic insertions may follow a local resize in the same save. */
+  autoPlace?: { priorLayout?: WorkspaceSessionLayout };
 };
 
 export interface CreateStoredWorkspaceSessionOptions {
@@ -908,13 +908,24 @@ export function rebaseWorkspacePatch(
   edit: WorkspaceSessionWorkspacePatch,
   current: WorkspaceSessionWorkspace,
 ): WorkspaceSessionWorkspacePatch {
+  if (
+    base.autoPlace &&
+    edit.assignments &&
+    placementChanged(base, edit.assignments, current)
+  ) {
+    // Drop just the automatic insertions. Rebase a preceding resize as
+    // usual, including its pane-path check, before the UI replays arrivals.
+    edit = { ...edit };
+    delete edit.layout;
+    delete edit.assignments;
+    delete edit.soloedPaneId;
+    delete edit.parkedPlacements;
+    if (base.autoPlace.priorLayout) edit.layout = base.autoPlace.priorLayout;
+  }
   const workspace = { ...edit };
   if (
-    (base.layout !== undefined &&
-      !samePanePaths(base.layout, current.layout)) ||
-    (base.autoPlace &&
-      workspace.assignments &&
-      placementChanged(base, workspace.assignments, current))
+    base.layout !== undefined &&
+    !samePanePaths(base.layout, current.layout)
   ) {
     if (workspace.assignments) delete workspace.parkedPlacements;
     delete workspace.layout;
@@ -1528,8 +1539,14 @@ export class WorkspaceSessionStore {
     const original: WorkspaceSessionPatchBase = {};
     if (base?.autoFill && base.autoFill === patch.workspace?.assignments?.["0"])
       original.autoFill = base.autoFill;
-    if (base?.autoPlace === true) original.autoPlace = true;
     if (base?.layout !== undefined) original.layout = layout(base.layout);
+    if (base?.autoPlace) {
+      const prior = layout(base.autoPlace.priorLayout ?? null);
+      original.autoPlace =
+        prior && original.layout && samePanePaths(original.layout, prior)
+          ? { priorLayout: prior }
+          : {};
+    }
     if (base?.assignments) original.assignments = assignments(base.assignments);
     if (base?.parkedPlacements)
       original.parkedPlacements = parseWorkspacePanePlacements(

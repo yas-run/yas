@@ -303,6 +303,7 @@ import type {
   WorkspaceSessionController,
 } from "./workspaceSession";
 import {
+  automaticPlacementBase,
   layoutPatch,
   WorkspaceSessionPatchSequencer,
   type WorkspaceSessionPatchTarget,
@@ -5464,13 +5465,10 @@ function WorkspaceScreen(props: {
         visible.has(ref),
       );
       if (!saving.length) return;
-      // Only guard a purely automatic placement. An explicit concurrent
-      // edit must retain the usual merge rules for its panes and dividers.
       const before = untrack(() =>
         pendingSurfacePlacements(sent, sent, committed)?.before(sent),
       );
-      const autoPlace =
-        !!before && !Object.keys(layoutPatch(committed, before)).length;
+      const autoPlace = before && automaticPlacementBase(committed, before);
       // The store publishes its own echo before the save resolves.
       for (const [, arrival] of saving)
         arrival.saving = autoPlace ? "automatic" : "mixed";

@@ -377,6 +377,24 @@ export interface WorkspaceSessionPatchTarget {
   ): Promise<void>;
 }
 
+/** Separate automatic insertions from a resize still waiting on its timer.
+ * A deliberate change of panes or occupants retains the normal merge rules. */
+export function automaticPlacementBase(
+  committed: LayoutState,
+  before: LayoutState,
+): WorkspaceSessionPatchBase["autoPlace"] {
+  const edits = layoutPatch(committed, before);
+  if (edits.assignments || edits.parkedPlacements || "soloedPaneId" in edits)
+    return;
+  if (!("layout" in edits)) return {};
+  if (
+    committed.layout &&
+    edits.layout &&
+    samePanePaths(committed.layout, edits.layout)
+  )
+    return { priorLayout: edits.layout };
+}
+
 // Settle automatic placements before a subsequent write can drain.
 // A watch matching the sent layout also acknowledges it.
 type SettleLayoutWrite = (failure?: {
@@ -411,7 +429,12 @@ export class WorkspaceSessionPatchSequencer {
     private readonly onWrite?: (
       sent: WorkspaceSessionWorkspace,
       committed: WorkspaceSessionWorkspace,
-    ) => { autoPlace: boolean; settle: SettleLayoutWrite } | undefined,
+    ) =>
+      | {
+          autoPlace?: WorkspaceSessionPatchBase["autoPlace"];
+          settle: SettleLayoutWrite;
+        }
+      | undefined,
   ) {}
 
   reset(
@@ -594,7 +617,7 @@ export class WorkspaceSessionPatchSequencer {
     // Unlike a deliberate structural edit, automatic insertions can be
     // replayed by the UI if the store sees a newer layout before the watch.
     if (placements?.autoPlace) {
-      base.autoPlace = true;
+      base.autoPlace = placements.autoPlace;
       base.layout = committed.layout;
       base.assignments = committed.assignments;
     }
