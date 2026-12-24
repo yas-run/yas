@@ -971,29 +971,77 @@ it.each(["before", "after"])(
   },
 );
 
-it("honors a peer parking an automatic placement after its save failed", async () => {
-  const { arrive, session, current, publish } = await mountSurfacePair();
+it.each(["before", "after", "with another arrival"])(
+  "honors a peer parking a new surface around a failed save (%s)",
+  async (timing) => {
+    const { arrive, session, current, publish } = await mountSurfacePair();
+    const patch = vi.mocked(session.patch);
+    let fail!: (error: Error) => void;
+    patch.mockImplementationOnce(
+      () => new Promise<void>((_, reject) => (fail = reject)),
+    );
+    arrive(11n);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 11n, 9n]);
+    expect(patch).toHaveBeenCalledOnce();
+    const retry = patch.mock.calls[0][2]!;
+    if (timing === "after") {
+      fail(new Error("disconnected"));
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    const another = timing === "with another arrival";
+    if (another) {
+      arrive(13n);
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    publish({
+      ...current(),
+      workspace: {
+        ...current().workspace,
+        parkedPlacements: {
+          [surfaceWorkspaceRef("dev", 11n)]: { mode: "tiled" },
+        },
+      },
+    });
+    flush();
+    if (timing !== "after") fail(new Error("disconnected"));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(windowIds("[data-yas-pane-id]")).toEqual(
+      another ? [7n, 13n, 9n] : [7n, 9n],
+    );
+    expect(windowIds("[data-yas-preview-assignment]")).toEqual([11n]);
+    await retry();
+    expect(patch).toHaveBeenCalledTimes(another ? 2 : 1);
+    if (another) {
+      expect(patch.mock.calls[1][0].workspace?.assignments).toEqual({
+        "0": surfaceWorkspaceRef("dev", 7n),
+        "1": surfaceWorkspaceRef("dev", 13n),
+        "2": surfaceWorkspaceRef("dev", 9n),
+      });
+    }
+  },
+);
+
+it("reapplies a failed automatic split beside the same view after a peer swap", async () => {
+  const { arrive, session, swap } = await mountSurfacePair();
   const patch = vi.mocked(session.patch);
-  patch.mockRejectedValueOnce(new Error("disconnected"));
+  let fail!: (error: Error) => void;
+  patch.mockImplementationOnce(
+    () => new Promise<void>((_, reject) => (fail = reject)),
+  );
   arrive(11n);
   await vi.advanceTimersByTimeAsync(100);
   expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 11n, 9n]);
-  expect(patch).toHaveBeenCalledOnce();
-
-  publish({
-    ...current(),
-    workspace: {
-      ...current().workspace,
-      parkedPlacements: {
-        [surfaceWorkspaceRef("dev", 11n)]: { mode: "tiled" },
-      },
-    },
-  });
+  swap();
+  fail(new Error("disconnected"));
   await vi.advanceTimersByTimeAsync(100);
-  expect(windowIds("[data-yas-pane-id]")).toEqual([7n, 9n]);
-  expect(windowIds("[data-yas-preview-assignment]")).toEqual([11n]);
-  const retry = patch.mock.calls[0][2];
-  expect(retry).toBeDefined();
-  await retry!();
-  expect(patch).toHaveBeenCalledOnce();
+  expect(windowIds("[data-yas-pane-id]")).toEqual([9n, 7n, 11n]);
+  expect(windowIds("[data-yas-pane-focused]")).toEqual([11n]);
+  await patch.mock.calls[0][2]!();
+  expect(patch).toHaveBeenCalledTimes(2);
+  expect(patch.mock.calls[1][0].workspace?.assignments).toEqual({
+    "0": surfaceWorkspaceRef("dev", 9n),
+    "1": surfaceWorkspaceRef("dev", 7n),
+    "2": surfaceWorkspaceRef("dev", 11n),
+  });
 });

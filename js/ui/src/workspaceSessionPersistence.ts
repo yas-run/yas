@@ -353,6 +353,13 @@ export interface WorkspaceSessionPatchTarget {
   ): Promise<void>;
 }
 
+// Settle automatic placements before a subsequent write can drain.
+// A watch matching the sent layout also acknowledges it.
+type SettleLayoutWrite = (failure?: {
+  before: WorkspaceSessionWorkspace;
+  latest: WorkspaceSessionWorkspace;
+}) => void;
+
 /**
  * Serialize persistence for one attached workspace.
  *
@@ -379,8 +386,7 @@ export class WorkspaceSessionPatchSequencer {
   constructor(
     private readonly onWrite?: (
       sent: WorkspaceSessionWorkspace,
-      write: Promise<void>,
-    ) => void,
+    ) => SettleLayoutWrite | void,
   ) {}
 
   reset(
@@ -406,13 +412,16 @@ export class WorkspaceSessionPatchSequencer {
     prepareQueued?: (
       queued: WorkspaceSessionWorkspace,
     ) => WorkspaceSessionWorkspace,
+    // Failed automatic placements may have masked a watch update. Replay
+    // it from the pre-write baseline before draining any newer changes.
+    retryBase?: WorkspaceSessionWorkspace,
   ): WorkspaceSessionWorkspace | null {
     if (!this.committed || !this.desired) return null;
-    const incoming = layoutPatch(this.committed, stored);
+    const incoming = layoutPatch(retryBase ?? this.committed, stored);
     if (Object.keys(incoming).length === 0) return null;
 
     const pending = this.inFlight;
-    const base = pending?.expected ?? this.committed;
+    const base = pending?.expected ?? retryBase ?? this.committed;
     this.committed = { ...this.committed, ...incoming };
     if (pending) {
       // Reapply exactly what the store sent. Diffing against an intermediate
@@ -561,12 +570,13 @@ export class WorkspaceSessionPatchSequencer {
     const write = Object.keys(base).length
       ? target.patch(patch, base)
       : target.patch(patch);
-    this.onWrite?.(desired, write);
+    const settle = this.onWrite?.(desired);
     void write.then(
       () => {
         if (this.disposed || generation !== this.generation) return;
         this.committed = pending.expected;
         this.inFlight = null;
+        settle?.();
         this.drain();
       },
       () => {
@@ -589,6 +599,12 @@ export class WorkspaceSessionPatchSequencer {
           this.queuedBase = recover(this.queuedBase);
           this.unsentBase = recover(this.unsentBase);
         }
+        if (!this.finishing && this.committed)
+          settle?.(
+            pending.intent
+              ? { before: committed, latest: this.committed }
+              : undefined,
+          );
         // Avoid an unbounded retry loop for one failed snapshot. If the UI
         // changed while it was pending, however, send one coalesced latest
         // patch from the still-authoritative successful baseline.

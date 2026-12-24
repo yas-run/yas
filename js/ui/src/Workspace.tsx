@@ -5419,27 +5419,27 @@ function WorkspaceScreen(props: {
   // Name and activeRemotes are deliberately absent, so concurrent CRUD and
   // remote management are not overwritten by a layout/panel update.
   let workspacePatchTimer: ReturnType<typeof setTimeout> | undefined;
-  const workspacePatchSequencer = new WorkspaceSessionPatchSequencer(
-    (sent, write) => {
-      if (!unpublishedSurfaceArrivals.size) return;
-      for (const ref of Object.values(sent.assignments)) {
-        const arrival = unpublishedSurfaceArrivals.get(ref);
-        if (!arrival) continue;
-        // Ignore the watch echo during a save. On failure the placement
-        // is still automatic, so a peer can choose a different location.
-        arrival.saving = true;
-        void write.then(
-          () => {
-            if (unpublishedSurfaceArrivals.get(ref) === arrival)
-              unpublishedSurfaceArrivals.delete(ref);
-          },
-          () => {
-            arrival.saving = false;
-          },
-        );
+  const workspacePatchSequencer = new WorkspaceSessionPatchSequencer((sent) => {
+    if (!unpublishedSurfaceArrivals.size) return;
+    const visible = new Set(Object.values(sent.assignments));
+    const saving = [...unpublishedSurfaceArrivals].filter(([ref]) =>
+      visible.has(ref),
+    );
+    if (!saving.length) return;
+    // The store publishes its own echo before the save resolves.
+    for (const [, arrival] of saving) arrival.saving = true;
+    return (failure) => {
+      for (const [ref, arrival] of saving) {
+        if (unpublishedSurfaceArrivals.get(ref) !== arrival) continue;
+        if (failure) arrival.saving = false;
+        else unpublishedSurfaceArrivals.delete(ref);
       }
-    },
-  );
+      // A watch seen during a failed save came from a peer. Give its
+      // placements priority over our automatic splits before retrying.
+      if (failure && failure.before !== failure.latest)
+        applyWatchedLayout(failure.latest, failure.before, true);
+    };
+  });
   const sessionBinding = props.workspaceSession;
   const patchTarget: WorkspaceSessionPatchTarget | null = sessionBinding
     ? {
@@ -5456,41 +5456,49 @@ function WorkspaceScreen(props: {
     patchTarget,
     initialSessionWorkspace ?? latestUiWorkspace,
   );
+  function applyWatchedLayout(
+    stored: WorkspaceSessionWorkspace,
+    previous?: WorkspaceSessionWorkspace,
+    retry = false,
+  ) {
+    const current = untrack(currentStoredWorkspace);
+    const placements = untrack(() =>
+      pendingSurfacePlacements(current, stored, previous),
+    );
+    if (retry && !placements) return;
+    const local = placements?.before(current) ?? current;
+    const next = workspacePatchSequencer.receiveLayout(
+      stored,
+      local,
+      placements?.before,
+      retry ? previous : undefined,
+    );
+    if (!next) return;
+    // A watch can update the snapshot under a running resize timer. Keep
+    // its deadline unless a local edit also arrived in this turn.
+    if (
+      workspacePatchTimer !== undefined &&
+      !workspaceSessionPatch(latestUiWorkspace, current)
+    )
+      latestUiWorkspace = next;
+    placements?.reapply(next);
+    // Use the same baseline as the merge, so undoing an automatic
+    // placement cannot make an earlier boot's frame look newly parked.
+    for (const ref of changedPlacements(next, local))
+      rememberSurfacePlacement(ref);
+    // Publish the tree and its stable references together. The old live
+    // aliases refer to paths in the previous tree and cannot fill any gaps.
+    setActiveLayout(next.layout);
+    setLayoutAssignments(null);
+    setUnresolvedLayoutAssignments(next.assignments);
+    setParkedPlacements(next.parkedPlacements ?? {});
+    setLayoutSoloedPaneId(next.soloedPaneId ?? null);
+    setLayoutRevision((revision) => revision + 1);
+  }
   createEffect(
     () => props.workspaceSession?.current().workspace,
     (stored, previous) => {
-      if (!stored) return;
-      const current = untrack(currentStoredWorkspace);
-      const placements = untrack(() =>
-        pendingSurfacePlacements(current, stored, previous),
-      );
-      const local = placements?.before(current) ?? current;
-      const next = workspacePatchSequencer.receiveLayout(
-        stored,
-        local,
-        placements?.before,
-      );
-      if (!next) return;
-      // A watch can update the snapshot under a running resize timer. Keep
-      // its deadline unless a local edit also arrived in this turn.
-      if (
-        workspacePatchTimer !== undefined &&
-        !workspaceSessionPatch(latestUiWorkspace, current)
-      )
-        latestUiWorkspace = next;
-      placements?.reapply(next);
-      // Use the same baseline as the merge, so undoing an automatic
-      // placement cannot make an earlier boot's frame look newly parked.
-      for (const ref of changedPlacements(next, local))
-        rememberSurfacePlacement(ref);
-      // Publish the tree and its stable references together. The old live
-      // aliases refer to paths in the previous tree and cannot fill any gaps.
-      setActiveLayout(next.layout);
-      setLayoutAssignments(null);
-      setUnresolvedLayoutAssignments(next.assignments);
-      setParkedPlacements(next.parkedPlacements ?? {});
-      setLayoutSoloedPaneId(next.soloedPaneId ?? null);
-      setLayoutRevision((revision) => revision + 1);
+      if (stored) applyWatchedLayout(stored, previous);
     },
   );
   createEffect(
