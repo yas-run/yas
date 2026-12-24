@@ -17,6 +17,7 @@ export function pruneUnassignedPanes(
   root: LayoutNode,
   assignments: Readonly<Record<string, string | null>>,
   retainedEmptyLeaves: ReadonlySet<LayoutLeaf> = new Set(),
+  retiredCommands?: WeakSet<LayoutLeaf>,
 ): PrunedLayout | null {
   const oldPanes = enumeratePanes(root);
   const retained = new Set<LayoutLeaf>(
@@ -24,7 +25,7 @@ export function pruneUnassignedPanes(
       .filter(
         ({ id, leaf }) =>
           assignments[id] != null ||
-          !!leaf.command ||
+          (!!leaf.command && !retiredCommands?.has(leaf)) ||
           retainedEmptyLeaves.has(leaf),
       )
       .map(({ leaf }) => leaf),
@@ -56,7 +57,11 @@ export function pruneUnassignedPanes(
     return { ...node, children };
   };
 
-  const nextRoot = prune(root, true);
+  // An empty launcher must never start a previously occupied command.
+  const nextRoot =
+    launcherOnly && oldPanes[0]?.leaf.command
+      ? { type: "leaf" as const }
+      : prune(root, true);
   if (!nextRoot) return null;
   const nextPanes = enumeratePanes(nextRoot);
   const oldIds = new Map(oldPanes.map(({ id, leaf }) => [leaf, id]));

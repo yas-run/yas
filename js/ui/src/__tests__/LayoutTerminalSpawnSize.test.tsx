@@ -357,6 +357,69 @@ it("keeps a peer's floating placement when the measured command pane survives CR
   });
 });
 
+it("keeps focus on a terminal placed by a peer when its command pane collapses", async () => {
+  snapshot.sessions.push({
+    id: "new",
+    connectionId: "dev",
+    state: "running",
+    ptyId: 2n,
+  });
+  const command = { type: "leaf" as const, command: "top" };
+  const mounted = mountLayout(true, {
+    layout: { name: "Command", root: command },
+    refs: {},
+  });
+  const reservation = await mounted.reserve()("0");
+  const refs = {
+    "1": terminalWorkspaceRef("dev", 1n),
+    "2": terminalWorkspaceRef("dev", 2n),
+  };
+  mounted.restore(refs, {
+    name: "Command",
+    root: {
+      type: "split",
+      direction: "horizontal",
+      children: [
+        { node: { ...command }, weight: 1 },
+        { node: { type: "leaf" }, weight: 1 },
+        { node: { type: "leaf" }, weight: 1 },
+      ],
+    },
+  });
+  expect(reservation?.commit("new")).toBe(true);
+  flush();
+  expect(mounted.assignments()).toEqual({ "0": "old", "1": "new" });
+  expect(
+    document
+      .querySelector('[data-yas-pane-id="1"]')
+      ?.hasAttribute("data-yas-pane-focused"),
+  ).toBe(true);
+});
+
+it("does not relaunch a command if a peer closes its terminal before the layout arrives", async () => {
+  const [state, setState] = createSignal("running");
+  snapshot.sessions.push({
+    id: "new",
+    connectionId: "dev",
+    get state() {
+      return state();
+    },
+    ptyId: 2n,
+  });
+  const mounted = mountLayout(false);
+  await Promise.resolve();
+  mounted.restore(
+    { "0": terminalWorkspaceRef("dev", 2n) },
+    { name: "Command", root: { type: "leaf", command: "top" } },
+  );
+  expect(mounted.assignments()).toEqual({ "0": "new" });
+  expect(mounted.create).not.toHaveBeenCalled();
+  setState("closed");
+  flush();
+  expect(mounted.create).not.toHaveBeenCalled();
+  expect(mounted.layout().root).toEqual({ type: "leaf" });
+});
+
 it.each(["resize", "collapse", "reorder"])(
   "keeps a pending command launch through a watched %s",
   async (edit) => {

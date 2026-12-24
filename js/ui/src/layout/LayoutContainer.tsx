@@ -417,6 +417,8 @@ export function LayoutContainer(props: {
   // The workspace watch can name a new window before this client sees
   // its terminal, surface or tab registry entry.
   const awaitingCatalogue = new Set<string>();
+  // A command reserves its pane only until its first placement.
+  const retiredCommands = new WeakSet<LayoutLeaf>();
   const [resolvingRefs, setResolvingRefs] = createSignal(
     Object.keys(pendingRefs).length > 0,
   );
@@ -780,9 +782,15 @@ export function LayoutContainer(props: {
         sessionReplacements: replacements,
         sessionConnectionIds: sessionConns,
       });
-      return sameAssignments(previous.assignments, next.assignments)
-        ? previous
-        : next;
+      if (sameAssignments(previous.assignments, next.assignments))
+        return previous;
+      // A peer's terminal close can arrive before its layout update. Remove
+      // that command with its occupant instead of starting it again.
+      for (const { id, leaf } of p) {
+        if (leaf.command && previous.assignments[id] && !next.assignments[id])
+          retiredCommands.add(leaf);
+      }
+      return next;
     });
   });
 
@@ -1106,6 +1114,7 @@ export function LayoutContainer(props: {
       root(),
       previous.assignments,
       retained,
+      retiredCommands,
     );
     if (!compacted) return;
 
@@ -1649,10 +1658,10 @@ export function LayoutContainer(props: {
         )
           return false;
         // A peer may have placed the terminal elsewhere while this slot
-        // survived. Empty command leaves need explicit removal because the
-        // compactor preserves them for launch.
+        // survived. Let compaction remove the reservation once focus has
+        // moved, so it follows the actual terminal through the collapse.
         if (focusExistingPane(assignment)) {
-          if (leaf.command) removePaneWithPlacement(currentPaneId, false);
+          if (leaf.command) retiredCommands.add(leaf);
         } else moveToPane(assignment, currentPaneId);
         return true;
       },
