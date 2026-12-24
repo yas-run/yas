@@ -504,6 +504,28 @@ describe("workspace semantic persistence", () => {
     },
   );
 
+  it("ignores a drag of the previous occupant when a replacement reuses the same bounds", () => {
+    const baseline = frames(10, 30, 50);
+    const assignments = { ...baseline.assignments, "1": "pty:dev:4" };
+    const local = { ...baseline, assignments };
+    const peer = frames(20, 35, 50);
+    const expected = { ...frames(20, 30, 50), assignments };
+    const target = {
+      patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
+    };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset(target, baseline);
+    sequencer.submit(target, local);
+    // Reusing the frame only changed assignments. The peer moved this
+    // frame's former occupant and an independent window before the save.
+    const [{ workspace }, base] = target.patch.mock.calls[0];
+    expect({
+      ...peer,
+      ...rebaseWorkspacePatch(base!, workspace!, peer),
+    }).toEqual(expected);
+    expect(sequencer.receiveLayout(peer, local)).toEqual(expected);
+  });
+
   it("keeps a pending frame move when only its new occupant matches the peer", () => {
     const baseline = frames(10, 30, 50);
     const local = {
@@ -664,6 +686,43 @@ describe("workspace semantic persistence", () => {
         ...rebaseWorkspacePatch(base!, workspace!, peer),
       }).toEqual(expected);
       expect(sequencer.receiveLayout(peer, local)).toEqual(expected);
+    },
+  );
+
+  it.each(["single", "split"])(
+    "keeps font edits when a terminal switches modes in a %s layout",
+    (kind) => {
+      const scene = (floating: boolean, fontSize: number) => {
+        const single = kind === "single";
+        const workspace = floating
+          ? single
+            ? frames(30)
+            : frames(null, 30)
+          : row(1, 1);
+        const layout = workspace.layout!;
+        layout.name = "Working";
+        workspace.assignments = single ? { "0": "a" } : { "0": "a", "1": "b" };
+        const leaf = { type: "leaf" as const, fontSize };
+        if (single && !floating) layout.root = leaf;
+        else if (layout.root.type === "split")
+          layout.root.children[single ? 0 : 1].node = leaf;
+        return workspace;
+      };
+      for (const floating of [true, false]) {
+        const baseline = scene(floating, 14);
+        const switched = scene(!floating, 14);
+        const resized = scene(floating, 18);
+        for (const [local, peer] of [
+          [switched, resized],
+          [resized, switched],
+        ]) {
+          const sequencer = new WorkspaceSessionPatchSequencer();
+          sequencer.reset({ patch: vi.fn() }, baseline);
+          expect(sequencer.receiveLayout(peer, local) ?? local).toEqual(
+            scene(!floating, 18),
+          );
+        }
+      }
     },
   );
 

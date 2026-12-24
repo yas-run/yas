@@ -610,12 +610,28 @@ function rebaseLayoutNode(
     merged: Record<string, string>;
   },
 ): LayoutNode {
-  if (base === local) return remote;
-  if (base.type === "leaf") return sameLayoutTree(base, local) ? remote : local;
-  const compatible = (node: LayoutNode): node is LayoutSplit =>
-    node.type === "split" && node.children.length === base.children.length;
-  if (!compatible(local)) return local;
-  if (!compatible(remote)) return remote;
+  if (base === local && owners?.local === owners?.base) return remote;
+  if (base.type === "leaf" && local.type === "leaf" && remote.type === "leaf")
+    return sameLayoutTree(base, local) ? remote : local;
+  if (base.type === "leaf" || local.type === "leaf" || remote.type === "leaf") {
+    // A single pane is "0" both bare and wrapped in a floating frame.
+    // Merge its settings separately from adding or removing that frame.
+    const pane = (node: LayoutNode) => {
+      if (node.type === "leaf") return node;
+      if (node.children.length === 1) return node.children[0].node;
+    };
+    const before = pane(base);
+    const ours = pane(local);
+    const theirs = pane(remote);
+    if (!ours) return local;
+    if (!before || !theirs) return remote;
+    const node = sameLayoutTree(before, ours) ? theirs : ours;
+    const frame = local.type === "split" ? local : remote;
+    if (base.type === "split" || frame.type === "leaf") return node;
+    return { ...frame, children: [{ ...frame.children[0], node }] };
+  }
+  if (local.children.length !== base.children.length) return local;
+  if (remote.children.length !== base.children.length) return remote;
 
   // Floating one side of a split changes its parent into a workspace.
   // The new parent owns the frames and weights, but a nested split can
@@ -709,7 +725,6 @@ function rebaseLayoutNode(
         placed && (layer || !sameLayoutRect(before.rect, placed.rect))
           ? placed
           : undefined;
-      if (frame?.node.type === "leaf") return frame;
       const edited = local.children[i];
       const node = rebaseLayoutNode(before.node, edited.node, child.node);
       if (frame) return { ...frame, node };
@@ -874,6 +889,18 @@ export function rebaseWorkspacePatch(
       workspace.assignments,
       current.assignments,
     );
+    // Reusing a floating slot at the same bounds changes only its owner.
+    // Run the frame merge even then, so a drag of the old occupant cannot
+    // move its replacement. Other frames still take the peer's geometry.
+    if (
+      workspace.layout === undefined &&
+      base.layout?.root.type === "split" &&
+      base.layout.root.direction === "workspace" &&
+      current.layout?.root.type === "split" &&
+      current.layout.root.direction === "workspace" &&
+      !sameLayoutTree(base.layout.root, current.layout.root)
+    )
+      workspace.layout = base.layout;
   }
   if (
     base.layout &&
