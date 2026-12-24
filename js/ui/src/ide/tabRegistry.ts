@@ -16,7 +16,11 @@
  * posture: failures (no native KV family or transport down) are silent.
  */
 
-import type { YasWorkspace, ConnectionId } from "@yas-run/core";
+import type {
+  YasWorkspace,
+  YasWorkspaceConnection,
+  ConnectionId,
+} from "@yas-run/core";
 import {
   parseTileAssignment,
   isTileAssignment,
@@ -75,40 +79,68 @@ export const TAB_PREFIX = "tabs/";
 
 const tabKey = (id: string): string => `${TAB_PREFIX}${id}`;
 
-/** A failed registration leaves the tab in the local fallback list. */
-export async function registerTab(
+// A large PUT stages its bytes before sending the mutation. A DELETE can
+// otherwise overtake it and leave a closed tab registered. Serialize just
+// the mutations of the same key on the same connection.
+const mutations = new WeakMap<
+  YasWorkspaceConnection,
+  Map<string, Promise<bigint | undefined>>
+>();
+
+async function mutateTab(
   workspace: YasWorkspace,
   assignment: string,
+  action: "open" | "close",
 ): Promise<bigint | undefined> {
-  const s = stripConn(assignment);
-  if (!s) return;
-  let revision: bigint | undefined;
-  await workspace
-    .kvPut(s.connectionId, tabKey(tabId(s.bare)), textEncoder.encode(s.bare), {
-      onCommitted: (value) => {
-        revision = value;
-      },
-    })
-    .catch(() => {});
-  return revision;
+  const tab = stripConn(assignment);
+  if (!tab) return;
+  const { connectionId, bare } = tab;
+  const connection = workspace.getConnection(connectionId);
+  if (!connection) return;
+  const key = tabKey(tabId(bare));
+  let pending = mutations.get(connection);
+  if (!pending) mutations.set(connection, (pending = new Map()));
+  const generation = () =>
+    workspace.getSnapshot().connections.find((c) => c.id === connectionId)
+      ?.generation;
+  const started = generation();
+  const queueKey = `${started}:${key}`;
+  const previous = pending.get(queueKey);
+  const apply = async () => {
+    if (
+      previous &&
+      (workspace.getConnection(connectionId) !== connection ||
+        generation() !== started)
+    )
+      return;
+    let revision: bigint | undefined;
+    const onCommitted = (value: bigint) => {
+      revision = value;
+    };
+    if (action === "open")
+      await workspace.kvPut(connectionId, key, textEncoder.encode(bare), {
+        onCommitted,
+      });
+    else await workspace.kvDelete(connectionId, key, { onCommitted });
+    return revision;
+  };
+  const write = previous ? previous.then(apply, apply) : apply();
+  pending.set(queueKey, write);
+  try {
+    return await write;
+  } finally {
+    if (pending.get(queueKey) === write) pending.delete(queueKey);
+  }
 }
 
-/** Delete a tab registry entry. The caller keeps the tab hidden until this
- * mutation and the registry watch agree, preventing a close from briefly
- * looking like a background/minimize action. */
-export async function unregisterTab(
-  workspace: YasWorkspace,
-  assignment: string,
-): Promise<bigint | undefined> {
-  const s = stripConn(assignment);
-  if (!s) return;
-  let revision: bigint | undefined;
-  await workspace.kvDelete(s.connectionId, tabKey(tabId(s.bare)), {
-    onCommitted: (value) => {
-      revision = value;
-    },
-  });
-  return revision;
+/** A failed registration leaves the tab in the local fallback list. */
+export function registerTab(workspace: YasWorkspace, assignment: string) {
+  return mutateTab(workspace, assignment, "open").catch(() => undefined);
+}
+
+/** Keep the tab hidden until this mutation and the registry watch agree. */
+export function unregisterTab(workspace: YasWorkspace, assignment: string) {
+  return mutateTab(workspace, assignment, "close");
 }
 
 /** Resolve a short id back to a full assignment for `connectionId`.
