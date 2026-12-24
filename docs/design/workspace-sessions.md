@@ -190,6 +190,8 @@ tile the same window while another pane replacement is pending.
 When a peer moves a tab between floating frames, the browser keeps pointer
 capture and stacking order with the frame that retained the most panes.
 For a tie, it prefers matching bounds, then the same floating or tiled mode.
+An Alt-drag inside a floating split focuses the pane under the pointer.
+Dragging the title uses the frame's last focused pane.
 
 In a single row or column, two divider drags merge when they affect
 separate pairs of panes. If the pairs overlap, the local drag wins on
@@ -219,8 +221,11 @@ take effect even if another edit is still pending. A swap stays
 pending until both panes match. If a save fails, the next write still
 includes only the original edits and any later local changes. A manual retry
 samples the current layout so an undo or a peer's subsequent placement can
-cancel the failed edit. Parked placements merge by resource reference, so
-restoring one window keeps the saved frame of a window parked by a peer.
+cancel the failed edit. After a workspace switch, outstanding saves still
+finish against their original workspace. Only the active attachment can
+change the error and retry action shown for its edits.
+Parked placements merge by resource reference, so restoring one window
+keeps the saved frame of a window parked by a peer.
 
 The store reuses cached documents when the watch reports the same content
 hash and size. It checks an unexpected or missing watch entry against the server
