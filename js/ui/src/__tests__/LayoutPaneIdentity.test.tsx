@@ -357,12 +357,15 @@ it.each(
       { direction: "stacking", floating: true },
     ] as const
   ).flatMap((options) => [
-    { ...options, visited: true },
-    { ...options, visited: false },
+    { ...options, visited: true, collapse: false },
+    { ...options, visited: false, collapse: false },
+    ...(options.floating
+      ? []
+      : [{ ...options, visited: true, collapse: true }]),
   ]),
 )(
-  "keeps the active child of unfocused $direction when a peer reorders it (floating: $floating, visited: $visited)",
-  async ({ direction, floating, visited }) => {
+  "keeps the active child of unfocused $direction when a peer reorders it (floating: $floating, visited: $visited, collapse: $collapse)",
+  async ({ direction, floating, visited, collapse }) => {
     const layout: WorkspaceLayout = {
       name: "Tabs and sibling",
       root: {
@@ -389,6 +392,7 @@ it.each(
     };
     const [reordered, reorder] = createSignal(false);
     let focus!: (paneId: string) => void;
+    let split!: (value: string, paneId: string) => void;
     dispose = render(
       () => (
         <LayoutContainer
@@ -399,7 +403,11 @@ it.each(
             "1.0": terminalWorkspaceRef("dev", reordered() ? 3n : 2n),
             "1.1": terminalWorkspaceRef("dev", reordered() ? 2n : 3n),
           }}
-          storedFocusedPaneId={visited ? "1.1" : "0"}
+          storedFocusedPaneId={collapse ? "1.0" : visited ? "1.1" : "0"}
+          liveSurfaceKeys={["dev:7"]}
+          onSplitPane={(fn) => {
+            split = fn;
+          }}
           onLayoutChange={() => {}}
           connectionId="dev"
           palette={PALETTES[0]}
@@ -416,6 +424,17 @@ it.each(
       document.body,
     );
     await Promise.resolve();
+    if (collapse) {
+      // The peer also closes the last focused pane of the visible split.
+      // Its surviving terminal should stay visible ahead of the older tab.
+      split(surfaceAssignment("dev", 7n), "1.1");
+      await Promise.resolve();
+      expect(
+        document.querySelector(
+          '[data-yas-pane-focused] canvas[data-resource="surface:7"]',
+        ),
+      ).toBeTruthy();
+    }
     focus("0");
     await Promise.resolve();
     const active = document.querySelector(

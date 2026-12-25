@@ -974,33 +974,40 @@ export function LayoutContainer(props: {
     paths: ReadonlyMap<string, string>,
     nextRoot: LayoutNode,
   ) {
-    // A group that has never had focus still has a visible first tab.
-    // Remember it behind explicit selections before its index can change.
-    const history = new Set(untrack(recentPaneIds));
+    const history = [...untrack(recentPaneIds)];
     const selected = untrack(tabMemory);
-    function rememberDefaults(
+    // Keep a surviving pane from each visible tab. The tab can itself
+    // be a split whose last focused pane was closed by a peer.
+    function rememberVisible(
       node: LayoutNode,
       path: string,
-      firstInGroup = false,
-    ) {
-      if (node.type === "leaf") {
-        if (firstInGroup) history.add(path);
-        return;
-      }
-      const unvisited =
-        (node.direction === "tabs" || node.direction === "stacking") &&
-        selected[path] == null;
+    ): string | undefined {
+      if (node.type === "leaf") return paths.has(path) ? path : undefined;
+      const grouped =
+        node.direction === "tabs" || node.direction === "stacking";
+      let visible: string | undefined;
       node.children.forEach(({ node }, i) => {
-        rememberDefaults(
-          node,
-          path ? `${path}.${i}` : String(i),
-          i === 0 && (firstInGroup || unvisited),
-        );
+        const child = path ? `${path}.${i}` : String(i);
+        const survivor = rememberVisible(node, child);
+        if (!grouped) visible ??= survivor;
+        else if (i === (selected[path] ?? 0) && survivor) {
+          visible = survivor;
+          // An unvisited group starts with its first child. A visited
+          // group keeps its place ahead of previously selected tabs.
+          const index = history.findIndex(
+            (id) => id === child || id.startsWith(child + "."),
+          );
+          if (index < 0) history.push(survivor);
+          else if (!paths.has(history[index])) history[index] = survivor;
+        }
       });
+      return visible;
     }
     const previousRoot = untrack(root);
-    rememberDefaults(previousRoot, "");
-    setRecentPaneIds([...history].flatMap((id) => paths.get(id) ?? []));
+    rememberVisible(previousRoot, "");
+    setRecentPaneIds(
+      [...new Set(history)].flatMap((id) => paths.get(id) ?? []),
+    );
     setRaiseOrder((order) => {
       if (!order.length) return order;
       // A peer can move a tab between two surviving frames. Keep stacking
