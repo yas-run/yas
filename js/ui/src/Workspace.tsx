@@ -2225,7 +2225,12 @@ function WorkspaceScreen(props: {
         (entry) => entry.assignment === assignment,
       );
       const registration = existing && registrations.get(existing);
-      if (registration?.bootGeneration === bootGeneration) {
+      if (
+        registration &&
+        (registration.bootGeneration == null ||
+          registration.bootGeneration === bootGeneration)
+      ) {
+        registration.bootGeneration ??= bootGeneration;
         registration.seen = true;
         confirmRegistration(registration, readRevision);
         return true;
@@ -2245,6 +2250,11 @@ function WorkspaceScreen(props: {
         // A recovery snapshot can skip both this put and a peer's delete.
         // Match only the original open if the snapshot beats the reply.
         registration.registering = false;
+        // A write started before HELLO can finish before the first snapshot.
+        if (revision != null)
+          registration.bootGeneration ??= connectionBootGeneration(
+            tab.connectionId,
+          );
         confirmRegistration(registration, revision);
         if (registration.missingAt != null && !keepMissingTab(registration))
           setLocalTabs((prev) => prev.filter((tab) => tab !== entry));
@@ -2270,7 +2280,13 @@ function WorkspaceScreen(props: {
     );
     setLocalTabs((prev) => prev.filter((a) => a.assignment !== assignment));
     void unregisterTab(workspace, assignment).then(
-      (revision) => closingTabs.settle(assignment, operation, revision),
+      (revision) =>
+        closingTabs.settle(
+          assignment,
+          operation,
+          revision,
+          connectionBootGeneration(tab.connectionId),
+        ),
       () => closingTabs.settle(assignment, operation),
     );
   }
@@ -2303,6 +2319,7 @@ function WorkspaceScreen(props: {
             registration.missingAt = undefined;
             return present;
           }
+          registration.bootGeneration ??= bootGeneration;
           registration.seen ||= present;
           registration.missingAt = present ? undefined : revision;
           return present || keepMissingTab(registration);

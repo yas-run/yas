@@ -1709,6 +1709,61 @@ it.each([
   },
 );
 
+it.each(["reply", "snapshot"])(
+  "forgets a pre-handshake tab on restart after learning its boot from the %s",
+  async (source) => {
+    const snapshot = state.workspace.getSnapshot;
+    let generation = 0;
+    vi.spyOn(state.workspace, "getSnapshot").mockImplementation(() => ({
+      ...snapshot(),
+      connections: snapshot().connections.map((connection) => ({
+        ...connection,
+        generation,
+        bootGeneration: generation ? BigInt(generation) : null,
+        ready: !!generation,
+      })),
+    }));
+    const watch = vi.spyOn(state.workspace, "watchKv");
+    let finish!: () => void;
+    vi.spyOn(state.workspace, "kvPut").mockImplementation(
+      async (_, key, _value, options) => {
+        if (key.startsWith("tabs/")) {
+          await new Promise<void>((resolve) => (finish = resolve));
+          options?.onCommitted?.(10n);
+        }
+        return { mtimeNs: 1n };
+      },
+    );
+    await mountWatchedPane(terminalWorkspaceRef("dev", 1n));
+    dropBesideFirstPane("editor:dev:/src/example.ts", "left");
+    await vi.advanceTimersByTimeAsync(50);
+    key("b", true);
+    key("q");
+    await vi.advanceTimersByTimeAsync(50);
+    const selector =
+      '[data-yas-preview-assignment="editor:dev:/src/example.ts"]';
+    const restart = () => {
+      generation++;
+      state.publish();
+      flush();
+      return watch.mock.calls
+        .filter(([, prefix]) => prefix === "tabs/")
+        .at(-1)![2]!;
+    };
+    const first = restart();
+    if (source === "reply") finish();
+    else first.onUpdate!({ snapshotDone: true, revision: 9n, live: new Map() });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelector(selector)).toBeTruthy();
+
+    // The restarted host's complete snapshot can have a lower revision.
+    restart().onUpdate!({ snapshotDone: true, revision: 1n, live: new Map() });
+    if (source === "snapshot") finish();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelector(selector)).toBeNull();
+  },
+);
+
 it.each([
   { put: 4n, read: 1n },
   { put: 2n, read: 4n },

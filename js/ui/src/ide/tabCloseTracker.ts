@@ -44,6 +44,7 @@ export function createTabCloseTracker() {
       assignment: string,
       operation: number,
       deleteRevision?: bigint,
+      bootGeneration: bigint | null = null,
     ): void {
       setClosing((previous) => {
         const current = previous.get(assignment);
@@ -54,7 +55,12 @@ export function createTabCloseTracker() {
           (current.watchRevision ?? 0n) >= deleteRevision
         )
           next.delete(assignment);
-        else next.set(assignment, { ...current, deleteRevision });
+        else
+          next.set(assignment, {
+            ...current,
+            bootGeneration: current.bootGeneration ?? bootGeneration,
+            deleteRevision,
+          });
         return next;
       });
     },
@@ -75,13 +81,22 @@ export function createTabCloseTracker() {
           ) {
             (next ??= new Map(previous)).delete(assignment);
           } else if (revision !== undefined) {
-            if (state.deleteRevision === undefined)
+            if (
+              state.deleteRevision != null &&
+              revision >= state.deleteRevision
+            )
+              (next ??= new Map(previous)).delete(assignment);
+            else if (
+              state.deleteRevision == null ||
+              state.bootGeneration == null
+            )
+              // A close begun before HELLO learns its boot from the first
+              // snapshot, even if the DELETE reply arrived first.
               (next ??= new Map(previous)).set(assignment, {
                 ...state,
+                bootGeneration: state.bootGeneration ?? bootGeneration,
                 watchRevision: revision,
               });
-            else if (revision >= state.deleteRevision)
-              (next ??= new Map(previous)).delete(assignment);
           }
         }
         return next ?? previous;

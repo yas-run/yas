@@ -305,8 +305,10 @@ If these overlap, it keeps the newer revision regardless of reply order.
 An older snapshot or delayed delete cannot hide a restored preview. A newer
 snapshot removes a closed preview even when the watch missed both its
 registration and deletion. Only revisions from the same server boot can
-invalidate a lookup. After a restart, the dock retains its previous snapshot
-until the first complete snapshot arrives.
+invalidate a lookup. For opens and closes started before the handshake,
+the dock learns the boot from the first reply or complete snapshot. After
+a restart, the dock retains its previous snapshot until the first complete
+snapshot arrives.
 
 For each compositor boot, a peer's placement or parking decision takes
 precedence over an automatic placement that the browser has yet to publish,
