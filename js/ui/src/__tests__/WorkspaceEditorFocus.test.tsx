@@ -212,11 +212,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function key(key: string, ctrlKey = false) {
+function key(key: string, ctrlKey = false, altKey = false) {
   document.activeElement!.dispatchEvent(
     new KeyboardEvent("keydown", {
       key,
       ctrlKey,
+      altKey,
       bubbles: true,
       cancelable: true,
     }),
@@ -584,6 +585,68 @@ function dropBesideFirstPane(assignment: string, side: "left" | "right") {
   });
   pane.dispatchEvent(event);
 }
+
+it.each(["hide", "detach", "timer", "collapse"])(
+  "rebases a pending resize while a peer's tab lookup stalls (%s)",
+  async (event) => {
+    const { current, publish, patch } = await mountWatchedPane(
+      terminalWorkspaceRef("dev", 1n),
+    );
+    function split(path: string) {
+      const ref = tabWorkspaceRef("dev", tabId("editor:" + path));
+      publish({
+        ...current(),
+        workspace: { ...current().workspace, ...editorSplit(ref) },
+      });
+    }
+    const single = current();
+    split("/src/example.ts");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(
+      document.querySelector('[data-yas-pane-id="1"] [data-editor]'),
+    ).toBeTruthy();
+    patch.mockClear();
+    key("b", true);
+    key("ArrowRight", false, true);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(patch).not.toHaveBeenCalled();
+    const read = vi
+      .spyOn(state.workspace, "kvFetch")
+      .mockImplementation(async () => new Promise<null>(() => {}));
+    split("/src/pending.ts");
+    await vi.advanceTimersByTimeAsync(5);
+    expect(read).toHaveBeenCalledWith(
+      "dev",
+      "tabs/" + tabId("editor:/src/pending.ts"),
+    );
+    expect(patch).not.toHaveBeenCalled();
+    if (event === "collapse") {
+      publish(single);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(patch).not.toHaveBeenCalled();
+      return;
+    }
+    if (event === "hide") window.dispatchEvent(new Event("pagehide"));
+    if (event === "detach") {
+      dispose!();
+      dispose = undefined;
+    }
+    if (event === "timer") {
+      await vi.advanceTimersByTimeAsync(34);
+      expect(patch).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(patch).toHaveBeenCalledOnce();
+    const edit = patch.mock.calls[0][0].workspace!;
+    expect(edit.assignments).toBeUndefined();
+    expect(edit.layout?.root).toMatchObject({
+      type: "split",
+      children: [{ weight: 1.1 }, { weight: 0.9 }],
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(patch).toHaveBeenCalledOnce();
+  },
+);
 
 it("registers and parks a local editor while another tab is loading", async () => {
   const put = vi.spyOn(state.workspace, "kvPut");

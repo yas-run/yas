@@ -422,6 +422,7 @@ export class WorkspaceSessionPatchSequencer {
   private target: WorkspaceSessionPatchTarget | null = null;
   private committed: WorkspaceSessionWorkspace | null = null;
   private desired: WorkspaceSessionWorkspace | null = null;
+  private staged = false;
   // The live UI can be one timer ahead of the snapshot queued for writing.
   private queuedBase?: WorkspaceSessionPatchBase;
   private unsentBase?: WorkspaceSessionPatchBase;
@@ -455,6 +456,7 @@ export class WorkspaceSessionPatchSequencer {
     this.target = target;
     this.committed = baseline;
     this.desired = baseline;
+    this.staged = false;
     this.queuedBase = this.unsentBase = undefined;
     this.inFlight = null;
   }
@@ -514,7 +516,8 @@ export class WorkspaceSessionPatchSequencer {
     return merged.workspace === current ? null : merged.workspace;
   }
 
-  /** Hold UI changes behind hydration while retaining the stored baseline. */
+  /** Rebase this snapshot on watches, but wait for hydration or the UI timer
+   * before sending it, even if a previous write finishes in the meantime. */
   stage(
     target: WorkspaceSessionPatchTarget,
     stored: WorkspaceSessionWorkspace,
@@ -526,6 +529,7 @@ export class WorkspaceSessionPatchSequencer {
     // original attachment, so diffing them against a newer watch snapshot
     // would overwrite a peer toggle when hydration finishes.
     this.setDesired(workspace ?? this.committed ?? stored);
+    this.staged = true;
   }
 
   submit(
@@ -540,6 +544,12 @@ export class WorkspaceSessionPatchSequencer {
       return;
     }
     this.setDesired(workspace);
+    return this.flush();
+  }
+
+  /** Flush staged edits without sampling a partially resolved layout. */
+  flush(): Promise<void> | undefined {
+    this.staged = false;
     return this.drain();
   }
 
@@ -578,7 +588,7 @@ export class WorkspaceSessionPatchSequencer {
   finishAfterDrain(): void {
     if (this.disposed) return;
     this.finishing = true;
-    this.drain();
+    this.flush();
     if (!this.inFlight && !this.pendingPatch()) this.dispose();
   }
 
@@ -589,6 +599,7 @@ export class WorkspaceSessionPatchSequencer {
   }
 
   private drain(): Promise<void> | undefined {
+    if (this.staged) return;
     const target = this.target;
     const committed = this.committed;
     const desired = this.desired;

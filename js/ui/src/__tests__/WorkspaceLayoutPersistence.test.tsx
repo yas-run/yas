@@ -340,6 +340,36 @@ it.each([true, false])(
   },
 );
 
+it("keeps the resize deadline when a watched write finishes", async () => {
+  const { resize, record, patch, publish } = mountSplit(false);
+  await vi.advanceTimersByTimeAsync(300);
+  patch.mockClear();
+  let finish!: () => void;
+  patch.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (finish = resolve)),
+  );
+  state.layoutProps!.onLayoutChange(resize(2));
+  await vi.advanceTimersByTimeAsync(1);
+  expect(patch).toHaveBeenCalledOnce();
+  state.layoutProps!.onLayoutChange(resize(3), { debounceHistory: true });
+  await vi.advanceTimersByTimeAsync(10);
+  publish({
+    ...record,
+    workspace: {
+      ...record.workspace,
+      layout: resize(2),
+      parkedPlacements: { "terminal:dev:7": { mode: "tiled" } },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(1);
+  finish();
+  await vi.advanceTimersByTimeAsync(38);
+  expect(patch).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(patch).toHaveBeenCalledTimes(2);
+  expect(patch.mock.calls[1][0].workspace).toEqual({ layout: resize(3) });
+});
+
 it.each([true, false])(
   "saves a pending edit before reserving an incomplete terminal split (resize %s)",
   async (resizeOnly) => {

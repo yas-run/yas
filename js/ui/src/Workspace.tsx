@@ -5545,8 +5545,13 @@ function WorkspaceScreen(props: {
     if (
       workspacePatchTimer !== undefined &&
       !workspaceSessionPatch(latestUiWorkspace, current)
-    )
+    ) {
       latestUiWorkspace = next;
+      // The new refs can take longer to resolve than this edit's deadline.
+      // Save the rebased snapshot before replacing the live pane aliases.
+      if (latestWorkspacePatchTarget && untrack(assignmentsResolved))
+        workspacePatchSequencer.stage(latestWorkspacePatchTarget, stored, next);
+    }
     placements?.reapply(next);
     // Use the same baseline as the merge, so undoing an automatic
     // placement cannot make an earlier boot's frame look newly parked.
@@ -5589,7 +5594,7 @@ function WorkspaceScreen(props: {
         patchTarget &&
         !previous &&
         (workspacePatchTimer !== undefined || (resolved && wasReady)) &&
-        !workspaceSessionPatch(latestUiWorkspace, next)
+        (!resolved || !workspaceSessionPatch(latestUiWorkspace, next))
       )
         return;
       latestUiWorkspace = next;
@@ -5650,6 +5655,8 @@ function WorkspaceScreen(props: {
         latestUiWorkspace,
       );
     }
+    if (sessionBinding && !sessionBinding.restoring())
+      return workspacePatchSequencer.flush();
   }
   // A retry or page hide can beat a resize timer or follow a peer's
   // layout change. Sample the live UI before submitting outstanding edits.

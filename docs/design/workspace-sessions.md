@@ -305,8 +305,11 @@ selection.
 
 Discrete edits publish after the current UI turn. During a resize, the
 browser sends the latest geometry at most once per 50 ms. Peer updates
-preserve the resize deadline while panes are remapped. Initial hydration
-and terminal creation hold back incomplete layouts until their pane
+preserve the resize deadline while panes are remapped. If a peer opens
+a tab that is still loading at the deadline, the browser sends the pending
+resize using the peer's saved pane references. Hiding or detaching the
+workspace flushes that edit immediately. Initial hydration and terminal
+creation hold back incomplete layouts until their pane
 assignments are ready. Tiled and floating command panes reserve their
 destinations while launching, even when a hidden pane needs fallback
 dimensions. If creation fails, the browser removes the empty command pane.
