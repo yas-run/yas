@@ -323,10 +323,15 @@ a pane waits for its resource or a terminal launch. The browser leaves out
 panes reserved for launches and keeps the references of unresolved panes.
 If the stored result of a save differs from the layout the browser predicted,
 the browser checks the latest attached layout. A delayed save response
-cannot undo a newer change from the watch. Initial hydration and terminal
-creation hold back incomplete layouts until their pane
-assignments are ready. Tiled and floating command panes reserve their
-destinations while launching, even when a hidden pane needs fallback
+cannot undo a newer change from the watch.
+
+Initial hydration and terminal creation hold back incomplete layouts.
+When leaving a workspace during its initial restore, the browser can still
+save a divider adjustment if the pane paths and assignments match the
+stored layout after removing local reservations.
+
+Tiled and floating command panes reserve their destinations while
+launching, even when a hidden pane needs fallback
 dimensions. If creation fails, the browser removes the empty command pane.
 A font change during launch keeps the original request even if a split
 collapses and the command moves. Parking or closing a pending terminal

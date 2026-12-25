@@ -230,18 +230,31 @@ function mountSplit(restoring: boolean, startEmpty = false) {
     patch,
     setRemoteActive: async () => {},
   };
+  const [selected, select] = createSignal<WorkspaceSessionBinding | null>(
+    binding,
+  );
   dispose = render(
     () => (
       <Workspace
         connections={[{ id: "dev", label: "Development" }]}
         wasm={{} as YasWasmModule}
-        workspaceSession={binding}
+        workspaceSession={selected}
         onAuthError={() => {}}
       />
     ),
     document.body,
   );
-  return { resize, record, patch, publish };
+  return {
+    resize,
+    record,
+    patch,
+    publish,
+    detach() {
+      // The controller changes attachment before Solid cleans up its old screen.
+      restoring = false;
+      select(null);
+    },
+  };
 }
 
 it("keeps a peer's first floating window when the local launcher has not been saved", async () => {
@@ -301,18 +314,27 @@ it("does not overwrite a peer panel toggle while restoring its layout", async ()
   expect(workspace?.panels?.debugOpen).toBeUndefined();
 });
 
-it("does not drain a partial layout on detach during restoration", async () => {
-  const { patch } = mountSplit(true);
-  state.layoutProps!.onAssignmentsResolved(false);
-  state.layoutProps!.onLayoutChange({
-    name: "Partial",
-    root: { type: "leaf" },
-  });
-  await vi.advanceTimersByTimeAsync(1);
-  dispose!();
-  dispose = undefined;
-  expect(patch).not.toHaveBeenCalled();
-});
+it.each(["dispose", "detach"])(
+  "does not drain a partial layout during restoration (%s)",
+  async (event) => {
+    const { patch, detach } = mountSplit(true);
+    state.layoutProps!.onAssignmentsResolved(false);
+    state.layoutProps!.onLayoutChange({
+      name: "Partial",
+      root: { type: "leaf" },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    if (event === "detach") {
+      detach();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(document.querySelector("main")).toBeTruthy();
+    } else {
+      dispose!();
+      dispose = undefined;
+    }
+    expect(patch).not.toHaveBeenCalled();
+  },
+);
 
 it.each([true, false])(
   "publishes the latest resize at 50 ms (peer updates %s)",

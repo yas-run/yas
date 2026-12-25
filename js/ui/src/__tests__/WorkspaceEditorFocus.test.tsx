@@ -363,7 +363,13 @@ it("does not autofocus an editor while its layout is hidden", async () => {
   expect(document.querySelector("[data-editor]")).toBe(editor);
 });
 
-function mountPane(ref: string | null, legacyMain = false) {
+function mountPane(
+  ref: string | null,
+  {
+    legacyMain = false,
+    initialSplit = false,
+  }: { legacyMain?: boolean; initialSplit?: boolean } = {},
+) {
   const record = createDefaultStoredWorkspaceSession({
     id: "00000000-0000-4000-8000-000000000001",
   });
@@ -374,11 +380,13 @@ function mountPane(ref: string | null, legacyMain = false) {
       layout:
         legacyMain || !ref ? null : { name: "Single", root: { type: "leaf" } },
       assignments: legacyMain || !ref ? {} : { "0": ref },
+      ...(initialSplit && ref ? editorSplit(ref) : {}),
       main: legacyMain ? ref : null,
       panels: { ...record.workspace.panels, previewOpen: true },
     },
   });
   const patch = vi.fn(async (_edit: WorkspaceSessionPatch) => {});
+  const [restoring, setRestoring] = createSignal(initialSplit);
   dispose = render(
     () => (
       <Workspace
@@ -388,8 +396,8 @@ function mountPane(ref: string | null, legacyMain = false) {
           id: record.id,
           current,
           patch,
-          restoring: () => false,
-          finishRestoring: () => {},
+          restoring,
+          finishRestoring: () => setRestoring(false),
           setRemoteActive: async () => {},
         }}
         onAuthError={() => {}}
@@ -397,11 +405,11 @@ function mountPane(ref: string | null, legacyMain = false) {
     ),
     document.body,
   );
-  return { current, publish, patch };
+  return { current, publish, patch, restoring };
 }
 
 async function mountWatchedPane(ref: string, legacyMain = false) {
-  const mounted = mountPane(ref, legacyMain);
+  const mounted = mountPane(ref, { legacyMain });
   await vi.advanceTimersByTimeAsync(50);
   mounted.patch.mockClear();
   return mounted;
@@ -690,6 +698,43 @@ it.each(["hide", "detach"])(
     if (root.type !== "split") throw new Error("expected a split");
     expect(root.children).toHaveLength(2);
     expect(root.children[0].weight).toBeGreaterThan(1);
+  },
+);
+
+it.each(["hide", "detach", "launch"])(
+  "keeps a divider edit during the initial tab lookup (%s)",
+  async (event) => {
+    vi.spyOn(state.workspace, "kvFetch").mockImplementation(
+      async () => new Promise<null>(() => {}),
+    );
+    const ref = tabWorkspaceRef("dev", tabId("editor:/src/pending.ts"));
+    const { patch, restoring } = mountPane(ref, { initialSplit: true });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(restoring()).toBe(true);
+    if (event === "launch") {
+      key("b", true);
+      key("Enter");
+      await vi.advanceTimersByTimeAsync(50);
+      expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(3);
+      key("b", true);
+      key("1");
+    }
+    window.dispatchEvent(new Event("pagehide"));
+    expect(patch).not.toHaveBeenCalled();
+    key("b", true);
+    key("ArrowRight", false, true);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(patch).not.toHaveBeenCalled();
+    if (event === "detach") {
+      dispose!();
+      dispose = undefined;
+    } else window.dispatchEvent(new Event("pagehide"));
+    expect(patch).toHaveBeenCalledOnce();
+    const edit = patch.mock.calls[0][0].workspace!;
+    expect(Object.keys(edit)).toEqual(["layout"]);
+    expect(edit.layout?.root).toMatchObject({
+      children: [{ weight: 1.1 }, { weight: event === "launch" ? 1 : 0.9 }],
+    });
   },
 );
 

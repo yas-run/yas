@@ -5520,7 +5520,8 @@ function WorkspaceScreen(props: {
   let latestUiWorkspace = untrack(currentStoredWorkspace);
   // Unlike the snapshot above, this includes edits made while a pane waits
   // for its resource or a terminal CREATE.
-  let liveUiWorkspace = latestUiWorkspace;
+  let liveUiWorkspace: WorkspaceSessionWorkspace | null = null;
+  let resizedDuringRestore = false;
   // Hydration may complete before the persistence effect's first run. Seed
   // the queue from the saved document now, before the first edit arrives:
   // otherwise that edit becomes the baseline and is never sent to the server.
@@ -5591,7 +5592,9 @@ function WorkspaceScreen(props: {
       };
     },
     ({ previous, resolved, next, layout }) => {
-      liveUiWorkspace = next;
+      // On a switch the controller changes attachment before cleanup, so
+      // restoring() would already be false for the old, partial snapshot.
+      liveUiWorkspace = previous ? null : next;
       // A watch can briefly suspend writes while live aliases are remapped.
       // Keep the timer running through that handoff, but only flush a
       // resolved snapshot. Ordinary catalogue updates also keep the deadline.
@@ -5630,6 +5633,7 @@ function WorkspaceScreen(props: {
         return;
       }
       if (previous) {
+        resizedDuringRestore = !resolved && (resizedDuringRestore || resizing);
         // Cleanup drains staged writes even if the workspace is detached
         // before its initial reference lookup or terminal CREATE completes.
         workspacePatchSequencer.stage(
@@ -5674,12 +5678,13 @@ function WorkspaceScreen(props: {
   // Saves wait for every pane to resolve. A page hide, detach or retry cannot:
   // a slow remote or CREATE would discard all the edits made in the meantime.
   function flushLiveWorkspace() {
-    if (
-      !patchTarget ||
-      latestWorkspacePatchTarget ||
-      sessionBinding?.restoring()
-    )
+    if (!patchTarget || latestWorkspacePatchTarget)
       return flushWorkspacePatch();
+    if (!liveUiWorkspace) {
+      if (resizedDuringRestore)
+        return workspacePatchSequencer.flushInitialResize(latestUiWorkspace);
+      return;
+    }
     clearTimeout(workspacePatchTimer);
     workspacePatchTimer = undefined;
     return workspacePatchSequencer.submit(

@@ -585,6 +585,22 @@ export class WorkspaceSessionPatchSequencer {
     return this.drain();
   }
 
+  /** While attaching, a divider edit is safe only on the stored panes.
+   * Never send temporary assignments or panel defaults from this render. */
+  flushInitialResize(current: WorkspaceSessionWorkspace) {
+    const stored = this.committed;
+    if (!stored?.layout) return;
+    const { layout, assignments } = withoutReservedPanes(current);
+    if (
+      !layout ||
+      !samePanePaths(stored.layout, layout) ||
+      !sameAssignments(stored.assignments, assignments)
+    )
+      return;
+    this.setDesired({ ...stored, layout });
+    return this.flush();
+  }
+
   private setDesired(workspace: WorkspaceSessionWorkspace): void {
     const base = this.inFlight?.expected ?? this.committed;
     if (this.unsentBase && base) {
