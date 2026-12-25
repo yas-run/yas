@@ -231,7 +231,8 @@ cancel the failed edit. After a workspace switch, outstanding saves still
 finish against their original workspace. Only the active attachment can
 change the error and retry action shown for its edits. Layout saves, device
 reattachment and changes to individual remotes have independent retries.
-The browser shows the most recent failure first.
+The browser shows the most recent failure first. Toggling a remote again
+supersedes its previous retry as soon as the new change is queued.
 Parked placements merge by resource reference, so restoring one window
 keeps the saved frame of a window parked by a peer.
 

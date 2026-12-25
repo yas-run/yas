@@ -1089,6 +1089,43 @@ describe("workspace controller", () => {
     dispose();
   });
 
+  it.each(["before", "after"])(
+    "never retries a remote toggle that failed %s its replacement was queued",
+    async (timing) => {
+      const store = new FakeStore([record(A, "One", 20)]);
+      const { controller, dispose } = setup(store, `#session=${A}`);
+      await controller.start();
+      const save = vi.fn(async () => {});
+      store.updateFailure = new Error("layout unavailable");
+      await expect(
+        controller
+          .binding()!
+          .patch({ workspace: { assignments: {} } }, undefined, save),
+      ).rejects.toThrow("layout unavailable");
+
+      const delay = deferred();
+      store.remoteMutationDelays.push(Promise.resolve(), delay.promise);
+      store.updateFailure = new Error("activation failed");
+      const activation = expect(
+        controller.setRemoteActive("lab", true),
+      ).rejects.toThrow("activation failed");
+      if (timing === "before") await activation;
+      // Another remote holds the queue while the user changes their mind.
+      const other = controller.setRemoteActive("build", true);
+      const deactivate = controller.setRemoteActive("lab", false);
+      if (timing === "after") await activation;
+      await vi.waitFor(() => expect(store.remoteMutations).toHaveLength(2));
+      const retry = controller.retry();
+      delay.resolve();
+      await Promise.all([other, deactivate, retry]);
+      expect(controller.current()?.activeRemotes).toEqual(["build"]);
+      expect(save).toHaveBeenCalledOnce();
+      expect(controller.error()).toBeNull();
+      controller.dispose();
+      dispose();
+    },
+  );
+
   it("cancels a delayed tab selection when the current tab is reselected", async () => {
     const store = new FakeStore([record(A, "One", 20), record(B, "Two", 10)]);
     const { controller, dispose } = setup(

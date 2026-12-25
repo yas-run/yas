@@ -251,6 +251,10 @@ export function createWorkspaceSessionController(
   let initialWorkspaceCandidate: StoredWorkspaceSession | null = null;
   let latestSelectionIntentId: string | null = null;
   const remoteMutationTails = new Map<string, Promise<void>>();
+  const latestMutation = new Map<
+    string,
+    () => Promise<StoredWorkspaceSession>
+  >();
 
   const updateDeviceSnapshot = () => {
     if (disposed) return;
@@ -472,16 +476,24 @@ export function createWorkspaceSessionController(
     key: string,
     mutate: () => Promise<StoredWorkspaceSession>,
     retry: () => Promise<void>,
+    previous?: Promise<void>,
   ) => {
+    // Supersede Retry as soon as the user requests a change. The write
+    // itself may wait behind a different remote for this workspace.
     if (owner === attachment) {
+      latestMutation.set(key, mutate);
       setActionError(null);
       clearFailure(key);
     }
     try {
+      if (previous) await previous;
       await runMutation(mutate);
     } catch (cause) {
-      if (owner === attachment) rememberFailure(key, cause, retry);
+      if (owner === attachment && latestMutation.get(key) === mutate)
+        rememberFailure(key, cause, retry);
       throw cause;
+    } finally {
+      if (latestMutation.get(key) === mutate) latestMutation.delete(key);
     }
   };
 
@@ -506,17 +518,13 @@ export function createWorkspaceSessionController(
   ): Promise<void> => {
     if (name === "local") return Promise.resolve();
     const id = owner.id;
-    const previous = remoteMutationTails.get(id) ?? Promise.resolve();
-    const mutation = previous
-      .catch(() => {})
-      .then(() =>
-        runRetriableMutation(
-          owner,
-          `remote:${name}`,
-          () => options.store.setRemoteActive(id, name, active),
-          () => enqueueRemoteActiveFor(owner, name, active),
-        ),
-      );
+    const mutation = runRetriableMutation(
+      owner,
+      `remote:${name}`,
+      () => options.store.setRemoteActive(id, name, active),
+      () => enqueueRemoteActiveFor(owner, name, active),
+      remoteMutationTails.get(id),
+    );
     // Keep the per-workspace queue usable after a failed durable mutation. The
     // returned promise still rejects so the caller and manager see the error.
     remoteMutationTails.set(
