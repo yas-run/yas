@@ -648,6 +648,85 @@ it.each(["hide", "detach", "timer", "collapse"])(
   },
 );
 
+it.each(["hide", "detach"])(
+  "saves edits made during a terminal launch without its empty pane (%s)",
+  async (event) => {
+    const { current, publish, patch } = await mountWatchedPane(
+      terminalWorkspaceRef("dev", 1n),
+    );
+    const editor = tabWorkspaceRef("dev", tabId("editor:/src/example.ts"));
+    publish({
+      ...current(),
+      workspace: { ...current().workspace, ...editorSplit(editor) },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    patch.mockClear();
+    key("b", true);
+    key("Enter");
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(3);
+    // The reservation alone is not an edit.
+    window.dispatchEvent(new Event("pagehide"));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(patch).not.toHaveBeenCalled();
+
+    key("b", true);
+    key("1");
+    key("b", true);
+    key("ArrowRight", false, true);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(patch).not.toHaveBeenCalled();
+    if (event === "hide") window.dispatchEvent(new Event("pagehide"));
+    else {
+      dispose!();
+      dispose = undefined;
+    }
+    expect(patch).toHaveBeenCalledOnce();
+    const edit = patch.mock.calls[0][0].workspace!;
+    expect(edit.assignments ?? current().workspace.assignments).toEqual(
+      current().workspace.assignments,
+    );
+    const root = edit.layout!.root;
+    if (root.type !== "split") throw new Error("expected a split");
+    expect(root.children).toHaveLength(2);
+    expect(root.children[0].weight).toBeGreaterThan(1);
+  },
+);
+
+it.each(["hide", "detach"])(
+  "saves a resize made while a peer's tab is loading (%s)",
+  async (event) => {
+    const { current, publish, patch } = await mountWatchedPane(
+      terminalWorkspaceRef("dev", 1n),
+    );
+    vi.spyOn(state.workspace, "kvFetch").mockImplementation(
+      async () => new Promise<null>(() => {}),
+    );
+    const pending = tabWorkspaceRef("dev", tabId("editor:/src/pending.ts"));
+    publish({
+      ...current(),
+      workspace: { ...current().workspace, ...editorSplit(pending) },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    patch.mockClear();
+    key("b", true);
+    key("ArrowRight", false, true);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(patch).not.toHaveBeenCalled();
+    if (event === "hide") window.dispatchEvent(new Event("pagehide"));
+    else {
+      dispose!();
+      dispose = undefined;
+    }
+    expect(patch).toHaveBeenCalledOnce();
+    const edit = patch.mock.calls[0][0].workspace!;
+    expect(edit.assignments).toBeUndefined();
+    expect(edit.layout?.root).toMatchObject({
+      children: [{ weight: 1.1 }, { weight: 0.9 }],
+    });
+  },
+);
+
 it("registers and parks a local editor while another tab is loading", async () => {
   const put = vi.spyOn(state.workspace, "kvPut");
   const pending = tabId("editor:/src/pending.ts");

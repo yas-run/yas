@@ -307,6 +307,7 @@ import {
   layoutPatch,
   WorkspaceSessionPatchSequencer,
   type WorkspaceSessionPatchTarget,
+  withoutReservedPanes,
   workspaceSessionPatch,
 } from "./workspaceSessionPersistence";
 import {
@@ -384,8 +385,7 @@ export function Workspace(props: {
   onAuthError: () => void;
   relayRoutes?: () => readonly YasRelayRoute[];
   workspaceSession?:
-    | WorkspaceSessionBinding
-    | Accessor<WorkspaceSessionBinding | null>;
+    WorkspaceSessionBinding | Accessor<WorkspaceSessionBinding | null>;
   workspaceSessions?: WorkspaceSessionController;
   transportOwnership?: WorkspaceTransportOwnership;
 }) {
@@ -4142,17 +4142,14 @@ function WorkspaceScreen(props: {
 
   let focusBySessionFn: ((sessionId: SessionId) => void) | null = null;
   let moveSessionToPaneFn:
-    | ((sessionId: SessionId, targetPaneId: string) => void)
-    | null = null;
+    ((sessionId: SessionId, targetPaneId: string) => void) | null = null;
   let moveToPaneFn:
     | ((value: string, targetPaneId: string, fromPaneId?: string) => void)
     | null = null;
   let openTabInPaneFn:
-    | ((value: string, sourcePaneId: string) => boolean)
-    | null = null;
+    ((value: string, sourcePaneId: string) => boolean) | null = null;
   let openInContainerFn:
-    | ((value: string, targetPaneId: string) => boolean)
-    | null = null;
+    ((value: string, targetPaneId: string) => boolean) | null = null;
   let splitPaneFn:
     | ((
         value: string,
@@ -5505,6 +5502,7 @@ function WorkspaceScreen(props: {
         },
       };
     },
+    (stored, before) => applyWatchedLayout(stored, before),
   );
   const sessionBinding = props.workspaceSession;
   const patchTarget: WorkspaceSessionPatchTarget | null = sessionBinding
@@ -5515,6 +5513,9 @@ function WorkspaceScreen(props: {
     : null;
   let latestWorkspacePatchTarget: WorkspaceSessionPatchTarget | null = null;
   let latestUiWorkspace = untrack(currentStoredWorkspace);
+  // Unlike the snapshot above, this includes edits made while a pane waits
+  // for its resource or a terminal CREATE.
+  let liveUiWorkspace = latestUiWorkspace;
   // Hydration may complete before the persistence effect's first run. Seed
   // the queue from the saved document now, before the first edit arrives:
   // otherwise that edit becomes the baseline and is never sent to the server.
@@ -5585,6 +5586,7 @@ function WorkspaceScreen(props: {
       };
     },
     ({ previous, resolved, next, layout }) => {
+      liveUiWorkspace = next;
       // A watch can briefly suspend writes while live aliases are remapped.
       // Keep the timer running through that handoff, but only flush a
       // resolved snapshot. Ordinary catalogue updates also keep the deadline.
@@ -5660,9 +5662,25 @@ function WorkspaceScreen(props: {
   }
   // A retry or page hide can beat a resize timer or follow a peer's
   // layout change. Sample the live UI before submitting outstanding edits.
-  function flushPendingWorkspacePatch(): Promise<void> {
+  function flushPendingWorkspacePatch(): Promise<unknown> {
     flush();
-    return flushWorkspacePatch() ?? Promise.resolve();
+    return flushLiveWorkspace() ?? Promise.resolve();
+  }
+  // Saves wait for every pane to resolve. A page hide, detach or retry cannot:
+  // a slow remote or CREATE would discard all the edits made in the meantime.
+  function flushLiveWorkspace() {
+    if (
+      !patchTarget ||
+      latestWorkspacePatchTarget ||
+      sessionBinding?.restoring()
+    )
+      return flushWorkspacePatch();
+    clearTimeout(workspacePatchTimer);
+    workspacePatchTimer = undefined;
+    return workspacePatchSequencer.submit(
+      patchTarget,
+      withoutReservedPanes(liveUiWorkspace),
+    );
   }
   const flushHiddenWorkspace = () => {
     if (document.visibilityState === "hidden") flushPendingWorkspacePatch();
@@ -5674,7 +5692,7 @@ function WorkspaceScreen(props: {
   onCleanup(() => {
     window.removeEventListener("pagehide", flushPendingWorkspacePatch);
     document.removeEventListener("visibilitychange", flushHiddenWorkspace);
-    flushWorkspacePatch();
+    flushLiveWorkspace();
     workspacePatchSequencer.finishAfterDrain();
   });
 

@@ -23,8 +23,9 @@ export interface WorkspaceSessionBinding {
   patch(
     patch: WorkspaceSessionPatch,
     base?: WorkspaceSessionPatchBase,
-    retry?: () => Promise<void>,
-  ): Promise<void>;
+    retry?: () => Promise<unknown>,
+    // Resolves with the latest stored workspace while still attached.
+  ): Promise<WorkspaceSessionWorkspace | void>;
   setRemoteActive(name: string, active: boolean): Promise<void>;
   /** Workspace calls after its first stable-reference resolution pass. */
   finishRestoring(): void;
@@ -202,7 +203,7 @@ export function createWorkspaceSessionController(
   interface FailedAction {
     key: string;
     error: string;
-    retry: () => Promise<void>;
+    retry: () => Promise<unknown>;
   }
   const [failedActions, setFailedActions] = createSignal<FailedAction[]>([]);
   const clearFailure = (key: string) =>
@@ -212,7 +213,7 @@ export function createWorkspaceSessionController(
   const rememberFailure = (
     key: string,
     cause: unknown,
-    retry: () => Promise<void>,
+    retry: () => Promise<unknown>,
   ) =>
     setFailedActions((actions) => [
       { key, error: message(cause), retry },
@@ -237,8 +238,7 @@ export function createWorkspaceSessionController(
   let disposed = false;
   let listening = false;
   let navigationTarget:
-    | { readonly id: string | null; readonly ticket: number }
-    | undefined;
+    { readonly id: string | null; readonly ticket: number } | undefined;
   let localDeviceMutations = 0;
   let deviceMutationTail: Promise<void> = Promise.resolve();
   let deviceReconcileTimer: ReturnType<typeof setTimeout> | undefined;
@@ -466,17 +466,15 @@ export function createWorkspaceSessionController(
     const before = attachmentRevision;
     const updated = await mutate();
     syncStore();
-    if (
-      attachment !== selected ||
-      selected?.id !== updated.id ||
-      attachmentRevision !== before
-    )
-      return;
+    if (attachment !== selected || selected?.id !== updated.id) return;
+    // A null snapshot means the record is quarantined.
+    if (attachmentRevision !== before) return selected.getSnapshot()?.workspace;
     setCurrent((previous) =>
       previous && previous.updatedAtUnixMs < updated.updatedAtUnixMs
         ? updated
         : previous,
     );
+    return updated.workspace;
   };
 
   // Cleanup can drain writes after a switch, even after reattaching the
@@ -485,7 +483,7 @@ export function createWorkspaceSessionController(
     owner: WorkspaceSessionAttachmentLike,
     key: string,
     mutate: () => Promise<StoredWorkspaceSession>,
-    retry: () => Promise<void>,
+    retry: () => Promise<unknown>,
     previous?: Promise<void>,
   ) => {
     // Supersede Retry as soon as the user requests a change. The write
@@ -497,7 +495,8 @@ export function createWorkspaceSessionController(
     }
     try {
       if (previous) await previous;
-      await runMutation(mutate);
+      const stored = await runMutation(mutate);
+      if (owner === attachment) return stored;
     } catch (cause) {
       if (owner === attachment && latestMutation.get(key) === mutate)
         rememberFailure(key, cause, retry);
@@ -511,8 +510,8 @@ export function createWorkspaceSessionController(
     owner: WorkspaceSessionAttachmentLike,
     value: WorkspaceSessionPatch,
     base?: WorkspaceSessionPatchBase,
-    retry?: () => Promise<void>,
-  ): Promise<void> =>
+    retry?: () => Promise<unknown>,
+  ): Promise<WorkspaceSessionWorkspace | void> =>
     runRetriableMutation(
       owner,
       "patch",
@@ -534,7 +533,7 @@ export function createWorkspaceSessionController(
       () => options.store.setRemoteActive(id, name, active),
       () => enqueueRemoteActiveFor(owner, name, active),
       remoteMutationTails.get(id),
-    );
+    ).then(() => undefined);
     // Keep the per-workspace queue usable after a failed durable mutation. The
     // returned promise still rejects so the caller and manager see the error.
     remoteMutationTails.set(

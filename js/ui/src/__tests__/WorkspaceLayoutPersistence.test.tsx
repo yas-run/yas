@@ -9,7 +9,12 @@ import {
 import type { WorkspaceLayout } from "@yas-run/core/layout";
 import { Workspace } from "../Workspace";
 import { togglePaneFloating } from "../layout/floatingWindow";
-import { manageAssignment, tabWorkspaceRef } from "../layout/store";
+import {
+  manageAssignment,
+  tabWorkspaceRef,
+  webAssignment,
+  type LayoutAssignments,
+} from "../layout/store";
 import { tabId } from "../ide/tabRegistry";
 import type { WorkspaceSessionBinding } from "../workspaceSession";
 
@@ -29,6 +34,7 @@ const state = vi.hoisted(() => {
     layoutProps: null as {
       layout: WorkspaceLayout;
       onAssignmentsResolved: (resolved: boolean) => void;
+      onAssignmentsChange: (state: LayoutAssignments) => void;
       onCreateInPane: (id: string) => void;
       onReserveTerminalPane: (reserve: () => Promise<null>) => void;
       onLayoutChange: (
@@ -374,9 +380,15 @@ it.each([true, false])(
   "saves a pending edit before reserving an incomplete terminal split (resize %s)",
   async (resizeOnly) => {
     const { resize, record, patch } = mountSplit(false);
+    const props = state.layoutProps!;
+    props.onAssignmentsChange({
+      assignments: {
+        "0": manageAssignment("dev"),
+        "1": webAssignment("dev", "https://example.test/"),
+      },
+    });
     await vi.advanceTimersByTimeAsync(100);
     patch.mockClear();
-    const props = state.layoutProps!;
     props.onLayoutChange(resize(2), { debounceHistory: resizeOnly });
     if (resizeOnly) await vi.advanceTimersByTimeAsync(10);
     else await Promise.resolve();
@@ -384,7 +396,15 @@ it.each([true, false])(
 
     props.onReserveTerminalPane(async () => {
       props.onAssignmentsResolved(false);
-      props.onLayoutChange({ name: "Partial", root: { type: "leaf" } });
+      const { name, root } = resize(2);
+      if (root.type !== "split") throw new Error("expected a split");
+      props.onLayoutChange({
+        name,
+        root: {
+          ...root,
+          children: [...root.children, { node: { type: "leaf" }, weight: 1 }],
+        },
+      });
       return new Promise<null>(() => {});
     });
     props.onCreateInPane("0");

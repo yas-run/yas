@@ -10,6 +10,7 @@ import {
   samePanePaths,
 } from "@yas-run/core/layout";
 import { sameAssignments } from "./layout/assignmentOwnership";
+import { pruneUnassignedPanes } from "./layout/paneRemoval";
 
 function json(value: unknown): string {
   return JSON.stringify(value);
@@ -64,6 +65,29 @@ export function layoutPatch(
     workspace.soloedPaneId = current.soloedPaneId ?? null;
   }
   return workspace;
+}
+
+/** Leave out panes that only this client has reserved for a terminal CREATE.
+ * Unresolved panes and commands keep their places. */
+export function withoutReservedPanes(
+  current: WorkspaceSessionWorkspace,
+): WorkspaceSessionWorkspace {
+  const { layout, assignments, soloedPaneId } = current;
+  if (!layout) return current;
+  const pruned = pruneUnassignedPanes(layout.root, assignments);
+  if (!pruned) return current;
+  const remaining: Record<string, string> = {};
+  for (const [from, to] of pruned.paneIdMap) {
+    if (assignments[from]) remaining[to] = assignments[from];
+  }
+  return {
+    ...current,
+    layout: { ...layout, root: pruned.root },
+    assignments: remaining,
+    soloedPaneId: soloedPaneId
+      ? (pruned.paneIdMap.get(soloedPaneId) ?? null)
+      : null,
+  };
 }
 
 function frameLayer(layout: LayoutPatch["layout"]) {
@@ -382,7 +406,8 @@ export interface WorkspaceSessionPatchTarget {
   patch(
     patch: WorkspaceSessionPatch,
     base?: WorkspaceSessionPatchBase,
-  ): Promise<void>;
+    // Resolves with the latest stored workspace while still attached.
+  ): Promise<WorkspaceSessionWorkspace | void>;
 }
 
 /** Separate automatic insertions from a resize still waiting on its timer.
@@ -444,6 +469,11 @@ export class WorkspaceSessionPatchSequencer {
           settle: SettleLayoutWrite;
         }
       | undefined,
+    /** Install a stored layout that differs from the result we predicted. */
+    private readonly onStored?: (
+      stored: WorkspaceSessionWorkspace,
+      before: WorkspaceSessionWorkspace,
+    ) => void,
   ) {}
 
   reset(
@@ -535,7 +565,7 @@ export class WorkspaceSessionPatchSequencer {
   submit(
     target: WorkspaceSessionPatchTarget,
     workspace: WorkspaceSessionWorkspace,
-  ): Promise<void> | undefined {
+  ): Promise<unknown> | undefined {
     if (this.disposed) return;
     if (this.target !== target || !this.committed) {
       // A newly attached workspace starts from its restored UI. Never compare
@@ -548,7 +578,7 @@ export class WorkspaceSessionPatchSequencer {
   }
 
   /** Flush staged edits without sampling a partially resolved layout. */
-  flush(): Promise<void> | undefined {
+  flush(): Promise<unknown> | undefined {
     this.staged = false;
     return this.drain();
   }
@@ -598,7 +628,7 @@ export class WorkspaceSessionPatchSequencer {
       : null;
   }
 
-  private drain(): Promise<void> | undefined {
+  private drain(): Promise<unknown> | undefined {
     if (this.staged) return;
     const target = this.target;
     const committed = this.committed;
@@ -646,10 +676,18 @@ export class WorkspaceSessionPatchSequencer {
       ? target.patch(patch, base)
       : target.patch(patch);
     void write.then(
-      () => {
+      (stored) => {
         if (this.disposed || generation !== this.generation) return;
         this.committed = pending.expected;
         this.inFlight = null;
+        // Reapplying an edit to a layout that already includes it can undo
+        // a peer's change. The store's result decides what was saved.
+        if (
+          stored &&
+          !this.finishing &&
+          Object.keys(layoutPatch(pending.expected, stored)).length
+        )
+          this.onStored?.(stored, committed);
         placements?.settle();
         this.drain();
       },

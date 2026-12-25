@@ -37,6 +37,48 @@ function deferred() {
 }
 
 describe("workspace semantic persistence", () => {
+  it.each([0.5, 1.5])(
+    "shows the stored result when a peer balances a split during a divider drag (%s)",
+    async (first) => {
+      const split = (weights: number[]): WorkspaceSessionWorkspace => ({
+        ...state(),
+        layout: {
+          name: "Split",
+          root: {
+            type: "split",
+            direction: "horizontal",
+            children: weights.map((weight) => ({
+              node: { type: "leaf" },
+              weight,
+            })),
+          },
+        },
+        assignments: { "0": "a", "1": "b", "2": "c" },
+      });
+      const initial = split([first, 1, 1]);
+      let ui = split([first, 0.75, 1.25]);
+      let server = split([1, 1, 1]);
+      const receive = (stored: WorkspaceSessionWorkspace) => {
+        ui = sequencer.receiveLayout(stored, ui) ?? ui;
+      };
+      const sequencer = new WorkspaceSessionPatchSequencer(undefined, receive);
+      const target: WorkspaceSessionPatchTarget = {
+        patch: async (patch, base) => {
+          server = {
+            ...server,
+            ...rebaseWorkspacePatch(base!, patch.workspace!, server),
+          } as WorkspaceSessionWorkspace;
+          receive(server);
+          return server;
+        },
+      };
+      sequencer.reset(target, initial);
+      await sequencer.submit(target, ui);
+      expect(server.layout).toEqual(split([1, 0.75, 1.25]).layout);
+      expect(ui.layout).toEqual(server.layout);
+    },
+  );
+
   it("persists solo and an explicit restore-all without changing other fields", () => {
     const stored = state();
     const soloed = { ...stored, soloedPaneId: "1" };

@@ -318,7 +318,11 @@ browser sends the latest geometry at most once per 50 ms. Peer updates
 preserve the resize deadline while panes are remapped. If a peer opens
 a tab that is still loading at the deadline, the browser sends the pending
 resize using the peer's saved pane references. Hiding or detaching the
-workspace flushes that edit immediately. Initial hydration and terminal
+workspace flushes that edit immediately. This also covers edits made while
+a pane waits for its resource or a terminal launch. The browser leaves out
+panes reserved for launches and keeps the references of unresolved panes.
+If the stored result of a save differs from the layout the browser predicted,
+the browser shows the stored result. Initial hydration and terminal
 creation hold back incomplete layouts until their pane
 assignments are ready. Tiled and floating command panes reserve their
 destinations while launching, even when a hidden pane needs fallback

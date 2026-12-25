@@ -591,7 +591,7 @@ describe("workspace controller", () => {
       await controller.start();
       const old = controller.binding()!;
       const delayed = deferred();
-      let pending: Promise<void> | undefined;
+      let pending: Promise<unknown> | undefined;
       if (outcome === "remote") {
         store.remoteMutationDelays.push(delayed.promise);
         pending = old.setRemoteActive("lab", true);
