@@ -6,7 +6,10 @@ import { registerTab, unregisterTab } from "../ide/tabRegistry";
 const largeTab = "web:dev:localhost/#" + "a".repeat(YAS_KV_MAX_INLINE_BYTES);
 
 function registry() {
-  let connection = { generation: 1 };
+  let connection = {
+    generation: 1,
+    session: { hello: { sessionId: Uint8Array.of(1) } },
+  };
   let release!: () => void;
   const staging = new Promise<void>((resolve) => (release = resolve));
   const live = new Set<string>();
@@ -32,8 +35,12 @@ function registry() {
     kvPut,
     live,
     release,
-    replace: () => (connection = { generation: 1 }),
-    reconnect: () => connection.generation++,
+    replace: () => (connection = { ...connection }),
+    reconfigure: () => connection.generation++,
+    reconnect: () => {
+      connection.generation++;
+      connection.session.hello = { sessionId: Uint8Array.of(2) };
+    },
   };
 }
 
@@ -49,6 +56,22 @@ it("closes a tab after its staged registration without delaying other tabs", asy
   expect(await close).toBe(3n);
   expect(live.size).toBe(1);
 });
+
+it.each(["before", "after"])(
+  "preserves a close queued %s another family changes during a tab upload",
+  async (order) => {
+    const { workspace, kvDelete, live, release, reconfigure } = registry();
+    const open = registerTab(workspace, largeTab);
+    // A terminal family reset bumps generation without interrupting KV.
+    if (order === "after") reconfigure();
+    const close = unregisterTab(workspace, largeTab);
+    if (order === "before") reconfigure();
+    expect(kvDelete).not.toHaveBeenCalled();
+    release();
+    await Promise.all([open, close]);
+    expect(live.size).toBe(0);
+  },
+);
 
 it("does not send a queued close to a replacement connection", async () => {
   const { workspace, kvDelete, release, replace } = registry();

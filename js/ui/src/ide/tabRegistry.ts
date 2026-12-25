@@ -100,7 +100,10 @@ async function mutateTab(
   const key = tabKey(tabId(bare));
   let pending = mutations.get(connection);
   if (!pending) mutations.set(connection, (pending = new Map()));
+  // An unrelated family can bump the workspace generation while a KV
+  // upload is still live. Only a new native session needs a fresh queue.
   const generation = () =>
+    connection.session?.hello?.sessionId.join(",") ??
     workspace.getSnapshot().connections.find((c) => c.id === connectionId)
       ?.generation;
   const started = generation();
