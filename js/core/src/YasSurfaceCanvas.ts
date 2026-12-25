@@ -1470,23 +1470,11 @@ export class YasSurfaceCanvas {
   private _metaToCtrlKey = 0;
   /** Ctrl release is waiting for the paste-chord key to be released. */
   private _ctrlReleaseDeferred = false;
-  /** In-flight Ctrl+V/Cmd+V state.  We defer the V press until the
-   *  clipboard read completes — readText resolve/reject, clipboard.read,
-   *  or the paste event — so the Wayland app sees `selection` before
-   *  `key`, and defer the V release and Ctrl release that may fire
-   *  physically during that window, otherwise V arrives at the compositor
-   *  with Ctrl already released and the app types 'v' repeatedly. */
-  private _pendingPaste: {
-    keycode: number;
-    released: boolean;
-    deferredCtrlRelease: boolean;
-    /** The chord used Cmd (macOS paste).  Chrome on macOS eats the
-     *  key-up of a key that triggered a menu command (Cmd+V → Paste),
-     *  so its V release never arrives and cannot be waited for: the
-     *  flush sends press and release together.  Cmd chords don't
-     *  autorepeat on macOS, so holding changes nothing. */
-    metaChord: boolean;
-  } | null = null;
+  /** Physical key that started a paste. It can still repeat locally after
+   *  the Wayland key has been released. */
+  private _pasteKey: string | null = null;
+  /** Keep Ctrl held until the Wayland selection is ready for V. */
+  private _pendingPaste: { deferredCtrlRelease: number } | null = null;
   private _pendingPasteFlush:
     | ((payload: ClipboardPayload | null) => void)
     | null = null;
@@ -5161,6 +5149,20 @@ export class YasSurfaceCanvas {
     )
       return;
 
+    const isPasteShortcut =
+      pressed &&
+      (e.key === "v" || e.key === "V") &&
+      (e.ctrlKey || e.metaKey) &&
+      !e.altKey;
+    // Repeats can arrive even after Ctrl comes up. Don't forward them as
+    // raw key presses or let WebKit insert a literal 'v' into the textarea.
+    if (pressed && e.repeat && (isPasteShortcut || code === this._pasteKey)) {
+      e.preventDefault();
+      return;
+    }
+    // A fresh press also ends the old shortcut if the browser ate its keyup.
+    if (code === this._pasteKey) this._pasteKey = null;
+
     // Let WebKit edit its text context so QuickType can predict and replace
     // words. Native Backspace must delete from this field too: cancelling it
     // or refilling on each keydown can stop iPad key repeat.
@@ -5208,15 +5210,7 @@ export class YasSurfaceCanvas {
     // Paste shortcut: skip preventDefault so the browser fires a `paste`
     // event on the focused element.  Our paste handler uses it as a
     // fallback when `navigator.clipboard.readText()` is denied (e.g.
-    // Brave without granted clipboard permission).  `!e.repeat` keeps
-    // OS autorepeat from re-triggering paste — native apps treat Cmd+V
-    // as a one-shot action regardless of how long it's held.
-    const isPasteShortcut =
-      pressed &&
-      !e.repeat &&
-      (e.key === "v" || e.key === "V") &&
-      (e.ctrlKey || e.metaKey) &&
-      !e.altKey;
+    // Brave without granted clipboard permission).
     if (!isPasteShortcut) e.preventDefault();
     const conn = this.getConn();
     if (!conn || !this.surface) return;
@@ -5357,20 +5351,16 @@ export class YasSurfaceCanvas {
     // release) before V press and interpret it as plain 'v' typing.
     if (isPasteShortcut) {
       const keycode = domKeyToEvdev(code);
+      const metaChord = e.metaKey && !e.ctrlKey;
       this._pendingPasteAbandon?.();
-      // Do NOT add keycode to pressedKeys yet — the flush below does it.
-      const pending = {
-        keycode,
-        released: false,
-        deferredCtrlRelease: false,
-        metaChord: e.metaKey && !e.ctrlKey,
-      };
+      this._pasteKey = code;
+      const pending = { deferredCtrlRelease: 0 };
       this._pendingPaste = pending;
 
       // On macOS, Cmd+V arrives with metaKey set.  Wayland apps expect
       // Ctrl+V, so swap the already-pressed Meta → Ctrl before forwarding
       // the key.  The reverse swap happens on Meta key-up (see below).
-      if (e.metaKey && !e.ctrlKey) {
+      if (metaChord) {
         const metaCode = this.pressedKeys.has(125)
           ? 125
           : this.pressedKeys.has(126)
@@ -5388,7 +5378,7 @@ export class YasSurfaceCanvas {
 
       const surfaceId = this._surfaceId;
       let pasteClaimed = false;
-      const finishPaste = () => {
+      const settlePaste = (pressV: boolean) => {
         if (this._pendingPaste !== pending) return;
         if (this._pendingPasteTimer !== null) {
           clearTimeout(this._pendingPasteTimer);
@@ -5397,32 +5387,29 @@ export class YasSurfaceCanvas {
         this._pendingPaste = null;
         this._pendingPasteFlush = null;
         this._pendingPasteAbandon = null;
-        if (keycode !== 0) {
-          this.pressedKeys.add(keycode);
+        if (pressV && keycode !== 0) {
           sendKey(surfaceId, keycode, true);
-          // A Cmd chord's V key-up never reaches the page (Chrome on macOS
-          // consumes the key equivalent whole — see metaChord above), so
-          // its release goes out with the press; waiting for it would
-          // leave V held and the app key-repeating the paste forever.
-          if (pending.released || pending.metaChord) {
-            this.pressedKeys.delete(keycode);
+          // Both the Cmd+V menu command and Safari's Ctrl+V Paste prompt
+          // can swallow V's keyup. Never leave Wayland repeating paste
+          // in those cases, or if either key came up during the read.
+          if (
+            metaChord ||
+            this.macOptionChars ||
+            this._pasteKey !== code ||
+            pending.deferredCtrlRelease
+          ) {
             sendKey(surfaceId, keycode, false);
+          } else {
+            this.pressedKeys.add(keycode);
           }
         }
-        if (pending.deferredCtrlRelease) {
-          if (keycode !== 0 && !pending.released && !pending.metaChord) {
-            // V is still physically held — defer Ctrl release until the
-            // keyup V event arrives.  Releasing Ctrl now would leave a
-            // bare V press on the Wayland side which the app would
-            // interpret as plain 'v' typing via client-side keyrepeat.
-            this._ctrlReleaseDeferred = true;
-          } else {
-            this.pressedKeys.delete(29);
-            sendKey(surfaceId, 29, false);
-            this._metaToCtrlKey = 0;
-          }
+        const ctrl = pending.deferredCtrlRelease;
+        if (ctrl && this.pressedKeys.delete(ctrl)) {
+          sendKey(surfaceId, ctrl, false);
+          this._metaToCtrlKey = 0;
         }
       };
+      const finishPaste = () => settlePaste(true);
       const flush = (payload: ClipboardPayload | null) => {
         if (pasteClaimed || this._pendingPaste !== pending) return;
         pasteClaimed = true;
@@ -5445,27 +5432,9 @@ export class YasSurfaceCanvas {
       };
       this._pendingPasteFlush = flush;
 
-      // Stand-down for the outcomes that must not press V: a clipboard
-      // holding nothing we can paste, or an image we declined to forward —
-      // pressing V behind either would paste something the user did not
-      // copy. Releases whatever the deferral held back and undoes the
-      // Meta→Ctrl translation. A bounded timer covers browser permission
-      // prompts which neither resolve nor reject.
-      this._pendingPasteAbandon = () => {
-        if (this._pendingPaste !== pending) return;
-        if (this._pendingPasteTimer !== null) {
-          clearTimeout(this._pendingPasteTimer);
-          this._pendingPasteTimer = null;
-        }
-        this._pendingPaste = null;
-        this._pendingPasteFlush = null;
-        this._pendingPasteAbandon = null;
-        if (pending.deferredCtrlRelease) {
-          this.pressedKeys.delete(29);
-          sendKey(surfaceId, 29, false);
-          this._metaToCtrlKey = 0;
-        }
-      };
+      // A failed or stalled read must release Ctrl without pasting the
+      // previous selection.
+      this._pendingPasteAbandon = () => settlePaste(false);
       this._pendingPasteTimer = setTimeout(() => {
         if (this._pendingPaste === pending) this._pendingPasteAbandon?.();
       }, CLIPBOARD_OPERATION_TIMEOUT_MS);
@@ -5488,7 +5457,6 @@ export class YasSurfaceCanvas {
       // is exactly what handleBlur's relatedTarget check ignores.
       if (this.textInput) this.textInput.focus({ preventScroll: true });
 
-      const metaChord = e.metaKey && !e.ctrlKey;
       const startImageRead = (): Promise<ClipboardItem[] | null> | null => {
         const read = navigator.clipboard?.read?.bind(navigator.clipboard);
         if (!read) return null;
@@ -5563,10 +5531,7 @@ export class YasSurfaceCanvas {
       !(e.shiftKey && code === "Space") &&
       e.key.length === 1
     ) {
-      // If the key is already pressed on the Wayland side (e.g. dispatched
-      // via a paste-shortcut flush), skip the text path.  Otherwise, after
-      // the user releases Cmd mid-hold, OS autorepeat keydowns of V arrive
-      // with no modifier flags and get typed as literal 'v' characters.
+      // The Wayland client handles repeat for a key already held there.
       const kc = domKeyToEvdev(code);
       if (kc !== 0 && this.pressedKeys.has(kc)) return;
       conn.sendSurfaceText(this._surfaceId, e.key);
@@ -5577,21 +5542,27 @@ export class YasSurfaceCanvas {
     // send raw evdev keycode.
     const keycode = domKeyToEvdev(code);
     if (keycode !== 0) {
-      // Paste in flight: defer V release and Ctrl release until the
-      // clipboard has been sent and the V press dispatched.
+      // Hold Ctrl until the pending paste has sent V or been cancelled.
       if (!pressed && this._pendingPaste) {
-        if (keycode === this._pendingPaste.keycode) {
-          this._pendingPaste.released = true;
-          return;
-        }
         if (keycode === this._metaToCtrl) {
-          this._pendingPaste.deferredCtrlRelease = true;
+          this._pendingPaste.deferredCtrlRelease = EVDEV_MAP.ControlLeft;
           this._metaToCtrl = 0;
           return;
         }
-        if (keycode === 29) {
-          this._pendingPaste.deferredCtrlRelease = true;
-          return;
+        if (
+          keycode === EVDEV_MAP.ControlLeft ||
+          keycode === EVDEV_MAP.ControlRight
+        ) {
+          // Defer only the last Ctrl still down remotely. A replayed
+          // press may have guessed the other side.
+          const left = this.pressedKeys.has(EVDEV_MAP.ControlLeft);
+          const right = this.pressedKeys.has(EVDEV_MAP.ControlRight);
+          if (left !== right) {
+            this._pendingPaste.deferredCtrlRelease = left
+              ? EVDEV_MAP.ControlLeft
+              : EVDEV_MAP.ControlRight;
+            return;
+          }
         }
       }
       // Finish Meta→Ctrl translation: when the physical Meta key is
@@ -5976,6 +5947,7 @@ export class YasSurfaceCanvas {
    *  modifiers and runaway key-repeat when focus leaves the canvas. */
   private releaseAllKeys(): void {
     if (this.mobileCapture) this.resetTextInput();
+    this._pasteKey = null;
     this._pendingPaste = null;
     this._pendingPasteFlush = null;
     this._pendingPasteAbandon = null;
