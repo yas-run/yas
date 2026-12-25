@@ -725,6 +725,9 @@ describe("workspace controller", () => {
     await expect(controller.select(A)).rejects.toThrow(
       "device attach unavailable",
     );
+    // Let the device reconciliation scheduled by the failed write run
+    // before the user opens the manager to retry it.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(controller.current()?.id).toBe(A);
     expect(controller.managerOpen()).toBe(false);
     expect(controller.error()).toBe("device attach unavailable");
@@ -735,6 +738,40 @@ describe("workspace controller", () => {
     expect(controller.managerOpen()).toBe(false);
     dispose();
   });
+
+  it.each(["local", "external"])(
+    "honors a later %s detach after a failed device reattach",
+    async (source) => {
+      const store = new FakeStore([record(A, "One", 20), record(B, "Two", 10)]);
+      const backend = new FakeDeviceBackend(device([A, B]));
+      const { controller, deviceStore, dispose } = setup(
+        store,
+        `#session=${A}`,
+        new FakeDeviceStore(backend),
+      );
+      await controller.start();
+      backend.value = device([B]);
+      deviceStore.attachFailures.add(A);
+      await expect(controller.select(A)).rejects.toThrow(
+        "device attach unavailable",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(controller.current()?.id).toBe(A);
+      if (source === "local") {
+        await controller.detach(A);
+      } else {
+        const peer = new FakeDeviceStore(backend);
+        await peer.attach(A);
+        expect(controller.error()).toBeNull();
+        await peer.detach(A);
+      }
+      await vi.waitFor(() => expect(controller.current()?.id).toBe(B));
+      expect(controller.error()).toBeNull();
+      expect(controller.attachedSessionIds()).toEqual([B]);
+      controller.dispose();
+      dispose();
+    },
+  );
 
   it("warns about invalid records without hiding a valid selected session", async () => {
     const store = new FakeStore([record(A, "Valid", 10)]);

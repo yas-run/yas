@@ -267,6 +267,16 @@ export function createWorkspaceSessionController(
 
     const selectedId = current()?.id;
     if (
+      selectedId &&
+      !previous.includes(selectedId) &&
+      failedActions().some((action) => action.key === "attach")
+    ) {
+      // Reconciliation after a failed reattach sees the same missing tab.
+      // Keep Retry until membership returns or the user moves on.
+      if (!next.includes(selectedId)) return;
+      clearFailure("attach");
+    }
+    if (
       started &&
       selectedId &&
       !next.includes(selectedId) &&
@@ -951,7 +961,8 @@ export function createWorkspaceSessionController(
         selected || pending
           ? reserveSelectionIntent(selected ? null : (attachment?.id ?? null))
           : operation;
-      if (!attachedIds().includes(id)) return;
+      // A selected tab can still be waiting for a reattach retry.
+      if (!selected && !before.includes(id)) return;
       setActionError(null);
       if (selected) removingSessionId = id;
       try {

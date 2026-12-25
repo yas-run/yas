@@ -233,6 +233,8 @@ change the error and retry action shown for its edits. Layout saves, device
 reattachment and changes to individual remotes have independent retries.
 The browser shows the most recent failure first. Toggling a remote again
 supersedes its previous retry as soon as the new change is queued.
+If reattaching the current workspace fails, the browser keeps it open
+for retry. An explicit detach or a switch to another workspace still wins.
 Parked placements merge by resource reference, so restoring one window
 keeps the saved frame of a window parked by a peer.
 
