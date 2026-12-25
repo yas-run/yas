@@ -691,9 +691,6 @@ export function LayoutContainer(props: {
     }
 
     if (Object.keys(resolved).length > 0) {
-      for (const id of Object.keys(resolved)) {
-        awaitingCatalogue.delete(pendingRefs[id]);
-      }
       setLayoutState((prev) => ({
         assignments: mergeUniquePaneAssignments(
           prev.assignments,
@@ -818,9 +815,9 @@ export function LayoutContainer(props: {
 
   createTrackedEffect(() => {
     if (!connected()) return;
-    // Skip reconciliation while the initial backend-session restore is still
-    // waiting on a present remote's first catalogue.
-    if (resolvingRefs()) return;
+    // Once mounted, the per-connection readiness check protects pending
+    // panes. A slow remote must not hide a close on another connection.
+    if (resolvingRefs() && !initialPlacementPassComplete()) return;
     const p = panes();
     const live = liveSessionIds();
     const known = knownSessionIds();
@@ -1174,7 +1171,7 @@ export function LayoutContainer(props: {
   createTrackedEffect(() => {
     pendingTerminalRevision();
     pendingRefsRevision();
-    if (resolvingRefs() || !initialPlacementPassComplete()) return;
+    if (!initialPlacementPassComplete()) return;
     const previous = layoutState();
     const snapshots = workspaceState().connections;
     // Reserve only the affected leaves. One late catalogue must not leave
@@ -1182,7 +1179,13 @@ export function LayoutContainer(props: {
     const retained = new Set(pendingTerminalLeaves.keys());
     for (const { id, leaf } of panes()) {
       const ref = pendingRefs[id];
-      if (!ref || previous.assignments[id] != null) continue;
+      if (!ref) continue;
+      // The resolver can have queued the live assignment in this turn.
+      // Keep the reservation until it is visible in the same snapshot.
+      if (previous.assignments[id] != null) {
+        awaitingCatalogue.delete(ref);
+        continue;
+      }
       const parsed = parseWorkspaceRef(ref);
       // The layout can trail both creation and close. A surface can even
       // come and go between renders without ever getting a live alias.

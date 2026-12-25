@@ -244,8 +244,10 @@ layout after detach.
 
 A terminal, surface or editor tab can reach the workspace watch before its
 own catalogue or registry. The receiving browser reserves that pane while
-allowing other panes to open and close. Arrow keys and Tab shortcuts can
-move focus out of a reserved pane and skip other unresolved panes.
+allowing other panes to open and close. Once the layout is mounted, a slow
+remote cannot delay removal of a closed terminal or window on a ready
+connection. Arrow keys and Tab shortcuts can move focus out of a reserved
+pane and skip other unresolved panes.
 A center drop on a reserved pane groups the new view with the pending one.
 A missing tab keeps its pane until the registry entry arrives or the pane is
 reassigned or removed. A pending lookup follows the tab as it moves.

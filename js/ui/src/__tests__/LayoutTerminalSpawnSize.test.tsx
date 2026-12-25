@@ -212,8 +212,8 @@ function mountLayout(
       setSurfaces((keys) => keys.filter((key) => key !== `dev:${id}`));
       flush();
     },
-    arrive(id: bigint) {
-      setSurfaces((keys) => [...keys, `dev:${id}`]);
+    arrive(id: bigint, connection = "dev") {
+      setSurfaces((keys) => [...keys, `${connection}:${id}`]);
       flush();
     },
     restore(refs: Record<string, string>, next?: WorkspaceLayout) {
@@ -1483,5 +1483,52 @@ it.each([0, 2])(
     document.dispatchEvent(new PointerEvent("pointerup", { pointerId: 7 }));
     expect(layer.setPointerCapture).toHaveBeenCalledWith(7);
     expect(clicked.hasAttribute("data-yas-pane-focused")).toBe(true);
+  },
+);
+
+it.each(["terminal", "surface"])(
+  "releases a closed %s while a peer's other pane waits for its remote",
+  async (kind) => {
+    const setState = addWatchedTerminal();
+    const mounted = mountLayout(false);
+    await Promise.resolve();
+    mounted.arrive(2n);
+    const pending = surfaceWorkspaceRef("remote", 7n);
+    const live =
+      kind === "terminal"
+        ? terminalWorkspaceRef("dev", 2n)
+        : surfaceWorkspaceRef("dev", 2n);
+    const remote = {
+      id: "remote",
+      status: "connecting",
+      ready: false,
+      bootGeneration: 1n,
+    };
+    snapshot.connections.push(remote);
+    try {
+      mounted.restore({ "0": pending, "1": live }, commandBeside("top"));
+      expect(mounted.resolved()).toBe(false);
+      expect(mounted.assignments()["1"]).toBe(
+        kind === "terminal" ? "new" : surfaceAssignment("dev", 2n),
+      );
+      if (kind === "terminal") setState("closed");
+      else mounted.close(2n);
+      flush();
+
+      expect(mounted.assignments()).toEqual({ "0": null });
+      expect(mounted.refs()).toEqual({ "0": pending });
+      expect(mounted.create).not.toHaveBeenCalled();
+      expect(mounted.resolved()).toBe(false);
+
+      remote.ready = true;
+      remote.status = "connected";
+      mounted.arrive(7n, "remote");
+      expect(mounted.assignments()).toEqual({
+        "0": surfaceAssignment("remote", 7n),
+      });
+      expect(mounted.resolved()).toBe(true);
+    } finally {
+      snapshot.connections.pop();
+    }
   },
 );
