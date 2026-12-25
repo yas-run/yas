@@ -322,7 +322,8 @@ workspace flushes that edit immediately. This also covers edits made while
 a pane waits for its resource or a terminal launch. The browser leaves out
 panes reserved for launches and keeps the references of unresolved panes.
 If the stored result of a save differs from the layout the browser predicted,
-the browser shows the stored result. Initial hydration and terminal
+the browser checks the latest attached layout. A delayed save response
+cannot undo a newer change from the watch. Initial hydration and terminal
 creation hold back incomplete layouts until their pane
 assignments are ready. Tiled and floating command panes reserve their
 destinations while launching, even when a hidden pane needs fallback

@@ -5511,6 +5511,7 @@ function WorkspaceScreen(props: {
   const sessionBinding = props.workspaceSession;
   const patchTarget: WorkspaceSessionPatchTarget | null = sessionBinding
     ? {
+        current: () => sessionBinding.current().workspace,
         patch: (patch, base) =>
           sessionBinding.patch(patch, base, flushPendingWorkspacePatch),
       }

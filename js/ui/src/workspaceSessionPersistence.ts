@@ -403,6 +403,8 @@ export function workspaceSessionPatch(
 }
 
 export interface WorkspaceSessionPatchTarget {
+  /** A watch can advance the attachment while a save reply is in transit. */
+  current?(): WorkspaceSessionWorkspace;
   patch(
     patch: WorkspaceSessionPatch,
     base?: WorkspaceSessionPatchBase,
@@ -680,14 +682,14 @@ export class WorkspaceSessionPatchSequencer {
         if (this.disposed || generation !== this.generation) return;
         this.committed = pending.expected;
         this.inFlight = null;
-        // Reapplying an edit to a layout that already includes it can undo
-        // a peer's change. The store's result decides what was saved.
-        if (
-          stored &&
-          !this.finishing &&
-          Object.keys(layoutPatch(pending.expected, stored)).length
-        )
-          this.onStored?.(stored, committed);
+        // After the watch acknowledges the edit, later watch changes win.
+        // Otherwise reconcile our prediction with the latest attachment.
+        // Another update may already have overtaken the reply.
+        if (stored && pending.intent && !this.finishing) {
+          const latest = target.current?.() ?? stored;
+          if (Object.keys(layoutPatch(pending.expected, latest)).length)
+            this.onStored?.(latest, committed);
+        }
         placements?.settle();
         this.drain();
       },

@@ -37,9 +37,35 @@ function deferred() {
 }
 
 describe("workspace semantic persistence", () => {
-  it.each([0.5, 1.5])(
-    "shows the stored result when a peer balances a split during a divider drag (%s)",
-    async (first) => {
+  it("keeps a watch received after the save echo but before the reply settles", async () => {
+    const saved = { ...state(), assignments: { "0": "b" } };
+    const peer = { ...state(), assignments: { "0": "c" } };
+    let ui: WorkspaceSessionWorkspace = saved;
+    const receive = (stored: WorkspaceSessionWorkspace) => {
+      ui = sequencer.receiveLayout(stored, ui) ?? ui;
+    };
+    const sequencer = new WorkspaceSessionPatchSequencer(undefined, receive);
+    const target = {
+      patch: vi.fn(async () => {
+        receive(saved);
+        queueMicrotask(() => receive(peer));
+        return saved;
+      }),
+    };
+    sequencer.reset(target, { ...state(), assignments: { "0": "a" } });
+    await sequencer.submit(target, ui);
+    expect(ui.assignments).toEqual(peer.assignments);
+    await sequencer.submit(target, ui);
+    expect(target.patch).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { first: 0.5, later: false },
+    { first: 1.5, later: false },
+    { first: 0.5, later: true },
+  ])(
+    "shows the latest split after a peer balances it during a drag (first $first, later edit $later)",
+    async ({ first, later }) => {
       const split = (weights: number[]): WorkspaceSessionWorkspace => ({
         ...state(),
         layout: {
@@ -63,18 +89,26 @@ describe("workspace semantic persistence", () => {
       };
       const sequencer = new WorkspaceSessionPatchSequencer(undefined, receive);
       const target: WorkspaceSessionPatchTarget = {
+        current: () => server,
         patch: async (patch, base) => {
           server = {
             ...server,
             ...rebaseWorkspacePatch(base!, patch.workspace!, server),
           } as WorkspaceSessionWorkspace;
           receive(server);
+          if (later)
+            queueMicrotask(() => {
+              server = split([1, 0.625, 1.375]);
+              receive(server);
+            });
           return server;
         },
       };
       sequencer.reset(target, initial);
       await sequencer.submit(target, ui);
-      expect(server.layout).toEqual(split([1, 0.75, 1.25]).layout);
+      expect(server.layout).toEqual(
+        split(later ? [1, 0.625, 1.375] : [1, 0.75, 1.25]).layout,
+      );
       expect(ui.layout).toEqual(server.layout);
     },
   );
