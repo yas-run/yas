@@ -197,8 +197,33 @@ export function createWorkspaceSessionController(
       .map((id) => byId.get(id))
       .filter((session): session is StoredWorkspaceSession => !!session);
   });
+  // Layout saves, device reattachment and each remote have independent
+  // retries. Show the latest failure first and retire only superseded work.
+  interface FailedAction {
+    key: string;
+    error: string;
+    retry: () => Promise<void>;
+  }
+  const [failedActions, setFailedActions] = createSignal<FailedAction[]>([]);
+  const clearFailure = (key: string) =>
+    setFailedActions((actions) =>
+      actions.length ? actions.filter((action) => action.key !== key) : actions,
+    );
+  const rememberFailure = (
+    key: string,
+    cause: unknown,
+    retry: () => Promise<void>,
+  ) =>
+    setFailedActions((actions) => [
+      { key, error: message(cause), retry },
+      ...actions.filter((action) => action.key !== key),
+    ]);
   const error = createMemo(
-    () => actionError() ?? sessionStoreError() ?? deviceStoreError(),
+    () =>
+      actionError() ??
+      failedActions()[0]?.error ??
+      sessionStoreError() ??
+      deviceStoreError(),
   );
 
   let attachment: WorkspaceSessionAttachmentLike | null = null;
@@ -214,7 +239,6 @@ export function createWorkspaceSessionController(
   let navigationTarget:
     | { readonly id: string | null; readonly ticket: number }
     | undefined;
-  let failedAction: (() => Promise<void>) | null = null;
   let localDeviceMutations = 0;
   let deviceMutationTail: Promise<void> = Promise.resolve();
   let deviceReconcileTimer: ReturnType<typeof setTimeout> | undefined;
@@ -390,8 +414,8 @@ export function createWorkspaceSessionController(
       setCurrent(null);
       setBinding(null);
       setRestoring(false);
+      setFailedActions([]);
     }
-    failedAction = null;
   };
 
   const syncAttachment = (expected: WorkspaceSessionAttachmentLike) => {
@@ -445,18 +469,18 @@ export function createWorkspaceSessionController(
   // same ID. Only the binding that owns Retry can replace or clear it.
   const runRetriableMutation = async (
     owner: WorkspaceSessionAttachmentLike,
+    key: string,
     mutate: () => Promise<StoredWorkspaceSession>,
     retry: () => Promise<void>,
   ) => {
-    if (owner === attachment) setActionError(null);
+    if (owner === attachment) {
+      setActionError(null);
+      clearFailure(key);
+    }
     try {
       await runMutation(mutate);
-      if (owner === attachment) failedAction = null;
     } catch (cause) {
-      if (owner === attachment) {
-        setActionError(message(cause));
-        failedAction = retry;
-      }
+      if (owner === attachment) rememberFailure(key, cause, retry);
       throw cause;
     }
   };
@@ -469,6 +493,7 @@ export function createWorkspaceSessionController(
   ): Promise<void> =>
     runRetriableMutation(
       owner,
+      "patch",
       () => options.store.update(owner.id, value, base),
       // The live queue may undo or rebase a failed edit before Retry.
       retry ?? (() => patchSession(owner, value, base)),
@@ -487,6 +512,7 @@ export function createWorkspaceSessionController(
       .then(() =>
         runRetriableMutation(
           owner,
+          `remote:${name}`,
           () => options.store.setRemoteActive(id, name, active),
           () => enqueueRemoteActiveFor(owner, name, active),
         ),
@@ -523,15 +549,16 @@ export function createWorkspaceSessionController(
       try {
         await withLocalDeviceMutation(() => options.deviceStore.attach(id));
         if (disposed || ticket !== operation) return;
-        failedAction = null;
+        clearFailure("attach");
         writeWorkspaceSessionUrl(id, mode);
         setManagerOpen(false);
         return;
       } catch (cause) {
         if (disposed || ticket !== operation) return;
         latestSelectionIntentId = attachment.id;
-        setActionError(message(cause));
-        failedAction = () => selectSession(id, "replace", true);
+        rememberFailure("attach", cause, () =>
+          selectSession(id, "replace", true),
+        );
         schedulePostMutationReconcile();
         throw cause;
       }
@@ -602,7 +629,7 @@ export function createWorkspaceSessionController(
           if (attachment === owner) setRestoring(false);
         },
       });
-      failedAction = null;
+      setFailedActions([]);
       writeWorkspaceSessionUrl(value.id, mode);
       setManagerOpen(false);
     } catch (cause) {
@@ -825,11 +852,25 @@ export function createWorkspaceSessionController(
   const start = () => startBootstrap(true);
 
   const retry = async () => {
-    const action = failedAction;
+    if (disposed) return;
+    const action = actionError() ? undefined : failedActions()[0];
     setActionError(null);
     if (action) {
-      failedAction = null;
-      await action();
+      // A live retry can fail before sending a mutation, or finish after
+      // another edit or workspace switch has replaced this action.
+      try {
+        await action.retry();
+        setFailedActions((actions) =>
+          actions.filter((item) => item !== action),
+        );
+      } catch (cause) {
+        setFailedActions((actions) =>
+          actions.map((item) =>
+            item === action ? { ...item, error: message(cause) } : item,
+          ),
+        );
+        throw cause;
+      }
       return;
     }
     if (!started) {

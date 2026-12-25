@@ -229,7 +229,9 @@ includes only the original edits and any later local changes. A manual retry
 samples the current layout so an undo or a peer's subsequent placement can
 cancel the failed edit. After a workspace switch, outstanding saves still
 finish against their original workspace. Only the active attachment can
-change the error and retry action shown for its edits.
+change the error and retry action shown for its edits. Layout saves, device
+reattachment and changes to individual remotes have independent retries.
+The browser shows the most recent failure first.
 Parked placements merge by resource reference, so restoring one window
 keeps the saved frame of a window parked by a peer.
 

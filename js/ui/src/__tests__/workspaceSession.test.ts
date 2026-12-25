@@ -503,6 +503,82 @@ describe("workspace controller", () => {
     dispose();
   });
 
+  it.each(["remote", "rename", "reselect"])(
+    "keeps the failed layout retry after an unrelated %s succeeds",
+    async (operation) => {
+      const store = new FakeStore([record(A, "One", 20)]);
+      const { controller, dispose } = setup(store, `#session=${A}`);
+      await controller.start();
+      const retry = vi.fn(async () => {});
+      store.updateFailure = new Error("layout unavailable");
+      await expect(
+        controller
+          .binding()!
+          .patch({ workspace: { assignments: {} } }, undefined, retry),
+      ).rejects.toThrow("layout unavailable");
+
+      if (operation === "remote") await controller.setRemoteActive("lab", true);
+      else if (operation === "rename") await controller.rename(A, "Renamed");
+      else await controller.select(A);
+      expect(controller.error()).toBe("layout unavailable");
+      await controller.retry();
+      expect(retry).toHaveBeenCalledOnce();
+      expect(controller.error()).toBeNull();
+      controller.dispose();
+      dispose();
+    },
+  );
+
+  it("keeps independent remote and layout retries when a live retry fails", async () => {
+    const store = new FakeStore([record(A, "One", 20)]);
+    const { controller, dispose } = setup(store, `#session=${A}`);
+    await controller.start();
+    store.updateFailure = new Error("remote unavailable");
+    await expect(controller.setRemoteActive("lab", true)).rejects.toThrow(
+      "remote unavailable",
+    );
+    const retry = vi
+      .fn(async () => {})
+      .mockRejectedValueOnce(new Error("still offline"));
+    store.updateFailure = new Error("layout unavailable");
+    await expect(
+      controller
+        .binding()!
+        .patch({ workspace: { assignments: {} } }, undefined, retry),
+    ).rejects.toThrow("layout unavailable");
+    expect(controller.error()).toBe("layout unavailable");
+    await expect(controller.retry()).rejects.toThrow("still offline");
+    expect(controller.error()).toBe("still offline");
+    await controller.retry();
+    expect(retry).toHaveBeenCalledTimes(2);
+    expect(controller.error()).toBe("remote unavailable");
+    await controller.retry();
+    expect(controller.current()?.activeRemotes).toEqual(["lab"]);
+    expect(controller.error()).toBeNull();
+    controller.dispose();
+    dispose();
+  });
+
+  it("clears a save failure that arrives during a successful switch", async () => {
+    const store = new FakeStore([record(A, "One", 20), record(B, "Two", 10)]);
+    const { controller, deviceStore, dispose } = setup(store, `#session=${A}`);
+    await controller.start();
+    const delayed = deferred();
+    deviceStore.attachDelays.set(B, [delayed.promise]);
+    const switching = controller.select(B);
+    await vi.waitFor(() => expect(deviceStore.attached).toContain(B));
+    store.updateFailure = new Error("old save failed");
+    await expect(controller.binding()!.patch({ name: "Old" })).rejects.toThrow(
+      "old save failed",
+    );
+    delayed.resolve();
+    await switching;
+    expect(controller.current()?.id).toBe(B);
+    expect(controller.error()).toBeNull();
+    controller.dispose();
+    dispose();
+  });
+
   it.each(["saved", "deleted", "reattached", "cleanup", "remote"])(
     "keeps the active retry when an old attachment drains (%s)",
     async (outcome) => {
