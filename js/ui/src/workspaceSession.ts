@@ -772,41 +772,39 @@ export function createWorkspaceSessionController(
     const claim = await withLocalDeviceMutation(() =>
       options.deviceStore.claimInitialSession(candidate.id),
     );
+    initialWorkspaceCandidate = null;
+    // A second navigation can reuse the candidate while its first claim is
+    // pending. The second claim loses the CAS to our own attached workspace.
+    const orphan =
+      !claim.claimed && !claim.device.attachedSessionIds.includes(candidate.id);
     if (disposed || reservedTicket !== operation) {
-      initialWorkspaceCandidate = null;
-      if (!claim.claimed)
-        void options.store.delete(candidate.id).catch(() => {});
-      return;
-    }
-    if (claim.claimed) {
-      initialWorkspaceCandidate = null;
-      await selectSession(candidate.id, mode, false, reservedTicket);
+      if (orphan) void options.store.delete(candidate.id).catch(() => {});
       return;
     }
 
-    // Another tab won, or an intentionally-empty device record appeared.
-    // The losing candidate is not attached anywhere and can be removed.
-    initialWorkspaceCandidate = null;
     let cleanupError: string | null = null;
-    try {
-      await options.store.delete(candidate.id);
-      syncStore();
-    } catch (cause) {
-      // Cleanup is best-effort: a transient delete failure must not strand
-      // this tab instead of selecting the candidate another tab claimed.
-      cleanupError = tp("sessions.cleanupUnusedFailed", {
-        error: message(cause),
-      });
+    if (orphan) {
+      try {
+        await options.store.delete(candidate.id);
+        syncStore();
+      } catch (cause) {
+        // Cleanup is best-effort: a transient delete failure must not strand
+        // this tab instead of selecting the candidate another tab claimed.
+        cleanupError = tp("sessions.cleanupUnusedFailed", {
+          error: message(cause),
+        });
+      }
+      if (disposed || reservedTicket !== operation) return;
     }
     const claimedTarget = claim.device.attachedSessionIds[0];
     if (claimedTarget) {
       await selectSession(claimedTarget, mode, false, reservedTicket);
-      if (cleanupError) setActionError(cleanupError);
     } else {
       clearSelected(false);
       writeWorkspaceSessionUrl(null, mode);
-      if (cleanupError) setActionError(cleanupError);
     }
+    if (cleanupError && reservedTicket === operation)
+      setActionError(cleanupError);
   };
 
   const bootstrap = async (showLoading: boolean) => {

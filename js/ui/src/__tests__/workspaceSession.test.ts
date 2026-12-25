@@ -922,6 +922,54 @@ describe("workspace controller", () => {
     dispose();
   });
 
+  it("preserves the winning workspace if navigation repeats a pending initial claim", async () => {
+    const store = new FakeStore();
+    const { controller, deviceStore, dispose } = setup(store, "");
+    const entered = deferred();
+    const delay = deferred();
+    const claim = deviceStore.claimInitialSession.bind(deviceStore);
+    vi.spyOn(deviceStore, "claimInitialSession").mockImplementationOnce(
+      async (id) => {
+        entered.resolve();
+        await delay.promise;
+        return claim(id);
+      },
+    );
+    const starting = controller.start();
+    await entered.promise;
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    delay.resolve();
+    await starting;
+    await vi.waitFor(() => expect(controller.current()?.id).toBe(C));
+    expect(store.sessions.map((session) => session.id)).toEqual([C]);
+    expect(controller.attachedSessionIds()).toEqual([C]);
+    controller.dispose();
+    dispose();
+  });
+
+  it("keeps a later selection when orphan cleanup finishes after an empty initial claim", async () => {
+    const store = new FakeStore([record(B, "Saved", 20)]);
+    const { controller, deviceStore, dispose } = setup(store, "");
+    deviceStore.claimOverride = () => ({ device: device([]), claimed: false });
+    const entered = deferred();
+    const delay = deferred();
+    const remove = store.delete.bind(store);
+    vi.spyOn(store, "delete").mockImplementationOnce(async (id) => {
+      entered.resolve();
+      await delay.promise;
+      await remove(id);
+    });
+    const starting = controller.start();
+    await entered.promise;
+    await controller.select(B);
+    delay.resolve();
+    await starting;
+    expect(controller.current()?.id).toBe(B);
+    expect(localStorage.getItem(WORKSPACE_SESSION_STORAGE_KEY)).toBe(B);
+    controller.dispose();
+    dispose();
+  });
+
   it("does not create a workspace for an intentionally empty device", async () => {
     const store = new FakeStore([record(A, "Saved", 20)]);
     const { controller, dispose } = setup(

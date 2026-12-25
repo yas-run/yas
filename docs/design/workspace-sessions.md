@@ -379,7 +379,9 @@ opening an unbound workspace; unmanaged embeds still open immediately.
 
 An absent device record means this installation has never initialized. First
 bootstrap creates a candidate Default session and claims it with an
-absent-key CAS; simultaneous tabs have one winner, and losers select the winner
-and remove their unique orphan. An existing empty device record is intentional
+absent-key CAS. Simultaneous tabs select the winner. Repeated navigation
+can reuse the same candidate, so a failed claim only removes a candidate
+that is absent from the winning device record.
+An existing empty device record is intentional
 and reopens the session manager without creating another Default. New sessions
 start with no active remotes; home is implicit.
