@@ -2156,15 +2156,25 @@ function WorkspaceScreen(props: {
   interface TabRegistration {
     bootGeneration: bigint | null;
     seen: boolean;
-    // Undefined until the put settles, null for hosts without a revision.
-    putRevision?: bigint | null;
+    registering: boolean;
+    revision?: bigint;
     missingAt?: bigint;
   }
   const registrations = new WeakMap<LocalTab, TabRegistration>();
+  function confirmRegistration(
+    registration: TabRegistration,
+    revision?: bigint,
+  ) {
+    if (
+      revision != null &&
+      (registration.revision == null || revision > registration.revision)
+    )
+      registration.revision = revision;
+  }
   function keepMissingTab(registration: TabRegistration) {
-    const { missingAt, putRevision, seen } = registration;
-    if (missingAt == null || putRevision === null) return !seen;
-    return putRevision === undefined || missingAt < putRevision;
+    const { missingAt, revision, seen, registering } = registration;
+    if (missingAt == null) return !seen;
+    return registering || (revision == null ? !seen : missingAt < revision);
   }
   const [localTabs, setLocalTabs] = createSignal<LocalTab[]>([]);
   const closingTabs = createTabCloseTracker();
@@ -2204,27 +2214,35 @@ function WorkspaceScreen(props: {
     );
     // A point read can finish after a peer already closed the tab.
     if (registered && known === false) return false;
-    // Publishing the live pane after a GET must not replace its revision
-    // with an unversioned fallback while the registry is still catching up.
-    if (
-      registered &&
-      readRevision == null &&
-      untrack(localTabs).some((entry) => entry.assignment === assignment)
-    )
-      return true;
+    // A restore can read the previous registration while a local PUT is
+    // still uploading. Keep its entry and the newest revision from either
+    // reply, including when the pane is parked again before the watch recovers.
+    if (registered) {
+      const existing = untrack(localTabs).find(
+        (entry) => entry.assignment === assignment,
+      );
+      const registration = existing && registrations.get(existing);
+      if (registration?.bootGeneration === bootGeneration) {
+        registration.seen = true;
+        confirmRegistration(registration, readRevision);
+        return true;
+      }
+    }
     closingTabs.reopen(assignment);
     const entry: LocalTab = { assignment, connectionId: tab.connectionId, key };
     const registration: TabRegistration = {
       bootGeneration,
       seen: registered || known === true,
-      putRevision: registered ? (readRevision ?? null) : undefined,
+      registering: !registered,
+      revision: readRevision,
     };
     registrations.set(entry, registration);
     if (!registered) {
       void registerTab(workspace, assignment).then((revision) => {
         // A recovery snapshot can skip both this put and a peer's delete.
         // Match only the original open if the snapshot beats the reply.
-        registration.putRevision = revision ?? null;
+        registration.registering = false;
+        confirmRegistration(registration, revision);
         if (registration.missingAt != null && !keepMissingTab(registration))
           setLocalTabs((prev) => prev.filter((tab) => tab !== entry));
       });

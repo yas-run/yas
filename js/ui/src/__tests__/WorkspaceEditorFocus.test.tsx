@@ -1441,6 +1441,80 @@ it.each([
   },
 );
 
+it.each([
+  { put: 4n, read: 1n },
+  { put: 2n, read: 4n },
+])(
+  "keeps a parked web preview across a concurrent PUT at $put and restore at $read",
+  async ({ put, read }) => {
+    const watch = vi.spyOn(state.workspace, "watchKv");
+    const bare = "web:localhost:8080";
+    const ref = tabWorkspaceRef("dev", tabId(bare));
+    const tabKey = `tabs/${tabId(bare)}`;
+    let finishPut!: () => void;
+    vi.spyOn(state.workspace, "kvPut").mockImplementation(
+      async (_host, key, _value, options) => {
+        if (key === tabKey) {
+          await new Promise<void>((resolve) => (finishPut = resolve));
+          options?.onCommitted?.(put);
+        }
+        return { mtimeNs: 1n };
+      },
+    );
+    const { current, publish } = await mountWatchedPane(
+      terminalWorkspaceRef("dev", 1n),
+    );
+    const tabs = watch.mock.calls.find(([, prefix]) => prefix === "tabs/")![2]!;
+    tabs.onUpdate!({
+      snapshotDone: true,
+      revision: 1n,
+      live: tabSnapshot(bare),
+    });
+    flush();
+    const original = document.querySelector("iframe");
+    expect(original).toBeTruthy();
+    dropBesideFirstPane("web:dev:localhost:8080", "left");
+    await vi.advanceTimersByTimeAsync(50);
+    key("b", true);
+    key("q");
+    await vi.advanceTimersByTimeAsync(50);
+    expect(finishPut).toBeTruthy();
+    expect(document.querySelector("iframe")).toBe(original);
+    tabs.onUpdate!({ snapshotDone: false, live: new Map() });
+    const fetchTab = vi
+      .spyOn(state.workspace, "kvFetch")
+      .mockImplementation(async (_, key) =>
+        key === tabKey
+          ? {
+              value: new TextEncoder().encode(bare),
+              modificationRevision: read,
+            }
+          : null,
+      );
+    const parked = current();
+    publish({
+      ...parked,
+      workspace: { ...parked.workspace, ...editorSplit(ref) },
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(fetchTab).toHaveBeenCalledWith("dev", tabKey);
+    expect(
+      document.querySelector('[data-yas-web-pane-host="pane:1"]'),
+    ).toBeTruthy();
+    publish(parked);
+    finishPut();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelector("iframe")).toBe(original);
+    // The watch can lag behind both replies, then skip the newer registration.
+    tabs.onUpdate!({ snapshotDone: true, revision: 3n, live: new Map() });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelector("iframe")).toBe(original);
+    tabs.onUpdate!({ snapshotDone: true, revision: 5n, live: new Map() });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelector("iframe")).toBeNull();
+  },
+);
+
 function delayTabDelete() {
   let finishDelete!: () => void;
   vi.spyOn(state.workspace, "kvDelete").mockImplementation(

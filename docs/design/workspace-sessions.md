@@ -279,6 +279,7 @@ layout or registration cannot bring back the closed tab. A peer can reopen the
 tab even if a watch reset hides the intervening delete and both
 registrations have the same timestamp. The dock compares the watch revision
 with the registration revision from a local open or a successful lookup.
+If these overlap, it keeps the newer revision regardless of reply order.
 An older snapshot or delayed delete cannot hide a restored preview. A newer
 snapshot removes a closed preview even when the watch missed both its
 registration and deletion. Only revisions from the same server boot can
