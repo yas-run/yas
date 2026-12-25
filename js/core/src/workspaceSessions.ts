@@ -600,6 +600,25 @@ function rebaseWeights(
   return weights;
 }
 
+/** A font change must not restore a command removed by a peer. */
+function rebaseLeafSettings(
+  base: LayoutLeaf,
+  preferred: LayoutLeaf,
+  other: LayoutLeaf,
+): LayoutLeaf {
+  if (sameLayoutTree(base, preferred)) return other;
+  const command =
+    base.command === preferred.command ? other.command : preferred.command;
+  const fontSize =
+    base.fontSize === preferred.fontSize ? other.fontSize : preferred.fontSize;
+  if (command === preferred.command && fontSize === preferred.fontSize)
+    return preferred;
+  const leaf: LayoutLeaf = { type: "leaf" };
+  if (command !== undefined) leaf.command = command;
+  if (fontSize !== undefined) leaf.fontSize = fontSize;
+  return leaf;
+}
+
 /** Resize only the original split or frame. A peer can change a container's
  * direction or switch a pane to floating without changing any pane paths. */
 function rebaseLayoutNode(
@@ -615,7 +634,7 @@ function rebaseLayoutNode(
 ): LayoutNode {
   if (base === local && owners?.local === owners?.base) return remote;
   if (base.type === "leaf" && local.type === "leaf" && remote.type === "leaf")
-    return sameLayoutTree(base, local) ? remote : local;
+    return rebaseLeafSettings(base, local, remote);
   if (base.type === "leaf" || local.type === "leaf" || remote.type === "leaf") {
     // A single pane is "0" both bare and wrapped in a floating frame.
     // Merge its settings separately from adding or removing that frame.
@@ -628,7 +647,7 @@ function rebaseLayoutNode(
     const theirs = pane(remote);
     if (!ours) return local;
     if (!before || !theirs) return remote;
-    const node = sameLayoutTree(before, ours) ? theirs : ours;
+    const node = rebaseLayoutNode(before, ours, theirs);
     const frame = local.type === "split" ? local : remote;
     if (base.type === "split" || frame.type === "leaf") return node;
     return { ...frame, children: [{ ...frame.children[0], node }] };
@@ -836,8 +855,8 @@ function rebasePaneSettings(
       const before = original?.get(ref);
       const alternate = (oursWon ? remoteLeaves : localLeaves).get(ref);
       const settings =
-        before && alternate && sameLayoutTree(winner, before)
-          ? alternate
+        before && alternate
+          ? rebaseLeafSettings(before, winner, alternate)
           : winner;
       return sameLayoutTree(node, settings) ? node : settings;
     }

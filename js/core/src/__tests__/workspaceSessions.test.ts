@@ -1912,6 +1912,35 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
+  it.each([false, true])(
+    "keeps a peer's command removal when changing a terminal font (swapped: %s)",
+    async (swapped) => {
+      const store = new WorkspaceSessionStore(new FakeKvBackend().client());
+      await store.start();
+      const scene = (swap: boolean, fontSize: number, command?: string) => {
+        const layout = split("horizontal");
+        layout.root.children[swap ? 1 : 0].node = {
+          type: "leaf",
+          fontSize,
+          ...(command && { command }),
+        };
+        return {
+          layout,
+          assignments: swap ? { "0": "b", "1": "a" } : { "0": "a", "1": "b" },
+        };
+      };
+      const initial = { ...workspace(), ...scene(false, 14, "top") };
+      const created = await store.create({ id: id(1), workspace: initial });
+      await store.update(created.id, { workspace: scene(false, 14) });
+      const updated = await store.update(
+        created.id,
+        { workspace: scene(swapped, 18, "top") },
+        initial,
+      );
+      expect(updated.workspace.layout).toEqual(scene(swapped, 18).layout);
+    },
+  );
+
   it("merges independent frame drags when both clients tile the same window", async () => {
     const backend = new FakeKvBackend();
     const store = new WorkspaceSessionStore(backend.client());
