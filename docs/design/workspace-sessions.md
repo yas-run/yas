@@ -126,7 +126,9 @@ restored the exact contents of the last good record.
 
 During reconnect or a watch reset, queued operations wait for the complete
 snapshot. They resume in order on the current connection, so a queued create
-chooses its name from the recovered catalogue.
+chooses its name from the recovered catalogue. Invalidating the connection
+discards late reads from that connection and clears the watch revision
+before notifying subscribers.
 Closing the store stops queued writes and prevents new requests after a
 pending read. A write already sent can still commit on the server.
 If the watch resets while the store fetches a large record, the store keeps

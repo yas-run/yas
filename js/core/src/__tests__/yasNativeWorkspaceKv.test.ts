@@ -187,6 +187,75 @@ describe("YasNativeWorkspaceKv", () => {
     expect(watched.mirror.revision).toBeUndefined();
   });
 
+  it("discards a point read that finishes after invalidation", async () => {
+    const session = connection();
+    const get = vi
+      .fn(async () => ({
+        bytes: encoder.encode("new"),
+        contentHash: hash(2),
+        modificationRevision: 1n,
+      }))
+      .mockImplementationOnce(async () => {
+        // The GET reply has arrived, but value verification still yields.
+        // An old revision must not be compared to the new server's watch.
+        const [[invalidate]] = vi.mocked(session.onInvalidation).mock.calls;
+        invalidate({ error: new Error("disconnected") });
+        return {
+          bytes: encoder.encode("old"),
+          contentHash: hash(1),
+          modificationRevision: 55n,
+        };
+      });
+    const kv = new YasNativeWorkspaceKv(session, {
+      client: {
+        open: async () =>
+          ({ get, close: async () => {} }) as unknown as YasKvNamespace,
+      },
+    });
+
+    await expect(kv.kvFetch("tabs/1")).rejects.toThrow(/GET was pending/);
+    const recovered = await kv.kvFetch("tabs/1");
+    expect(new TextDecoder().decode(recovered?.value)).toBe("new");
+    expect(recovered?.modificationRevision).toBe(1n);
+    kv.dispose();
+  });
+
+  it("invalidates the mirror once when a store disposes its adapter on watch failure", async () => {
+    const session = connection();
+    const close = vi.fn(async () => undefined);
+    const namespace = {
+      handle: 1n,
+      close,
+      watch: async (deliver: (update: YasKvStateUpdate) => void) => {
+        deliver({
+          phase: YAS_STATE_SNAPSHOT_BEGIN,
+          fromRevision: 0n,
+          toRevision: 0n,
+          changes: [],
+        });
+        deliver({
+          phase: YAS_STATE_SNAPSHOT_END,
+          fromRevision: 0n,
+          toRevision: 8n,
+          changes: [],
+        });
+      },
+    } as unknown as YasKvNamespace;
+    const kv = new YasNativeWorkspaceKv(session, {
+      client: { open: async () => namespace },
+    });
+    const onClosed = vi.fn(() => kv.dispose());
+    const watch = await kv.watchKv("ui/", { onClosed });
+    expect(watch.mirror.revision).toBe(8n);
+    const [[invalidate]] = vi.mocked(session.onInvalidation).mock.calls;
+    invalidate({ family: YAS_FAMILY_KV, error: new Error("reconfigured") });
+
+    expect(onClosed).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+    expect(watch.mirror.snapshotDone).toBe(false);
+    expect(watch.mirror.revision).toBeUndefined();
+  });
+
   it("resets one invalidated generation and becomes available again", async () => {
     let invalidate!: (event: { family?: number; error: Error }) => void;
     const reusableConnection = {

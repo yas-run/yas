@@ -135,8 +135,15 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
     value: Uint8Array;
     modificationRevision: bigint;
   } | null> {
+    const generation = this.generation;
     const namespace = await this.namespace();
     const result = await namespace.get(encodeKey(key, false));
+    // GET can finish verifying a value after the connection has reset.
+    // Its data and revision belong to the previous catalogue.
+    if (generation !== this.generation)
+      throw new YasProtocolError(
+        "native Workspace KV changed while GET was pending",
+      );
     return result
       ? {
           hash: copyWorkspaceSessionHash(result.contentHash),
@@ -273,6 +280,8 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
     if (watch.closed) return;
     watch.closed = true;
     watch.mirror.live.clear();
+    watch.mirror.snapshotDone = false;
+    watch.mirror.revision = undefined;
     watch.staging?.clear();
     watch.staging = null;
     this.watches.delete(watch);
@@ -286,19 +295,16 @@ export class YasNativeWorkspaceKv implements WorkspaceSessionOwnedKv {
   }
 
   private closeGeneration(error: Error): void {
-    for (const watch of [...this.watches]) {
-      watch.closed = true;
-      watch.mirror.live.clear();
-      watch.staging?.clear();
-      watch.staging = null;
-      invokeLifecycleCallback(() => watch.options.onClosed?.(error));
-      void watch.namespace.close().catch(() => undefined);
-    }
-    this.watches.clear();
+    // A store can synchronously dispose its adapter from onClosed.
+    // Retire the entire generation before notifying any listener.
+    const watches = [...this.watches];
     const namespace = this.namespacePromise;
     this.namespacePromise = null;
     if (namespace)
       void namespace.then((value) => value.close()).catch(() => {});
+    for (const watch of watches) this.closeWatch(watch);
+    for (const watch of watches)
+      invokeLifecycleCallback(() => watch.options.onClosed?.(error));
   }
 
   private assertOpen(): void {
