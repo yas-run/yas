@@ -238,7 +238,8 @@ export function createWorkspaceSessionController(
   let disposed = false;
   let listening = false;
   let navigationTarget:
-    { readonly id: string | null; readonly ticket: number } | undefined;
+    | { readonly id: string | null; readonly ticket: number }
+    | undefined;
   let localDeviceMutations = 0;
   let deviceMutationTail: Promise<void> = Promise.resolve();
   let deviceReconcileTimer: ReturnType<typeof setTimeout> | undefined;

@@ -385,7 +385,8 @@ export function Workspace(props: {
   onAuthError: () => void;
   relayRoutes?: () => readonly YasRelayRoute[];
   workspaceSession?:
-    WorkspaceSessionBinding | Accessor<WorkspaceSessionBinding | null>;
+    | WorkspaceSessionBinding
+    | Accessor<WorkspaceSessionBinding | null>;
   workspaceSessions?: WorkspaceSessionController;
   transportOwnership?: WorkspaceTransportOwnership;
 }) {
@@ -4142,14 +4143,17 @@ function WorkspaceScreen(props: {
 
   let focusBySessionFn: ((sessionId: SessionId) => void) | null = null;
   let moveSessionToPaneFn:
-    ((sessionId: SessionId, targetPaneId: string) => void) | null = null;
+    | ((sessionId: SessionId, targetPaneId: string) => void)
+    | null = null;
   let moveToPaneFn:
     | ((value: string, targetPaneId: string, fromPaneId?: string) => void)
     | null = null;
   let openTabInPaneFn:
-    ((value: string, sourcePaneId: string) => boolean) | null = null;
+    | ((value: string, sourcePaneId: string) => boolean)
+    | null = null;
   let openInContainerFn:
-    ((value: string, targetPaneId: string) => boolean) | null = null;
+    | ((value: string, targetPaneId: string) => boolean)
+    | null = null;
   let splitPaneFn:
     | ((
         value: string,
