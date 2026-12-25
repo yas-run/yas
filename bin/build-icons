@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if ! command -v rsvg-convert >/dev/null; then
+  exec nix shell --inputs-from . nixpkgs#librsvg -c ./bin/build-icons
+fi
+
+# Keep the entire mark inside the maskable icon's 80% safe circle.
+for size in 180 192 512 1024; do
+  name=icon-$size.png
+  if [[ $size == 180 ]]; then name=apple-touch-icon.png; fi
+  inset=$(((size + 9) / 10))
+  rsvg-convert --background-color white --page-width "$size" --page-height "$size" \
+    --left "$inset" --top "$inset" --width "$((size - 2 * inset))" \
+    logo.svg --output "crates/webserver/public/$name"
+done

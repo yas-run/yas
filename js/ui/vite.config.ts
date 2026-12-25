@@ -29,6 +29,8 @@ const SW_DEV_ENTRY = "/src/sw/index.ts";
 
 export default defineConfig({
   base: "/",
+  // Serve the same install assets that both YAS servers embed.
+  publicDir: resolve(import.meta.dirname, "../../crates/webserver/public"),
   plugins: [
     solid({ refresh: false }),
     // Compiles src/ide/nix/syntax.grammar to a Lezer parser at build time.
@@ -36,7 +38,8 @@ export default defineConfig({
     // only published Nix grammar mis-parses formatted Nix.
     lezer(),
     // Only inline everything into a single HTML file for production builds.
-    !isDev && viteSingleFile(),
+    // Keep public URLs rooted even when the SPA opens on a nested path.
+    !isDev && viteSingleFile({ overrideConfig: { base: "/" } }),
     {
       name: "inline-wasm",
       resolveId(id) {

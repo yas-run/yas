@@ -2287,9 +2287,6 @@ const enSupplement: Messages = {
   "app.crashRecovery":
     "The interface crashed. Your terminals and applications are still running.",
   "app.crashTitle": "YAS interface crashed",
-  "app.description": "A terminal multiplexer in your browser",
-  "app.screenshotLabel": "YAS terminal workspace",
-  "app.terminalMultiplexer": "Terminal multiplexer",
   "auth.homeUnavailable": "Home server unavailable",
 
   "common.add": "Add",

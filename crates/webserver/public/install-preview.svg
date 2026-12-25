@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800">
+  <rect width="1280" height="800" fill="#111" />
+  <g text-anchor="middle" font-family="monospace">
+    <text x="640" y="380" font-size="48" font-weight="bold" fill="#58f">YAS</text>
+    <text x="640" y="440" font-size="20" fill="#888">Terminal multiplexer</text>
+  </g>
+</svg>
