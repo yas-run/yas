@@ -72,22 +72,49 @@ export function layoutPatch(
 export function withoutReservedPanes(
   current: WorkspaceSessionWorkspace,
 ): WorkspaceSessionWorkspace {
+  return projectReservedPanes(current)?.shared ?? current;
+}
+
+/** Rebase a watch on the visible resources, excluding empty terminal slots.
+ * If those paths survive, the launch keeps its measured destination. */
+export function projectReservedPanes(current: WorkspaceSessionWorkspace) {
   const { layout, assignments, soloedPaneId } = current;
-  if (!layout) return current;
+  if (!layout) return;
   const pruned = pruneUnassignedPanes(layout.root, assignments);
-  if (!pruned) return current;
+  if (!pruned) return;
+  const { paneIdMap, restoreSlots } = pruned;
   const remaining: Record<string, string> = {};
-  for (const [from, to] of pruned.paneIdMap) {
+  for (const [from, to] of paneIdMap) {
     if (assignments[from]) remaining[to] = assignments[from];
   }
-  return {
+  const shared = {
     ...current,
     layout: { ...layout, root: pruned.root },
     assignments: remaining,
-    soloedPaneId: soloedPaneId
-      ? (pruned.paneIdMap.get(soloedPaneId) ?? null)
-      : null,
+    soloedPaneId: soloedPaneId ? (paneIdMap.get(soloedPaneId) ?? null) : null,
   };
+  function restore(next: WorkspaceSessionWorkspace): WorkspaceSessionWorkspace {
+    if (
+      !next.layout ||
+      !samePanePaths(shared.layout, next.layout) ||
+      shared.layout.root.type !== next.layout.root.type ||
+      frameLayer(shared.layout)?.tiled !== frameLayer(next.layout)?.tiled
+    )
+      return next;
+    const assignments: Record<string, string> = {};
+    let soloedPaneId: string | null = null;
+    for (const [from, to] of paneIdMap) {
+      if (next.assignments[to]) assignments[from] = next.assignments[to];
+      if (next.soloedPaneId === to) soloedPaneId = from;
+    }
+    return {
+      ...next,
+      layout: { ...next.layout, root: restoreSlots(next.layout.root) },
+      assignments,
+      soloedPaneId,
+    };
+  }
+  return { shared, restore };
 }
 
 function frameLayer(layout: LayoutPatch["layout"]) {

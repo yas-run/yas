@@ -656,6 +656,87 @@ it.each(["hide", "detach", "timer", "collapse"])(
   },
 );
 
+it.each([
+  { change: "resize", panes: 3, editorPane: "2" },
+  { change: "swap", panes: 3, editorPane: "0" },
+  { change: "collapse", panes: 1, editorPane: null },
+  { change: "split", panes: 2, editorPane: "1" },
+])(
+  "does not undo a peer edit during a local terminal launch ($change)",
+  async ({ change, panes, editorPane }) => {
+    let finish!: (session: YasSession) => void;
+    state.workspace.createSession.mockReturnValueOnce(
+      new Promise<YasSession>((resolve) => (finish = resolve)),
+    );
+    const terminal = terminalWorkspaceRef("dev", 1n);
+    const { current, publish, patch } = await mountWatchedPane(terminal);
+    const single = current();
+    const editor = tabWorkspaceRef("dev", tabId("editor:/src/example.ts"));
+    if (change !== "split") {
+      publish({
+        ...current(),
+        workspace: { ...current().workspace, ...editorSplit(editor) },
+      });
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    patch.mockClear();
+    key("b", true);
+    key("Enter");
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(
+      change === "split" ? 2 : 3,
+    );
+
+    const next = editorSplit(editor, change === "resize" ? 2 : 1);
+    if (change === "swap") next.assignments = { "0": editor, "1": terminal };
+    publish(
+      change === "collapse"
+        ? single
+        : {
+            ...current(),
+            workspace: { ...current().workspace, ...next },
+          },
+    );
+    await vi.advanceTimersByTimeAsync(50);
+    expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(panes);
+    if (editorPane !== null) {
+      expect(
+        document.querySelector(
+          `[data-yas-pane-id="${editorPane}"] [data-editor]`,
+        ),
+      ).toBeTruthy();
+    }
+    window.dispatchEvent(new Event("pagehide"));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(patch).not.toHaveBeenCalled();
+
+    const sessions = state.workspace.getSnapshot().sessions;
+    const created = { ...sessions[0], id: "dev:2", ptyId: 2n };
+    sessions.push(created);
+    state.publish();
+    try {
+      finish(created);
+      await vi.advanceTimersByTimeAsync(100);
+      const saved = patch.mock.calls.at(-1)?.[0].workspace;
+      const launched = terminalWorkspaceRef("dev", 2n);
+      expect(saved?.assignments).toEqual(
+        change === "collapse"
+          ? { "0": terminal, "1": launched }
+          : change === "swap"
+            ? { "0": editor, "1": launched, "2": terminal }
+            : { "0": terminal, "1": launched, "2": editor },
+      );
+      if (change === "resize")
+        expect(saved?.layout?.root).toMatchObject({
+          children: [{ weight: 2 }, { weight: 1 }, { weight: 1 }],
+        });
+    } finally {
+      sessions.pop();
+      state.publish();
+    }
+  },
+);
+
 it.each(["hide", "detach"])(
   "saves edits made during a terminal launch without its empty pane (%s)",
   async (event) => {

@@ -331,6 +331,10 @@ Initial hydration and terminal creation hold back incomplete layouts.
 When leaving a workspace during its initial restore, the browser can still
 save a divider adjustment if the pane paths and assignments match the
 stored layout after removing local reservations.
+Incoming edits also merge against that shared layout. The browser puts
+empty launch panes back around the edited panes while their paths still
+match. If a peer removes the destination, the new terminal uses the
+updated layout when it finishes launching.
 
 Tiled and floating command panes reserve their destinations while
 launching, even when a hidden pane needs fallback

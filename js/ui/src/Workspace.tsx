@@ -305,6 +305,7 @@ import type {
 import {
   automaticPlacementBase,
   layoutPatch,
+  projectReservedPanes,
   WorkspaceSessionPatchSequencer,
   type WorkspaceSessionPatchTarget,
   withoutReservedPanes,
@@ -2081,6 +2082,7 @@ function WorkspaceScreen(props: {
   const [assignmentsResolved, setAssignmentsResolved] = createSignal(
     Object.keys(initialPaneAssignments).length === 0,
   );
+  let creatingTerminal = false;
 
   // Single-view "focused tile": an IDE tile (editor/diff/commit) shown in place of
   // the terminal when the user isn't in a multi-pane layout. Opening a tile
@@ -5539,7 +5541,11 @@ function WorkspaceScreen(props: {
       pendingSurfacePlacements(current, stored, previous),
     );
     if (retry && !placements) return;
-    const local = placements?.before(current) ?? current;
+    const visible = placements?.before(current) ?? current;
+    const reservations = creatingTerminal
+      ? projectReservedPanes(visible)
+      : undefined;
+    const local = reservations?.shared ?? visible;
     const next = workspacePatchSequencer.receiveLayout(
       stored,
       local,
@@ -5566,11 +5572,12 @@ function WorkspaceScreen(props: {
       rememberSurfacePlacement(ref);
     // Publish the tree and its stable references together. The old live
     // aliases refer to paths in the previous tree and cannot fill any gaps.
-    setActiveLayout(next.layout);
+    const display = reservations?.restore(next) ?? next;
+    setActiveLayout(display.layout);
     setLayoutAssignments(null);
-    setUnresolvedLayoutAssignments(next.assignments);
+    setUnresolvedLayoutAssignments(display.assignments);
     setParkedPlacements(next.parkedPlacements ?? {});
-    setLayoutSoloedPaneId(next.soloedPaneId ?? null);
+    setLayoutSoloedPaneId(display.soloedPaneId ?? null);
     setLayoutRevision((revision) => revision + 1);
   }
   createEffect(
@@ -6237,7 +6244,10 @@ function WorkspaceScreen(props: {
                     onUnresolvedAssignmentsChange={
                       setUnresolvedLayoutAssignments
                     }
-                    onAssignmentsResolved={setAssignmentsResolved}
+                    onAssignmentsResolved={(resolved, creating) => {
+                      creatingTerminal = creating;
+                      setAssignmentsResolved(resolved);
+                    }}
                     onFocusSession={(id) => workspace.focusSession(id)}
                     onFocusBySession={(fn) => {
                       focusBySessionFn = fn;

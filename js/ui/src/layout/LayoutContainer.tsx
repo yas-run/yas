@@ -262,7 +262,7 @@ export function LayoutContainer(props: {
     assignments: Readonly<Record<string, string>>,
   ) => void;
   /** Called when the current restore pass settles (or immediately when empty). */
-  onAssignmentsResolved?: (resolved: boolean) => void;
+  onAssignmentsResolved?: (resolved: boolean, creating: boolean) => void;
   onFocusSession: (id: SessionId | null) => void;
   onCreateInPane?: (
     paneId: string,
@@ -2643,9 +2643,9 @@ export function LayoutContainer(props: {
   createEffect(
     // Hold back empty splits until CREATE supplies their assignment.
     // Once a peer removes the reservation, the surviving tree can be saved.
-    () => !resolvingRefs() && !reservations().creating,
-    (value) => {
-      props.onAssignmentsResolved?.(value);
+    () => ({ resolving: resolvingRefs(), creating: reservations().creating }),
+    ({ resolving, creating }) => {
+      props.onAssignmentsResolved?.(!resolving && !creating, creating);
     },
   );
 

@@ -3,7 +3,10 @@ import {
   rebaseWorkspacePatch,
   type WorkspaceSessionWorkspace,
 } from "@yas-run/core";
+import { enumeratePanes } from "@yas-run/core/layout";
 import {
+  projectReservedPanes,
+  withoutReservedPanes,
   WorkspaceSessionPatchSequencer,
   type WorkspaceSessionPatchTarget,
   workspaceSessionPatch,
@@ -37,6 +40,54 @@ function deferred() {
 }
 
 describe("workspace semantic persistence", () => {
+  it("restores a nested launch slot around a peer's updated pane and solo selection", () => {
+    const slot = { type: "leaf" } as const;
+    const projection = projectReservedPanes({
+      ...state(),
+      layout: {
+        name: "Split",
+        root: {
+          type: "split",
+          direction: "horizontal",
+          children: [
+            {
+              weight: 1,
+              node: {
+                type: "split",
+                direction: "vertical",
+                children: [
+                  { weight: 1, node: slot },
+                  { weight: 1, node: { type: "leaf" } },
+                ],
+              },
+            },
+            { weight: 1, node: { type: "leaf" } },
+          ],
+        },
+      },
+      assignments: { "0.1": "a", "1": "b" },
+    })!;
+    const peer: WorkspaceSessionWorkspace = {
+      ...projection.shared,
+      layout: {
+        name: "Split",
+        root: {
+          type: "split",
+          direction: "horizontal",
+          children: [
+            { weight: 2, node: { type: "leaf", fontSize: 16 } },
+            { weight: 1, node: { type: "leaf" } },
+          ],
+        },
+      },
+      soloedPaneId: "0",
+    };
+    const display = projection.restore(peer);
+    expect(display.soloedPaneId).toBe("0.1");
+    expect(enumeratePanes(display.layout!.root)[0].leaf).toBe(slot);
+    expect(withoutReservedPanes(display)).toEqual(peer);
+  });
+
   it("keeps a watch received after the save echo but before the reply settles", async () => {
     const saved = { ...state(), assignments: { "0": "b" } };
     const peer = { ...state(), assignments: { "0": "c" } };
