@@ -2,6 +2,7 @@
 
 import {
   LAYOUT_MAX_PANES,
+  rebaseLayoutRect,
   sameLayoutRect,
   sameLayoutTree,
   validateLayoutNode,
@@ -619,20 +620,6 @@ function rebaseLeafSettings(
   return leaf;
 }
 
-/** A move and a resize can affect the same surviving frame independently. */
-function rebaseFrame(
-  base: LayoutRect,
-  local: LayoutRect,
-  remote: LayoutRect,
-): LayoutRect {
-  return {
-    x: local.x === base.x ? remote.x : local.x,
-    y: local.y === base.y ? remote.y : local.y,
-    width: local.width === base.width ? remote.width : local.width,
-    height: local.height === base.height ? remote.height : local.height,
-  };
-}
-
 /** Resize only the original split or frame. A peer can change a container's
  * direction or switch a pane to floating without changing any pane paths. */
 function rebaseLayoutNode(
@@ -766,7 +753,7 @@ function rebaseLayoutNode(
       if (!sameLayoutRect(before.rect, edited.rect))
         next.rect =
           before.rect && edited.rect && child.rect
-            ? rebaseFrame(before.rect, edited.rect, child.rect)
+            ? rebaseLayoutRect(before.rect, edited.rect, child.rect)
             : edited.rect;
       return next;
     }),

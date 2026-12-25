@@ -47,6 +47,7 @@ import {
   clampRect,
   LAYOUT_MAX_PANES,
   leafCount,
+  rebaseLayoutRect,
   sameLayoutTree,
   withChild,
 } from "@yas-run/core/layout";
@@ -3887,13 +3888,14 @@ function WorkspaceScene(props: {
     const box = layer.getBoundingClientRect();
     const originX = event.clientX;
     const originY = event.clientY;
-    // Apply the gesture to the latest watched frame, even if a peer
-    // resizes it between the final pointermove and pointerup.
+    // Pointer deltas are relative to the press. Keep peer edits to the
+    // other coordinates even between the last pointermove and pointerup.
     const preview = (current: LayoutRect, dx: number, dy: number) => {
-      const next =
+      const local =
         mode === "move"
-          ? { ...current, x: start.x + dx, y: start.y + dy }
-          : resizeFloatingRect(current, dx, dy, mode);
+          ? { ...start, x: start.x + dx, y: start.y + dy }
+          : resizeFloatingRect(start, dx, dy, mode);
+      const next = rebaseLayoutRect(start, local, current);
       // Use a fixed physical capture radius so snapping feels the same on a
       // narrow phone and a desktop viewport. The stored geometry remains in
       // percentages.

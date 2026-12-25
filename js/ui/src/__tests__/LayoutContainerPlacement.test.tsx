@@ -400,6 +400,72 @@ it.each([
   },
 );
 
+it.each(["move", "resize"])(
+  "keeps the local %s on its original axis while a peer edits the same frame",
+  async (action) => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 1000, 800),
+    );
+    const [rect, setRect] = createSignal({
+      x: 10,
+      y: 10,
+      width: 30,
+      height: 30,
+    });
+    const layout = createMemo<WorkspaceLayout>(() => ({
+      name: "Floating",
+      root: {
+        type: "split",
+        direction: "workspace",
+        children: [{ node: { type: "leaf" }, weight: 1, rect: rect() }],
+      },
+    }));
+    const change = vi.fn();
+    dispose = render(
+      () => (
+        <LayoutContainer
+          layout={layout()}
+          restoreKey={JSON.stringify(rect())}
+          onLayoutChange={change}
+          connectionId="dev"
+          palette={PALETTES[0]}
+          fontFamily="monospace"
+          fontSize={14}
+          focusedSessionId={null}
+          lruSessionIds={[]}
+          liveSurfaceKeys={["dev:1"]}
+          storedAssignments={{ "0": surfaceWorkspaceRef("dev", 1n) }}
+          onFocusSession={() => {}}
+        />
+      ),
+      document.body,
+    );
+    await Promise.resolve();
+    const frame = document.querySelector<HTMLElement>(
+      "[data-yas-floating-frame-index]",
+    )!;
+    const handle = frame.querySelector<HTMLElement>(
+      action === "move"
+        ? '[role="presentation"]'
+        : '[style*="cursor: ew-resize"]',
+    )!;
+    handle.setPointerCapture = vi.fn();
+    const pointer = (type: string, clientX: number) =>
+      new PointerEvent(type, { bubbles: true, pointerId: 7, clientX });
+    handle.dispatchEvent(pointer("pointerdown", 400));
+    document.dispatchEvent(pointer("pointermove", 450));
+    flush();
+    setRect({ x: 20, y: 25, width: 45, height: 40 });
+    flush();
+    document.dispatchEvent(pointer("pointerup", 450));
+    flush();
+    expect(change.mock.calls[0][0].root.children[0].rect).toEqual({
+      ...rect(),
+      ...(action === "move" ? { x: 15 } : { width: 35 }),
+    });
+  },
+);
+
 it.each([
   { key: "ArrowLeft", shiftKey: false, target: "0" },
   { key: "ArrowRight", shiftKey: false, target: "3" },

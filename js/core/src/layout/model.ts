@@ -190,6 +190,20 @@ export function leafCount(node: LayoutNode): number {
     : node.children.reduce((sum, child) => sum + leafCount(child.node), 0);
 }
 
+/** A move and a resize can affect the same surviving frame independently. */
+export function rebaseLayoutRect(
+  base: LayoutRect,
+  local: LayoutRect,
+  remote: LayoutRect,
+): LayoutRect {
+  return {
+    x: local.x === base.x ? remote.x : local.x,
+    y: local.y === base.y ? remote.y : local.y,
+    width: local.width === base.width ? remote.width : local.width,
+    height: local.height === base.height ? remote.height : local.height,
+  };
+}
+
 export function sameLayoutRect(
   a: LayoutRect | undefined,
   b: LayoutRect | undefined,
