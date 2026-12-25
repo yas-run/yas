@@ -1523,6 +1523,44 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
+  it("keeps a restored layout when a delayed watch edit arrives during reattachment", async () => {
+    const backend = new FakeKvBackend();
+    const kv = backend.client();
+    const store = new WorkspaceSessionStore(kv);
+    await store.start();
+    const created = await store.create({ id: id(1) });
+    await settle();
+    const key = `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`;
+    const original = backend.entries.get(key)!;
+    const [watch] = backend.watches;
+    const fetch = kv.kvFetch;
+    vi.spyOn(kv, "kvFetch").mockImplementationOnce((key) => {
+      // The GET observes a byte-for-byte restore. Only the intervening
+      // layout has reached the mirror while the GET was in flight.
+      backend.setRaw(
+        key,
+        document({
+          ...created,
+          workspace: {
+            ...created.workspace,
+            assignments: { "0": "terminal:dev:1" },
+          },
+        }),
+      );
+      backend.watches.delete(watch);
+      backend.entries.set(key, {
+        ...original,
+        mtimeNs: original.mtimeNs + 10_000n,
+      });
+      return fetch(key);
+    });
+
+    const attachment = await store.attach(created.id);
+    await settle();
+    expect(attachment.getSnapshot()).toEqual(created);
+    expect(store.getPresence(created.id)).toBe("available");
+  });
+
   it.each(["attach", "update"])(
     "protects a directly verified repair from delayed watch updates after %s",
     async (operation) => {

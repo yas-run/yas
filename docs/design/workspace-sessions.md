@@ -249,6 +249,8 @@ before replacing a pending write. If verification fails, the pending write
 stays protected on the next watch update. If a workspace reappears while a
 lookup is confirming deletion, the store verifies the new entry before
 detaching subscribers. This also covers a restore of the original bytes.
+On reattachment, a direct read that matches the cache still takes priority
+over an intermediate edit received by the watch during the read.
 The store remembers up to 4,096 IDs for deleted workspaces and evicted
 workspaces with pending writes. It verifies these IDs when they reappear,
 since a delayed watch can still show a deleted workspace or an older

@@ -2213,10 +2213,16 @@ export class WorkspaceSessionStore {
       previous?.byteLength === indexed.byteLength &&
       workspaceSessionHashesEqual(previous.hash, indexed.hash)
     ) {
-      // A byte-for-byte repair matches the last good record, but the
-      // mirror can still deliver intermediate edits before the repair.
+      // A byte-for-byte restore matches the last good record. An
+      // intermediate edit can reach the mirror during the point read,
+      // before reconciliation has updated the catalogue.
+      const key = workspaceSessionKey(id);
       if (
-        !this.invalidRecords.has(workspaceSessionKey(id)) &&
+        workspaceSessionHashesEqual(
+          this.watch?.mirror.live.get(key)?.hash,
+          indexed.hash,
+        ) &&
+        !this.invalidRecords.has(key) &&
         this.pending.get(id) !== null &&
         !this.verifyOnReturn.has(id)
       )
