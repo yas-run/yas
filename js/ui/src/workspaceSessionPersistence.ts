@@ -166,18 +166,21 @@ function rebaseLayout(
   };
 }
 
-// Once both clients choose the same split direction, replay outstanding
-// divider drags in that direction. Replaying against the old axis would
-// discard a resize as stale and count its weights as already committed.
-function withMatchedDirections(
+// Keep matched directions and pane owners in the baseline. A pending
+// resize needs the right axis, and a font edit needs the settings of
+// the terminal that now owns the pane.
+function withMatchedLayout(
   before: LayoutNode,
   local: LayoutNode,
   peer: LayoutNode,
+  changedOwner?: (id: string) => boolean,
+  path = "",
 ): LayoutNode {
+  if (before.type === "leaf")
+    return peer.type === "leaf" && changedOwner?.(path || "0") ? peer : before;
   if (
-    before === local ||
+    (before === local && !changedOwner) ||
     before === peer ||
-    before.type === "leaf" ||
     local.type === "leaf" ||
     peer.type === "leaf" ||
     before.children.length !== local.children.length ||
@@ -193,10 +196,12 @@ function withMatchedDirections(
   let children = before.children;
   for (let i = 0; i < children.length; i++) {
     const child = children[i];
-    const node = withMatchedDirections(
+    const node = withMatchedLayout(
       child.node,
       local.children[i].node,
       peer.children[i].node,
+      changedOwner,
+      path ? `${path}.${i}` : String(i),
     );
     if (node === child.node) continue;
     if (children === before.children) children = [...children];
@@ -302,17 +307,20 @@ function rebaseLayoutEdit(
     original.layout !== remote.layout &&
     !sameLayoutTree(rebased.layout.root, remote.layout.root)
   ) {
-    const root = withMatchedDirections(
+    const owners = nextBase.assignments;
+    const root = withMatchedLayout(
       original.layout.root,
       edits.layout.root,
       remote.layout.root,
+      owners &&
+        ((id) =>
+          owners[id] !== original.assignments?.[id] &&
+          owners[id] === remote.assignments[id]),
     );
-    // Undo settings on the terminal they followed, even if a peer moved
-    // it. Keep the recovered owners of frames that already changed hands.
     const before: LayoutPatch = { layout: { ...original.layout, root } };
     const merged: LayoutPatch = { layout: rebased.layout };
     if (original.assignments) {
-      before.assignments = nextBase.assignments ?? original.assignments;
+      before.assignments = owners ?? original.assignments;
       merged.assignments = rebased.assignments ?? remote.assignments;
     }
     nextBase.layout = recoverBase(before, merged).layout;

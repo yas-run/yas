@@ -739,6 +739,55 @@ describe("workspace semantic persistence", () => {
     },
   );
 
+  it.each([
+    { local: "bacd", peer: "bacd", merged: "bacd", peerFont: "a" },
+    { local: "bacd", peer: "cbad", merged: "bacd", peerFont: "a" },
+    { local: "bacd", peer: "abdc", merged: "badc", localFont: "d" },
+    { local: "badc", peer: "abdc", merged: "badc", localFont: "d" },
+  ])(
+    "keeps font edits through concurrent swaps ($local and $peer)",
+    (order) => {
+      function scene(refs: string, edited?: string) {
+        const workspace = frames(10, 25, 40, 55);
+        const root = workspace.layout!.root;
+        if (root.type !== "split") throw new Error("expected frames");
+        // A resize can match the old occupant of the destination pane.
+        const fonts: Record<string, number> = { a: 14, b: 24, c: 24, d: 20 };
+        if (edited) fonts[edited] = 24;
+        for (const [i, ref] of [...refs].entries())
+          root.children[i].node = { type: "leaf", fontSize: fonts[ref] };
+        workspace.assignments = Object.fromEntries(
+          [...refs].map((ref, i) => [i, ref]),
+        );
+        return workspace;
+      }
+      const baseline = scene("abcd");
+      const local = scene(order.local, order.localFont);
+      const peer = scene(order.peer, order.peerFont);
+      const expected = scene(order.merged, order.localFont ?? order.peerFont);
+      let stored = peer;
+      const target: WorkspaceSessionPatchTarget = {
+        async patch({ workspace }, base) {
+          const edit = rebaseWorkspacePatch(base!, workspace!, peer);
+          stored = { ...peer, ...edit, panels: peer.panels };
+        },
+      };
+      const sequencer = new WorkspaceSessionPatchSequencer();
+      sequencer.reset(target, baseline);
+      sequencer.submit(target, local);
+      expect(stored).toEqual(expected);
+      expect(sequencer.receiveLayout(peer, local) ?? local).toEqual(expected);
+      // The watch can also arrive before our first write. The next save
+      // must preserve the same settings the browser just displayed.
+      sequencer.reset(target, baseline);
+      stored = peer;
+      const merged = sequencer.receiveLayout(peer, local) ?? local;
+      expect(merged).toEqual(expected);
+      sequencer.submit(target, merged);
+      expect(stored).toEqual(expected);
+    },
+  );
+
   it.each(["single", "split"])(
     "keeps font edits when a terminal switches modes in a %s layout",
     (kind) => {

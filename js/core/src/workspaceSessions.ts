@@ -783,9 +783,8 @@ function rebaseWorkspaceAssignments(
   return merged;
 }
 
-/** A swap of identical leaves changes only assignments. If it displaces
- * a command from a competing swap, take the winning pane's settings too,
- * without touching independently edited splits or frames. */
+/** Merge pane settings by occupant, independently of splits and frames.
+ * Both clients can move the same terminal, even into the same pane. */
 function rebasePaneSettings(
   base: WorkspaceSessionPatchBase,
   local: WorkspaceSessionWorkspacePatch,
@@ -794,47 +793,53 @@ function rebasePaneSettings(
 ): void {
   const localRefs = local.assignments;
   const mergedRefs = merged.assignments ?? remote.assignments;
-  if (
-    !localRefs ||
-    localRefs === remote.assignments ||
-    !local.layout ||
-    !remote.layout ||
-    sameLayoutTree(local.layout.root, remote.layout.root) ||
-    !samePanePaths(local.layout, remote.layout)
-  )
-    return;
+  if (!localRefs || !local.layout || !remote.layout) return;
 
   // Traversal order agrees even when one side wraps pane "0" in a frame.
   const ours = enumeratePanes(local.layout.root);
   const theirs = enumeratePanes(remote.layout.root);
-  // Tiling or swapping can move an otherwise unchanged leaf. Keep edits
-  // made by the client that still has its occupant at the original path.
-  const edits = new Map<string, { before: LayoutLeaf; after: LayoutLeaf }>();
-  if (base.layout && base.assignments) {
-    const original = enumeratePanes(base.layout.root);
-    for (const [i, { id, leaf }] of original.entries()) {
-      const ref = base.assignments[id];
-      if (!ref || mergedRefs[id] === ref) continue;
-      const retained =
-        localRefs[id] === ref
-          ? ours[i]
-          : remote.assignments[id] === ref
-            ? theirs[i]
-            : undefined;
-      if (retained && !sameLayoutTree(leaf, retained.leaf))
-        edits.set(ref, { before: leaf, after: retained.leaf });
+  const unchangedOwner = (id: string) =>
+    localRefs[id] === remote.assignments[id] &&
+    localRefs[id] === base.assignments?.[id];
+  if (
+    ours.length !== theirs.length ||
+    ours.some(({ id }, index) => id !== theirs[index].id) ||
+    ours.every(({ id }) => unchangedOwner(id))
+  )
+    return;
+
+  function byRef(panes: typeof ours, refs: Readonly<Record<string, string>>) {
+    const leaves = new Map<string, LayoutLeaf | null>();
+    for (const { id, leaf } of panes) {
+      const ref = refs[id];
+      // Old records may have more than one owner. Avoid transferring
+      // settings between ambiguous copies.
+      if (ref) leaves.set(ref, leaves.has(ref) ? null : leaf);
     }
+    return leaves;
   }
+  const original =
+    base.layout &&
+    base.assignments &&
+    byRef(enumeratePanes(base.layout.root), base.assignments);
+  const localLeaves = byRef(ours, localRefs);
+  const remoteLeaves = byRef(theirs, remote.assignments);
   let index = 0;
   const visit = (node: LayoutNode): LayoutNode => {
     if (node.type === "leaf") {
       const { id, leaf } = ours[index];
       const other = theirs[index++].leaf;
-      if (localRefs[id] === remote.assignments[id]) return node;
-      const winner = mergedRefs[id] === localRefs[id] ? leaf : other;
-      const edit = edits.get(mergedRefs[id]);
-      if (edit && sameLayoutTree(winner, edit.before)) return edit.after;
-      return sameLayoutTree(node, winner) ? node : winner;
+      const ref = mergedRefs[id];
+      if (unchangedOwner(id)) return node;
+      const oursWon = ref === localRefs[id];
+      const winner = oursWon ? leaf : other;
+      const before = original?.get(ref);
+      const alternate = (oursWon ? remoteLeaves : localLeaves).get(ref);
+      const settings =
+        before && alternate && sameLayoutTree(winner, before)
+          ? alternate
+          : winner;
+      return sameLayoutTree(node, settings) ? node : settings;
     }
     const children = node.children.map((child) => {
       const next = visit(child.node);

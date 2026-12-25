@@ -211,7 +211,9 @@ or swap keeps the local edit across all affected panes so each view has one
 owner. Commands and font settings follow the winning assignments, including
 when one client swaps two panes with identical settings. If a peer moves a
 terminal without changing its settings, a pending font edit follows it
-through the move and any subsequent undo.
+through the move and any subsequent undo. This also applies when both
+clients move the terminal. The browser compares the font against the
+terminal's previous settings even if the destination had the same font.
 The browser tracks which panes were edited locally, including while
 an edit waits for the save timer or an earlier write. A temporary peer
 swap or replacement cannot expand that set, even when a queued save starts
