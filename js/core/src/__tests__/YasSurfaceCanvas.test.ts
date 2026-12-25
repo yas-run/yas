@@ -3464,6 +3464,7 @@ function attachPasting(
 ) {
   const clipboard: { mime: string; data: Uint8Array }[] = [];
   const keys: { keycode: number; pressed: boolean }[] = [];
+  const texts: string[] = [];
   let waylandOwner: boolean | null = initialWaylandOwner;
   const conn = {
     sendClipboard: (mime: string, data: Uint8Array) => {
@@ -3472,7 +3473,7 @@ function attachPasting(
     },
     sendSurfaceInput: (_id: number, keycode: number, pressed: boolean) =>
       keys.push({ keycode, pressed }),
-    sendSurfaceText: () => {},
+    sendSurfaceText: (_id: number, text: string) => texts.push(text),
     // The container is in the document here, so canvas.focus() really does
     // fire a focus event and the canvas really does claim keyboard focus.
     sendSurfaceFocus: () => {},
@@ -3521,12 +3522,13 @@ function attachPasting(
   // Ctrl's own key-down is left to the tests that care about it.  Without one
   // the canvas replays the Ctrl it can see is held, so `keys` opens with a
   // {29, true} that a browser would have delivered itself.
-  const pressCtrlV = () =>
+  const pressCtrlV = (repeat = false) =>
     canvas.dispatchEvent(
       new KeyboardEvent("keydown", {
         key: "v",
         code: "KeyV",
         ctrlKey: true,
+        repeat,
         bubbles: true,
         cancelable: true,
       }),
@@ -3573,6 +3575,7 @@ function attachPasting(
     canvas,
     clipboard,
     keys,
+    texts,
     pressCtrlC,
     pressCtrlV,
     firePaste,
@@ -3881,6 +3884,99 @@ describe("YasSurfaceCanvas paste", () => {
     dispose();
   });
 
+  it.each([
+    ["ControlLeft", 29],
+    ["ControlRight", 97],
+  ] as const)(
+    "pastes once when Safari's Paste prompt swallows V up (%s)",
+    async (code, keycode) => {
+      let allowPaste!: (text: string) => void;
+      const text = new Promise<string>((resolve) => {
+        allowPaste = resolve;
+      });
+      vi.stubGlobal("navigator", {
+        ...navigator,
+        platform: "MacIntel",
+        clipboard: { readText: () => text },
+      });
+      const { clipboard, keys, canvas, pressCtrlV, dispose } = attachPasting();
+      onTestFinished(dispose);
+
+      canvas.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Control", code, ctrlKey: true }),
+      );
+      pressCtrlV();
+      expect(pressCtrlV(true)).toBe(false);
+      // Only Ctrl comes back up while the permission prompt is open.
+      canvas.dispatchEvent(
+        new KeyboardEvent("keyup", { key: "Control", code }),
+      );
+      expect(keys).toEqual([{ keycode, pressed: true }]);
+      allowPaste("from Safari");
+      await settle();
+
+      expect(clipboard).toHaveLength(1);
+      expect(new TextDecoder().decode(clipboard[0].data)).toBe("from Safari");
+      expect(keys).toEqual([
+        { keycode, pressed: true },
+        { keycode: EVDEV_V, pressed: true },
+        { keycode: EVDEV_V, pressed: false },
+        { keycode, pressed: false },
+      ]);
+    },
+  );
+
+  it("defers only the last Ctrl release when both sides were held", async () => {
+    const { canvas, keys, pressCtrlV, firePaste, dispose } = attachPasting();
+    onTestFinished(dispose);
+    const ctrl = (type: "keydown" | "keyup", code: string, ctrlKey: boolean) =>
+      canvas.dispatchEvent(
+        new KeyboardEvent(type, { key: "Control", code, ctrlKey }),
+      );
+    ctrl("keydown", "ControlLeft", true);
+    ctrl("keydown", "ControlRight", true);
+    pressCtrlV();
+    firePaste({ text: "once" });
+    ctrl("keyup", "ControlLeft", true);
+    ctrl("keyup", "ControlRight", false);
+    await settle();
+    expect(keys).toEqual([
+      { keycode: 29, pressed: true },
+      { keycode: 97, pressed: true },
+      { keycode: 29, pressed: false },
+      { keycode: EVDEV_V, pressed: true },
+      { keycode: EVDEV_V, pressed: false },
+      { keycode: 97, pressed: false },
+    ]);
+  });
+
+  it("ignores V repeats after Ctrl comes up until a fresh press", () => {
+    vi.stubGlobal("navigator", { ...navigator, platform: "MacIntel" });
+    const { canvas, pressCtrlV, keys, texts, dispose } = attachPasting(true);
+    onTestFinished(dispose);
+    pressCtrlV();
+    canvas.dispatchEvent(
+      new KeyboardEvent("keyup", { key: "Control", code: "ControlLeft" }),
+    );
+    const typeV = (repeat: boolean) =>
+      canvas.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "v", code: "KeyV", repeat }),
+      );
+    typeV(true);
+    expect(texts).toEqual([]);
+    expect(keys).toEqual([
+      { keycode: 29, pressed: true },
+      { keycode: EVDEV_V, pressed: true },
+      { keycode: EVDEV_V, pressed: false },
+      { keycode: 29, pressed: false },
+    ]);
+
+    // A missing keyup must not suppress a new press or its repeats.
+    typeV(false);
+    typeV(true);
+    expect(texts).toEqual(["v", "v"]);
+  });
+
   it("starts the image read while the Ctrl keydown still has user activation", async () => {
     // macOS Chrome Ctrl+V: no menu command, no paste event — readText
     // resolves "" for an image-only clipboard.  clipboard.read() must start
@@ -3928,9 +4024,11 @@ describe("YasSurfaceCanvas paste", () => {
     expect(keys).toEqual([
       { keycode: 29, pressed: true }, // the replayed Ctrl
       { keycode: EVDEV_V, pressed: true },
+      { keycode: EVDEV_V, pressed: false },
     ]);
 
-    // Ctrl+V keeps its key-up: only Cmd chords release with the press.
+    // Neither a repeated keydown nor a late keyup may reopen the chord.
+    expect(pressCtrlV(true)).toBe(false);
     canvas.dispatchEvent(
       new KeyboardEvent("keyup", {
         key: "v",

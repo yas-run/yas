@@ -454,18 +454,20 @@ reports the error in Media. Keyboard paste remains available.
 
 ### Paste
 
-Pasting into a Wayland surface is not a keystroke, it is a keystroke with a
-prerequisite: the app reads the selection the instant it sees Ctrl+V, so
-`YasSurfaceCanvas` holds the V press back until the clipboard has been stored
-through the native Selection family and its SET result has succeeded, then
-releases press, V release and Ctrl release in order. This result barrier matters
-for values above 32 KiB, whose hash, upload Transfer, close, and SET_COMMIT are
-asynchronous. Clipboard reads and focus loss settle the chord; a failed read,
-failed SET, or empty host clipboard gives up rather than delivering V with a
-stale selection behind it. A
-10-second safety timer also releases deferred modifiers if a browser permission
-promise never settles. PRIMARY offers use the same commit barrier before the
-middle-button press.
+Wayland apps read the selection as soon as they receive Ctrl+V.
+`YasSurfaceCanvas` waits for the native Selection SET to succeed before
+sending V. For values above 32 KiB, this includes asynchronous hashing,
+upload, close, and SET_COMMIT. PRIMARY offers use the same commit barrier
+before the middle-button press.
+
+On Apple platforms, YAS sends V down and up together. Safari's **Paste**
+prompt for Ctrl+V and the Cmd+V menu command can swallow the V keyup,
+leaving the app repeating paste. YAS ignores browser repeats of the shortcut
+and sends any deferred Ctrl release after V is up.
+
+If focus leaves, the clipboard is empty, or the read or SET fails, YAS
+releases deferred modifiers without sending V. A 10-second timer does the
+same if the browser permission prompt never settles.
 
 A paste event and async clipboard reads can supply the content, because neither
 path is reliable alone. `navigator.clipboard.readText()` may be denied without
