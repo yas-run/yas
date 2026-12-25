@@ -100,20 +100,18 @@ async function mutateTab(
   const key = tabKey(tabId(bare));
   let pending = mutations.get(connection);
   if (!pending) mutations.set(connection, (pending = new Map()));
-  // An unrelated family can bump the workspace generation while a KV
-  // upload is still live. Only a new native session needs a fresh queue.
-  const generation = () =>
-    connection.session?.hello?.sessionId.join(",") ??
-    workspace.getSnapshot().connections.find((c) => c.id === connectionId)
-      ?.generation;
-  const started = generation();
-  const queueKey = `${started}:${key}`;
-  const previous = pending.get(queueKey);
+  // KV can already be waiting for HELLO. Keep the queue across that
+  // handshake and unrelated family changes, but retire it on disconnect.
+  const unsubscribe = connection.session?.onInvalidation(({ family }) => {
+    if (family === undefined && mutations.get(connection) === pending)
+      mutations.delete(connection);
+  });
+  const previous = pending.get(key);
   const apply = async () => {
     if (
       previous &&
       (workspace.getConnection(connectionId) !== connection ||
-        generation() !== started)
+        mutations.get(connection) !== pending)
     )
       return;
     let revision: bigint | undefined;
@@ -128,11 +126,12 @@ async function mutateTab(
     return revision;
   };
   const write = previous ? previous.then(apply, apply) : apply();
-  pending.set(queueKey, write);
+  pending.set(key, write);
   try {
     return await write;
   } finally {
-    if (pending.get(queueKey) === write) pending.delete(queueKey);
+    unsubscribe?.();
+    if (pending.get(key) === write) pending.delete(key);
   }
 }
 

@@ -287,9 +287,10 @@ Exhausting watch retries leaves existing dock previews mounted.
 Closing a preview while its pane awaits a lookup releases that pane.
 A late lookup result cannot reopen the closed view. The browser sends opens
 and closes for each tab in order, so closing a tab during an upload still
-removes its registration. Changes to other protocol families keep that
-ordering intact. A new connection starts its own queue. Other tabs can
-update independently.
+removes its registration. This ordering also applies to opens and closes
+queued before the initial handshake. Changes to other protocol families
+keep that ordering intact. A new connection starts its own queue. Other
+tabs can update independently.
 Cycling skips tabs that are waiting for confirmation of a local close.
 Opening a reserved tab locally fills its existing pane. A peer closing the
 tab removes its fallback dock entry once a complete registry snapshot shows

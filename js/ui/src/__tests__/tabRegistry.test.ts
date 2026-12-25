@@ -1,14 +1,22 @@
 import type { YasWorkspace } from "@yas-run/core";
-import { YAS_KV_MAX_INLINE_BYTES } from "@yas-run/core";
+import { YAS_FAMILY_TERMINAL, YAS_KV_MAX_INLINE_BYTES } from "@yas-run/core";
 import { expect, it, vi } from "vitest";
 import { registerTab, unregisterTab } from "../ide/tabRegistry";
 
 const largeTab = "web:dev:localhost/#" + "a".repeat(YAS_KV_MAX_INLINE_BYTES);
 
-function registry() {
+function registry(connecting = false) {
+  type Listener = (event: { family?: number }) => void;
+  const listeners = new Set<Listener>();
   let connection = {
-    generation: 1,
-    session: { hello: { sessionId: Uint8Array.of(1) } },
+    generation: connecting ? 0 : 1,
+    session: {
+      hello: connecting ? null : { sessionId: Uint8Array.of(1) },
+      onInvalidation(listener: Listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
   };
   let release!: () => void;
   const staging = new Promise<void>((resolve) => (release = resolve));
@@ -36,8 +44,17 @@ function registry() {
     live,
     release,
     replace: () => (connection = { ...connection }),
-    reconfigure: () => connection.generation++,
+    finishHandshake: () => {
+      connection.generation++;
+      connection.session.hello = { sessionId: Uint8Array.of(1) };
+    },
+    reconfigure: () => {
+      for (const listener of listeners)
+        listener({ family: YAS_FAMILY_TERMINAL });
+      connection.generation++;
+    },
     reconnect: () => {
+      for (const listener of listeners) listener({});
       connection.generation++;
       connection.session.hello = { sessionId: Uint8Array.of(2) };
     },
@@ -56,6 +73,22 @@ it("closes a tab after its staged registration without delaying other tabs", asy
   expect(await close).toBe(3n);
   expect(live.size).toBe(1);
 });
+
+it.each(["before", "after"])(
+  "orders a close %s HELLO behind the registration waiting for that handshake",
+  async (order) => {
+    const { workspace, kvDelete, live, release, finishHandshake } =
+      registry(true);
+    const open = registerTab(workspace, largeTab);
+    if (order === "after") finishHandshake();
+    const close = unregisterTab(workspace, largeTab);
+    if (order === "before") finishHandshake();
+    expect(kvDelete).not.toHaveBeenCalled();
+    release();
+    await Promise.all([open, close]);
+    expect(live.size).toBe(0);
+  },
+);
 
 it.each(["before", "after"])(
   "preserves a close queued %s another family changes during a tab upload",
