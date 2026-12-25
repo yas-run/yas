@@ -619,6 +619,20 @@ function rebaseLeafSettings(
   return leaf;
 }
 
+/** A move and a resize can affect the same surviving frame independently. */
+function rebaseFrame(
+  base: LayoutRect,
+  local: LayoutRect,
+  remote: LayoutRect,
+): LayoutRect {
+  return {
+    x: local.x === base.x ? remote.x : local.x,
+    y: local.y === base.y ? remote.y : local.y,
+    width: local.width === base.width ? remote.width : local.width,
+    height: local.height === base.height ? remote.height : local.height,
+  };
+}
+
 /** Resize only the original split or frame. A peer can change a container's
  * direction or switch a pane to floating without changing any pane paths. */
 function rebaseLayoutNode(
@@ -743,16 +757,17 @@ function rebaseLayoutNode(
         return placed && !!placed.rect !== !!movedFrame.rect
           ? placed
           : movedFrame;
-      const frame =
-        placed && (layer || !sameLayoutRect(before.rect, placed.rect))
-          ? placed
-          : undefined;
       const edited = local.children[i];
       const node = rebaseLayoutNode(before.node, edited.node, child.node);
-      if (frame) return { ...frame, node };
+      if (placed && (layer || !!before.rect !== !!placed.rect))
+        return { ...placed, node };
       const next = { ...child, weight: weights[i], node };
       if (before.label !== edited.label) next.label = edited.label;
-      if (!sameLayoutRect(before.rect, edited.rect)) next.rect = edited.rect;
+      if (!sameLayoutRect(before.rect, edited.rect))
+        next.rect =
+          before.rect && edited.rect && child.rect
+            ? rebaseFrame(before.rect, edited.rect, child.rect)
+            : edited.rect;
       return next;
     }),
   };

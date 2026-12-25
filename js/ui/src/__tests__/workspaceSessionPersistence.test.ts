@@ -448,6 +448,32 @@ describe("workspace semantic persistence", () => {
     },
   );
 
+  it("keeps following peer resizes while a move of the same frame awaits a save", () => {
+    const target = {
+      patch: vi.fn<WorkspaceSessionPatchTarget["patch"]>(async () => {}),
+    };
+    const scene = (x: number, width: number) => {
+      const next = frames(x, 30, 50);
+      const root = next.layout!.root;
+      if (root.type !== "split") throw new Error("expected floating frames");
+      root.children[0].rect!.width = width;
+      return next;
+    };
+    const queue = new WorkspaceSessionPatchSequencer();
+    queue.reset(target, scene(10, 30));
+    const local = scene(20, 30);
+    const first = queue.receiveLayout(scene(10, 40), local);
+    expect(first).toEqual(scene(20, 40));
+    queue.submit(target, first!);
+    const [{ workspace }, base] = target.patch.mock.calls[0];
+    const latest = scene(10, 45);
+    expect({
+      ...latest,
+      ...rebaseWorkspacePatch(base!, workspace!, latest),
+    }).toEqual(scene(20, 45));
+    expect(queue.receiveLayout(latest, first!)).toEqual(scene(20, 45));
+  });
+
   it("follows repeated moves of a frame shifted by two competing tiling changes", () => {
     const baseline = frames(10, 30, 50);
     const { "0": a, "1": b, "2": c } = baseline.assignments;

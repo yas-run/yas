@@ -172,7 +172,10 @@ sends the tree, assignments and solo selection together. A partial edit
 such as a resize applies only while its original pane paths still exist.
 The store checks this on every CAS attempt so unrelated edits such as
 panel toggles can still commit. Resizes of separate splits and moves of
-different floating frames merge independently. If a floating window is
+different floating frames merge independently. For a single floating window,
+a move preserves a peer's changes to its size, even if they arrive mid-drag
+or during a save. Concurrent edits to the same coordinate or dimension
+keep the local value. If a floating window is
 replaced in its slot, a pending drag of the old window leaves the new
 window in place, even if it reused the old bounds or the same save tiles
 another window. Switching modes preserves concurrent font changes. Reordering

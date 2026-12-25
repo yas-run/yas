@@ -290,6 +290,8 @@ it.each([
       new DOMRect(0, 0, 1000, 800),
     );
     const [frames, setFrames] = createSignal([1n, 2n, 3n]);
+    // The peer also resizes the grouped frame and its inner split.
+    const resized = () => grouped === "horizontal" && frames().length === 2;
     const layout = createMemo<WorkspaceLayout>(() => ({
       name: "Floating",
       root:
@@ -309,17 +311,18 @@ it.each([
                             { node: { type: "leaf" }, weight: 1 },
                             {
                               node: { type: "leaf" },
-                              weight:
-                                grouped === "horizontal" &&
-                                frames().length === 2
-                                  ? 2
-                                  : 1,
+                              weight: resized() ? 2 : 1,
                             },
                           ],
                         }
                       : { type: "leaf" },
                   weight: 1,
-                  rect: { x: Number(id) * 20, y: 10, width: 12, height: 20 },
+                  rect: {
+                    x: Number(id) * 20,
+                    y: 10,
+                    width: id === 2n && resized() ? 20 : 12,
+                    height: 20,
+                  },
                 }),
               ),
             },
@@ -373,6 +376,7 @@ it.each([
     if (parked === 1n) {
       expect(frame(2).style.left).toBe("45%");
       expect(frame(3).style.zIndex).toBe("0");
+      if (grouped === "horizontal") expect(frame(2).style.width).toBe("20%");
     }
     // A small move must not snap the dragged frame to its own edge.
     document.dispatchEvent(pointer("pointermove", 455));
@@ -386,10 +390,12 @@ it.each([
       const root = change.mock.calls[0][0]!.root;
       if (root.type !== "split") throw new Error("missing floating workspace");
       expect(root.children.map(({ rect }) => rect?.x)).toEqual([45.5, 60]);
-      if (grouped === "horizontal")
+      if (grouped === "horizontal") {
+        expect(root.children[0].rect?.width).toBe(20);
         expect(root.children[0].node).toMatchObject({
           children: [{ weight: 1 }, { weight: 2 }],
         });
+      }
     }
   },
 );

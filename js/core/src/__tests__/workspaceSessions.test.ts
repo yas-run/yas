@@ -1752,6 +1752,44 @@ describe("WorkspaceSessionStore", () => {
     },
   });
 
+  it.each([
+    { operation: "move", first: 10 },
+    { operation: "resize", first: 10 },
+    { operation: "move", first: null },
+  ])(
+    "merges a move and resize of the same window across a CAS retry (local $operation, first frame at $first)",
+    async ({ operation, first }) => {
+      const backend = new FakeKvBackend();
+      const local = new WorkspaceSessionStore(backend.client());
+      const peer = new WorkspaceSessionStore(backend.client());
+      await Promise.all([local.start(), peer.start()]);
+      const initial = workspace(frames(10, 50));
+      initial.assignments = { "0": "terminal:dev:1", "1": "terminal:dev:2" };
+      const created = await local.create({ id: id(1), workspace: initial });
+      // Tiling the first window (null) leaves the second in its own slot.
+      const resized = (left: number | null, x: number) => {
+        const layout = frames(left, x);
+        layout.root.children[1].rect!.width = 45;
+        return layout;
+      };
+      const move = frames(first, 40);
+      const resize = resized(10, 50);
+      backend.beforeCasPut = async () => {
+        await peer.update(created.id, {
+          workspace: { layout: operation === "resize" ? move : resize },
+        });
+      };
+      const updated = await local.update(
+        created.id,
+        { workspace: { layout: operation === "resize" ? resize : move } },
+        initial,
+      );
+      expect(backend.conflicts).toBe(1);
+      expect(updated.workspace.layout).toEqual(resized(first, 40));
+      expect(backendRecord(backend, created.id)).toEqual(updated);
+    },
+  );
+
   it("keeps a peer's other floating frame when moving a window across a CAS retry", async () => {
     const backend = new FakeKvBackend();
     const local = new WorkspaceSessionStore(backend.client());

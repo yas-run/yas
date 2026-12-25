@@ -3824,7 +3824,7 @@ function WorkspaceScene(props: {
   // capture. Follow the frame key through both index and node changes.
   const [dragging, setDragging] = createSignal<{
     key: object;
-    rect: LayoutRect;
+    preview: (current: LayoutRect) => LayoutRect;
   } | null>(null, { ownedWrite: true });
   let previousLayerBox: DOMRect | null = null;
   let layerResizeFrame = 0;
@@ -3869,8 +3869,10 @@ function WorkspaceScene(props: {
 
   const rectOf = (child: LayoutChild, index: number): LayoutRect => {
     const live = dragging();
-    if (live && live.key === props.childKeys[index]) return live.rect;
-    return clampRect(child.rect ?? cascadeRect(index));
+    const rect = clampRect(child.rect ?? cascadeRect(index));
+    return live && live.key === props.childKeys[index]
+      ? live.preview(rect)
+      : rect;
   };
 
   const startDrag = createPointerDrag();
@@ -3885,37 +3887,40 @@ function WorkspaceScene(props: {
     const box = layer.getBoundingClientRect();
     const originX = event.clientX;
     const originY = event.clientY;
-    const move = (moved: PointerEvent) => {
-      const dx = percentOf(moved.clientX - originX, box.width);
-      const dy = percentOf(moved.clientY - originY, box.height);
+    // Apply the gesture to the latest watched frame, even if a peer
+    // resizes it between the final pointermove and pointerup.
+    const preview = (current: LayoutRect, dx: number, dy: number) => {
       const next =
         mode === "move"
-          ? { ...start, x: start.x + dx, y: start.y + dy }
-          : resizeFloatingRect(start, dx, dy, mode);
+          ? { ...current, x: start.x + dx, y: start.y + dy }
+          : resizeFloatingRect(current, dx, dy, mode);
       // Use a fixed physical capture radius so snapping feels the same on a
       // narrow phone and a desktop viewport. The stored geometry remains in
       // percentages.
       const snapX = percentOf(12, box.width);
       const snapY = percentOf(12, box.height);
       const neighbors = props.split.children.flatMap((child, at) => {
-        if (props.childKeys[at] === key || !isFrame(child)) return [];
+        if (props.childKeys[at] === key || !child.rect) return [];
         const occupied = floatingPaneIds(child.node, [...props.path, at]).some(
           (paneId) => props.assignments[paneId] != null,
         );
-        return occupied ? [rectOf(child, at)] : [];
+        return occupied ? [child.rect] : [];
       });
-      setDragging({
-        key,
-        rect: snapFloatingRect(next, mode, snapX, snapY, neighbors),
-      });
+      return snapFloatingRect(next, mode, snapX, snapY, neighbors);
+    };
+    const move = (moved: PointerEvent) => {
+      const dx = percentOf(moved.clientX - originX, box.width);
+      const dy = percentOf(moved.clientY - originY, box.height);
+      setDragging({ key, preview: (current) => preview(current, dx, dy) });
     };
     const done = (completed: boolean) => {
       const live = dragging();
       setDragging(null);
       if (!completed || !live) return;
       const at = props.childKeys.indexOf(live.key);
-      if (at >= 0 && isFrame(props.split.children[at]))
-        ctx.onRectChange(props.split, at, live.rect);
+      const rect = props.split.children[at]?.rect;
+      if (rect)
+        ctx.onRectChange(props.split, at, live.preview(clampRect(rect)));
     };
     if (startDrag(event, move, done)) ctx.onRaisePane(paneIdAt(index));
   };
@@ -4043,10 +4048,11 @@ function WorkspaceScene(props: {
             ctx.soloedPaneId != null && paneIds().includes(ctx.soloedPaneId);
           const hidden = () =>
             ctx.soloedPaneId != null && !paneIds().includes(ctx.soloedPaneId);
-          const rect = () =>
+          const rect = createMemo(() =>
             soloed()
               ? { x: 0, y: 0, width: 100, height: 100 }
-              : rectOf(child(), index());
+              : rectOf(child(), index()),
+          );
           const focused = () => holdsFocus(index());
           const title = () => {
             const value = assignment();
