@@ -2369,6 +2369,32 @@ describe("WorkspaceSessionStore", () => {
     expect(updated.workspace.parkedPlacements).toEqual({});
   });
 
+  it("keeps a peer's font edit when both clients restore the same terminal", async () => {
+    const backend = new FakeKvBackend();
+    const local = new WorkspaceSessionStore(backend.client());
+    const peer = new WorkspaceSessionStore(backend.client());
+    await Promise.all([local.start(), peer.start()]);
+    const ref = "terminal:dev:7";
+    const initial = workspace({ name: "Single", root: { type: "leaf" } });
+    initial.parkedPlacements = { [ref]: { mode: "tiled" } };
+    const created = await local.create({ id: id(1), workspace: initial });
+    const restore = { assignments: { "0": ref }, parkedPlacements: {} };
+    const layout = {
+      name: "Single",
+      root: { type: "leaf" as const, fontSize: 18 },
+    };
+    backend.beforeCasPut = async () => {
+      await peer.update(created.id, { workspace: { ...restore, layout } });
+    };
+    const updated = await local.update(
+      created.id,
+      { workspace: restore },
+      initial,
+    );
+    expect(backend.conflicts).toBe(1);
+    expect(updated.workspace).toEqual({ ...initial, ...restore, layout });
+  });
+
   it("preserves a peer's newly parked frame when restoring another window across a CAS retry", async () => {
     const backend = new FakeKvBackend();
     const local = new WorkspaceSessionStore(backend.client());

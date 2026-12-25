@@ -852,8 +852,10 @@ describe("workspace semantic persistence", () => {
   it.each([
     ["font", "row"],
     ["swap", "row"],
+    ["swap and font", "row"],
     ["font", "floating"],
     ["swap", "floating"],
+    ["swap and font", "floating"],
   ])(
     "keeps a terminal's font through a peer's %s edit and undo (%s)",
     (operation, mode) => {
@@ -868,7 +870,7 @@ describe("workspace semantic persistence", () => {
         return workspace;
       }
       const baseline = scene(false, 14);
-      const swapped = scene(true, 14);
+      const swapped = scene(true, operation === "swap and font" ? 16 : 14);
       const resized = scene(false, 18);
       const local = operation === "font" ? swapped : resized;
       const peer = operation === "font" ? resized : swapped;

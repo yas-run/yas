@@ -853,13 +853,26 @@ function rebasePaneSettings(
       const ref = mergedRefs[id];
       if (unchangedOwner(id)) return node;
       const oursWon = ref === localRefs[id];
-      const winner = oursWon ? leaf : other;
+      // Both clients restored the same view to this slot. It has no
+      // previous pane, so keep the settings already merged at this path.
+      if (
+        ref &&
+        oursWon &&
+        ref === remote.assignments[id] &&
+        !original?.has(ref)
+      )
+        return node;
       const before = original?.get(ref);
-      const alternate = (oursWon ? remoteLeaves : localLeaves).get(ref);
+      const localLeaf = localLeaves.get(ref);
+      const peerLeaf = remoteLeaves.get(ref);
+      // The pane's position and its settings are independent. A move by
+      // the peer must not give their font or command edits priority too.
       const settings =
-        before && alternate
-          ? rebaseLeafSettings(before, winner, alternate)
-          : winner;
+        before && localLeaf && peerLeaf
+          ? rebaseLeafSettings(before, localLeaf, peerLeaf)
+          : oursWon
+            ? leaf
+            : other;
       return sameLayoutTree(node, settings) ? node : settings;
     }
     const children = node.children.map((child) => {

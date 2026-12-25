@@ -222,7 +222,10 @@ through the move and any subsequent undo. This also applies when both
 clients move the terminal. The browser compares the font against the
 terminal's previous settings even if the destination had the same font.
 Font and command edits merge independently, so changing the font cannot
-restore a command a peer has removed.
+restore a command a peer has removed. Moving a terminal leaves the local
+edit in effect when both clients change the same setting. When both
+clients restore the same parked terminal to the same pane, restoring the
+assignment alone preserves settings already saved there.
 The browser tracks which panes were edited locally, including while
 an edit waits for the save timer or an earlier write. A temporary peer
 swap or replacement cannot expand that set, even when a queued save starts
