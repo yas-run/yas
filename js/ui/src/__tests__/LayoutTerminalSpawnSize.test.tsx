@@ -14,6 +14,7 @@ import {
   tabWorkspaceRef,
   webAssignment,
 } from "../layout/store";
+import { TILE_DND_MIME } from "../ide/tileDrag";
 import { tabId } from "../ide/tabRegistry";
 import { handlePrefixKey } from "../keyPrefix";
 
@@ -167,6 +168,7 @@ function mountLayout(
         onOpenTabInPane={(fn) => {
           group = fn;
         }}
+        onDropTile={(value, paneId) => group(value, paneId)}
         onMoveToPane={(fn) => {
           move = fn;
         }}
@@ -763,6 +765,47 @@ it.each(["live", "reserved"])(
     expect(mounted.assignments()).toEqual({ "0": surface, "1": "old" });
   },
 );
+
+it("uses the current drop edge after a watched split shrinks the target", () => {
+  const mounted = mountLayout(true);
+  mounted.arrive(2n);
+  mounted.arrive(3n);
+  const target = document.querySelector<HTMLElement>('[data-yas-pane-id="0"]')!;
+  target.getBoundingClientRect = () =>
+    new DOMRect(0, 0, target.clientWidth, 400);
+  const assignment = surfaceAssignment("dev", 3n);
+  const drag = (type: string) => {
+    const event = new MouseEvent(type, {
+      bubbles: true,
+      clientX: 390,
+      clientY: 200,
+    });
+    Object.defineProperty(event, "dataTransfer", {
+      value: {
+        types: [TILE_DND_MIME],
+        getData: (key: string) => (key === TILE_DND_MIME ? assignment : ""),
+      },
+    });
+    target.dispatchEvent(event);
+    flush();
+  };
+  drag("dragover");
+  mounted.restore(
+    {
+      "0": terminalWorkspaceRef("dev", 1n),
+      "1": surfaceWorkspaceRef("dev", 2n),
+    },
+    commandBeside(""),
+  );
+  expect(target.isConnected).toBe(true);
+  // The pointer is now on the right edge of the original pane.
+  drag("drop");
+  expect(mounted.assignments()).toEqual({
+    "0": "old",
+    "1": assignment,
+    "2": surfaceAssignment("dev", 2n),
+  });
+});
 
 it("releases a duplicate web command when a peer already reserved its URL", async () => {
   const mounted = mountLayout(false);

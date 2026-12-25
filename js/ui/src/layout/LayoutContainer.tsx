@@ -3493,9 +3493,10 @@ function LeafPane(props: PaneContentProps) {
       }}
       onDrop={(e) => {
         const assignment = tileDragAssignment(e);
-        const zone = tileDropZone() ?? dropZone(e);
         setTileDropZone(null);
         if (assignment && ctx.onDropTile) {
+          // A watched split may have resized this pane since the last dragover.
+          const zone = dropZone(e);
           e.preventDefault();
           e.stopPropagation();
           const sourcePaneId = paneDragSource(e) ?? undefined;

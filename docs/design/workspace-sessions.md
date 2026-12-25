@@ -338,7 +338,8 @@ Dragging a view into another pane or onto the dock follows that view when
 a peer moves it during the drag. If the peer parks the dragged view, a
 center drop still groups it with the target, even while the target is
 waiting for its resource. If a peer restores a dragged dock item, a center
-drop moves that existing pane into the target group.
+drop moves that existing pane into the target group. The browser uses
+the target's bounds at drop time, even if a peer resized it during the drag.
 
 ## Bootstrap
 
