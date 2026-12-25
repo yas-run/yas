@@ -314,6 +314,33 @@ it("does not overwrite a peer panel toggle while restoring its layout", async ()
   expect(workspace?.panels?.debugOpen).toBeUndefined();
 });
 
+it("saves edits within a second while a pane stays unresolved", async () => {
+  const { resize, patch } = mountSplit(false);
+  state.layoutProps!.onAssignmentsChange({
+    assignments: {
+      "0": manageAssignment("dev"),
+      "1": webAssignment("dev", "https://example.test/"),
+    },
+  });
+  await vi.advanceTimersByTimeAsync(1_000);
+  patch.mockClear();
+  state.layoutProps!.onAssignmentsResolved(false);
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(patch).not.toHaveBeenCalled();
+  // Keep editing, so that a debounce would never fire.
+  for (let weight = 2; weight <= 6; weight++) {
+    state.layoutProps!.onLayoutChange(resize(weight));
+    await vi.advanceTimersByTimeAsync(300);
+  }
+  expect(patch).toHaveBeenCalledOnce();
+  expect(patch.mock.calls[0][0].workspace?.layout).toEqual(resize(5));
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(patch).toHaveBeenCalledTimes(2);
+  expect(patch.mock.calls[1][0].workspace?.layout).toEqual(resize(6));
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(patch).toHaveBeenCalledTimes(2);
+});
+
 it.each(["dispose", "detach"])(
   "does not drain a partial layout during restoration (%s)",
   async (event) => {

@@ -1,6 +1,7 @@
 import type { WebPaneHostRegistrar } from "../WebPaneHost";
 import type { SurfaceTouchMode, SurfaceZoomMode } from "../storage";
 import type { SpatialDirection } from "./spatialNavigation";
+import type { FloatingScene } from "./floatingProjection";
 /** Shared context for the layout tree's provider and consumers. */
 
 import { createContext, useContext } from "solid-js";
@@ -38,13 +39,10 @@ export interface LayoutTreeCtx {
     indexB: number,
     fraction: number,
   ) => void;
-  /** Move or resize one floating window, in percent of the viewport. */
+  /** Move or resize one floating window, in its shared percentages. */
   onRectChange: (split: LayoutSplit, index: number, rect: LayoutRect) => void;
-  /** Rebase every floating window atomically after its viewport changes. */
-  onRectsChange: (
-    split: LayoutSplit,
-    rects: readonly (LayoutRect | null)[],
-  ) => void;
+  /** Publish how this client draws the floating windows, null on unmount. */
+  onFloatingScene: (scene: FloatingScene | null) => void;
   /**
    * Stacking order for floating windows: higher is nearer the viewer.
    *

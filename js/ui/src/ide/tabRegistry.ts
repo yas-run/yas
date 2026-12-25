@@ -86,6 +86,35 @@ const mutations = new WeakMap<
   YasWorkspaceConnection,
   Map<string, Promise<bigint | undefined>>
 >();
+// The newest open or close of each key. An older close must not be sent
+// again after a reconnect once the user has reopened the tab.
+const newest = new WeakMap<YasWorkspaceConnection, Map<string, symbol>>();
+
+/** Wait for a reset connection to come back. False if it never can, or if
+ * the caller no longer needs it. */
+function reconnected(
+  workspace: YasWorkspace,
+  connectionId: ConnectionId,
+  wanted: () => boolean,
+): Promise<boolean> {
+  const state = () =>
+    !wanted()
+      ? false
+      : workspace.getSnapshot().connections.find((c) => c.id === connectionId)
+            ?.ready
+        ? true
+        : undefined;
+  const now = state();
+  if (now !== undefined) return Promise.resolve(now);
+  return new Promise((resolve) => {
+    const release = workspace.subscribe(() => {
+      const next = state();
+      if (next === undefined) return;
+      release();
+      resolve(next);
+    });
+  });
+}
 
 async function mutateTab(
   workspace: YasWorkspace,
@@ -102,18 +131,30 @@ async function mutateTab(
   if (!pending) mutations.set(connection, (pending = new Map()));
   // KV can already be waiting for HELLO. Keep the queue across that
   // handshake and unrelated family changes, but retire it on disconnect.
+  let lost = false;
   const unsubscribe = connection.session?.onInvalidation(({ family }) => {
-    if (family === undefined && mutations.get(connection) === pending)
-      mutations.delete(connection);
+    if (family !== undefined) return;
+    lost = true;
+    if (mutations.get(connection) === pending) mutations.delete(connection);
   });
   const previous = pending.get(key);
+  const operation = Symbol(action);
+  let latest = newest.get(connection);
+  if (!latest) newest.set(connection, (latest = new Map()));
+  latest.set(key, operation);
+  // A replacement connection under the same name can be a different host.
+  const wanted = () =>
+    workspace.getConnection(connectionId) === connection &&
+    latest.get(key) === operation;
   const apply = async () => {
-    if (
-      previous &&
-      (workspace.getConnection(connectionId) !== connection ||
-        mutations.get(connection) !== pending)
-    )
+    if (previous && workspace.getConnection(connectionId) !== connection)
       return;
+    if (previous && mutations.get(connection) !== pending) {
+      // The reset can hide whether the upload ahead of this close reached
+      // the server. Send the close on the new session, or the tab returns.
+      if (action === "open") return;
+      if (!(await reconnected(workspace, connectionId, wanted))) return;
+    }
     let revision: bigint | undefined;
     const onCommitted = (value: bigint) => {
       revision = value;
@@ -122,7 +163,25 @@ async function mutateTab(
       await workspace.kvPut(connectionId, key, textEncoder.encode(bare), {
         onCommitted,
       });
-    else await workspace.kvDelete(connectionId, key, { onCommitted });
+    else
+      for (;;) {
+        lost = false;
+        try {
+          await workspace.kvDelete(connectionId, key, { onCommitted });
+          break;
+        } catch (error) {
+          // Retry only if the connection went away under the request. The
+          // server's own refusal would just repeat.
+          const live = workspace
+            .getSnapshot()
+            .connections.find((c) => c.id === connectionId)?.ready;
+          if (
+            (live && !lost) ||
+            !(await reconnected(workspace, connectionId, wanted))
+          )
+            throw error;
+        }
+      }
     return revision;
   };
   const write = previous ? previous.then(apply, apply) : apply();
@@ -132,12 +191,22 @@ async function mutateTab(
   } finally {
     unsubscribe?.();
     if (pending.get(key) === write) pending.delete(key);
+    if (latest.get(key) === operation) latest.delete(key);
   }
 }
 
 /** A failed registration leaves the tab in the local fallback list. */
 export function registerTab(workspace: YasWorkspace, assignment: string) {
   return mutateTab(workspace, assignment, "open").catch(() => undefined);
+}
+
+/** Drop a registration known only by the short id in a workspace layout. */
+export function unregisterTabId(
+  workspace: YasWorkspace,
+  connectionId: ConnectionId,
+  id: string,
+): void {
+  void workspace.kvDelete(connectionId, tabKey(id)).catch(() => {});
 }
 
 /** Keep the tab hidden until this mutation and the registry watch agree. */

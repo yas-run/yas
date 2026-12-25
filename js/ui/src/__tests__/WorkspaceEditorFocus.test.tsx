@@ -853,6 +853,37 @@ it.each(["hide", "detach"])(
   },
 );
 
+it("keeps a launching terminal's pane when another edit is saved without it", async () => {
+  const { current, publish, patch } = await mountWatchedPane(
+    terminalWorkspaceRef("dev", 1n),
+  );
+  // The store publishes the merged record before the save resolves.
+  patch.mockImplementation(async ({ workspace }) => {
+    publish({
+      ...current(),
+      workspace: { ...current().workspace, ...workspace } as ReturnType<
+        typeof current
+      >["workspace"],
+    });
+  });
+  key("b", true);
+  key("Enter");
+  await vi.advanceTimersByTimeAsync(50);
+  expect(state.workspace.createSession).toHaveBeenCalledOnce();
+  const panes = () => document.querySelectorAll("[data-yas-pane-id]").length;
+  expect(panes()).toBe(2);
+  dropBesideFirstPane("editor:dev:/src/example.ts", "left");
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(panes()).toBe(3);
+  expect(patch).toHaveBeenCalledOnce();
+  expect(Object.values(current().workspace.assignments).sort()).toEqual(
+    [
+      tabWorkspaceRef("dev", tabId("editor:/src/example.ts")),
+      terminalWorkspaceRef("dev", 1n),
+    ].sort(),
+  );
+});
+
 it("registers and parks a local editor while another tab is loading", async () => {
   const put = vi.spyOn(state.workspace, "kvPut");
   const pending = tabId("editor:/src/pending.ts");

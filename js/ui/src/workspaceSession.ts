@@ -204,6 +204,8 @@ export function createWorkspaceSessionController(
     key: string;
     error: string;
     retry: () => Promise<unknown>;
+    /** The workspace it belongs to, if it failed after the user left. */
+    detachedFrom?: string;
   }
   const [failedActions, setFailedActions] = createSignal<FailedAction[]>([]);
   const clearFailure = (key: string) =>
@@ -219,6 +221,22 @@ export function createWorkspaceSessionController(
       { key, error: message(cause), retry },
       ...actions.filter((action) => action.key !== key),
     ]);
+  // The workspace on screen comes first, so its Retry never changes meaning
+  // when an earlier workspace finishes saving.
+  const rememberDetachedFailure = (
+    key: string,
+    { id, name }: StoredWorkspaceSession,
+    cause: unknown,
+    retry: () => Promise<unknown>,
+  ) =>
+    setFailedActions((actions) => [
+      ...actions.filter((action) => action.key !== key),
+      { key, error: `${name}: ${message(cause)}`, retry, detachedFrom: id },
+    ]);
+  const retainFailures = (keep: (action: FailedAction) => boolean) =>
+    setFailedActions((actions) =>
+      actions.every(keep) ? actions : actions.filter(keep),
+    );
   const error = createMemo(
     () =>
       actionError() ??
@@ -256,6 +274,10 @@ export function createWorkspaceSessionController(
     string,
     () => Promise<StoredWorkspaceSession>
   >();
+  // Returning to a workspace attaches it again while its earlier attachment
+  // can still be saving. Neither may replace or clear the other's Retry.
+  const attachmentKeys = new WeakMap<WorkspaceSessionAttachmentLike, number>();
+  let attachments = 0;
 
   const updateDeviceSnapshot = () => {
     if (disposed) return;
@@ -299,6 +321,13 @@ export function createWorkspaceSessionController(
   const syncStore = () => {
     const snapshot = options.store.getSnapshot();
     setCatalogue(snapshot.sessions);
+    // Deleting a workspace leaves nothing to retry.
+    if (snapshot.status === "ready") {
+      const ids = new Set(snapshot.sessions.map((session) => session.id));
+      retainFailures(
+        ({ detachedFrom }) => detachedFrom == null || ids.has(detachedFrom),
+      );
+    }
     const invalidWarnings = (snapshot.invalidRecords ?? []).map(
       (record) => `${record.key}: ${record.message}`,
     );
@@ -429,7 +458,7 @@ export function createWorkspaceSessionController(
       setCurrent(null);
       setBinding(null);
       setRestoring(false);
-      setFailedActions([]);
+      retainFailures((action) => action.detachedFrom != null);
     }
   };
 
@@ -478,29 +507,37 @@ export function createWorkspaceSessionController(
     return updated.workspace;
   };
 
-  // Cleanup can drain writes after a switch, even after reattaching the
-  // same ID. Only the binding that owns Retry can replace or clear it.
+  // Cleanup can drain writes after a switch, when no UI is left to notice
+  // that the last one failed. Report it beside the current workspace's own.
   const runRetriableMutation = async (
     owner: WorkspaceSessionAttachmentLike,
-    key: string,
+    action: string,
     mutate: () => Promise<StoredWorkspaceSession>,
     retry: () => Promise<unknown>,
     previous?: Promise<void>,
+    // A disposed UI cannot resample its layout. Send the same edit again.
+    replay = retry,
   ) => {
+    const key = `${attachmentKeys.get(owner)}:${action}`;
     // Supersede Retry as soon as the user requests a change. The write
     // itself may wait behind a different remote for this workspace.
-    if (owner === attachment) {
-      latestMutation.set(key, mutate);
-      setActionError(null);
-      clearFailure(key);
-    }
+    latestMutation.set(key, mutate);
+    if (owner === attachment) setActionError(null);
+    clearFailure(key);
     try {
       if (previous) await previous;
       const stored = await runMutation(mutate);
       if (owner === attachment) return stored;
     } catch (cause) {
-      if (owner === attachment && latestMutation.get(key) === mutate)
-        rememberFailure(key, cause, retry);
+      if (latestMutation.get(key) === mutate) {
+        const stored = options.store
+          .getSnapshot()
+          .sessions.find((session) => session.id === owner.id);
+        if (owner === attachment) rememberFailure(key, cause, retry);
+        // Nothing is left to save if the workspace itself was deleted.
+        else if (stored && !disposed)
+          rememberDetachedFailure(key, stored, cause, replay);
+      }
       throw cause;
     } finally {
       if (latestMutation.get(key) === mutate) latestMutation.delete(key);
@@ -519,6 +556,8 @@ export function createWorkspaceSessionController(
       () => options.store.update(owner.id, value, base),
       // The live queue may undo or rebase a failed edit before Retry.
       retry ?? (() => patchSession(owner, value, base)),
+      undefined,
+      () => patchSession(owner, value, base),
     );
 
   const enqueueRemoteActiveFor = (
@@ -583,6 +622,7 @@ export function createWorkspaceSessionController(
     }
 
     setActionError(null);
+    const dismissed = new Set(failedActions());
     let next: WorkspaceSessionAttachmentLike | null = null;
     try {
       next = await options.store.attach(id);
@@ -623,6 +663,7 @@ export function createWorkspaceSessionController(
       attachment?.detach();
       const owner = next;
       attachment = owner;
+      attachmentKeys.set(owner, ++attachments);
       unsubscribeAttachment = owner.subscribe(() => syncAttachment(owner));
       // Assert the new binding's hydration barrier only after swapping the
       // attachment identity. The old binding can no longer clear this gate.
@@ -647,7 +688,11 @@ export function createWorkspaceSessionController(
           if (attachment === owner) setRestoring(false);
         },
       });
-      setFailedActions([]);
+      // Moving on dismisses the failures already on screen. The workspace
+      // being left can still fail its last save, now or while attaching.
+      retainFailures(
+        (action) => action.detachedFrom != null && !dismissed.has(action),
+      );
       writeWorkspaceSessionUrl(value.id, mode);
       setManagerOpen(false);
     } catch (cause) {

@@ -873,7 +873,9 @@ function rebasePaneSettings(
           : oursWon
             ? leaf
             : other;
-      return sameLayoutTree(node, settings) ? node : settings;
+      // Layout edits track panes by leaf identity. The pane this terminal
+      // left may still hold the same object, so two panes must not share it.
+      return sameLayoutTree(node, settings) ? node : { ...settings };
     }
     const children = node.children.map((child) => {
       const next = visit(child.node);

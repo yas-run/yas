@@ -99,3 +99,69 @@ test("devices attached to one workspace share live pane changes", async ({
     await peer.close();
   }
 });
+
+test("a device's viewport does not move another device's floating window", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  await openFreshWorkspace(page);
+  await expect(page.getByRole("status", { name: "Connected" })).toBeVisible();
+  const id = await page.evaluate(() =>
+    localStorage.getItem("yas.workspaceSession"),
+  );
+  const peer = await browser.newPage({
+    baseURL,
+    viewport: { width: 900, height: 800 },
+  });
+  try {
+    await peer.goto(`/#workspace=${id}&psk=test-secret`);
+    await expect(peer.getByRole("status", { name: "Connected" })).toBeVisible();
+    await createTerminal(page);
+    await expect(visibleTerminals(peer)).toHaveCount(1);
+    await split(page, peer);
+    await page.locator('[data-yas-pane-action="floating"]').first().click();
+    const frame = (client: Page) =>
+      client.locator("[data-yas-floating-frame-index]");
+    await expect(frame(page)).toHaveCount(1);
+    await expect(frame(peer)).toHaveCount(1);
+
+    const bounds = async (client: Page) => (await frame(client).boundingBox())!;
+    const original = await bounds(page);
+    const peerOriginal = await bounds(peer);
+
+    // A software keyboard leaves less height than the window needs, then
+    // closes again.
+    await peer.setViewportSize({ width: 900, height: 280 });
+    await expect
+      .poll(async () => (await bounds(peer)).height)
+      .toBeLessThan(peerOriginal.height);
+    // Allow time for a save to reach the other device.
+    await page.waitForTimeout(500);
+    expect(await bounds(page)).toEqual(original);
+    await peer.setViewportSize({ width: 900, height: 800 });
+    await expect.poll(() => bounds(peer)).toEqual(peerOriginal);
+    await page.waitForTimeout(500);
+    expect(await bounds(page)).toEqual(original);
+
+    // Moving the window from the smaller viewport is shared, without the
+    // height that was clamped to fit it.
+    await peer.setViewportSize({ width: 900, height: 280 });
+    await expect
+      .poll(async () => (await bounds(peer)).height)
+      .toBeLessThan(peerOriginal.height);
+    await frame(peer)
+      .locator("[data-yas-pane-id]")
+      .dispatchEvent("pointerdown");
+    await paneCommand(peer, "Shift+ArrowLeft");
+    await expect
+      .poll(async () => (await bounds(page)).x)
+      .toBeLessThan(original.x);
+    const moved = await bounds(page);
+    expect(moved.y).toBeCloseTo(original.y, 0);
+    expect(moved.width).toBeCloseTo(original.width, 0);
+    expect(moved.height).toBeCloseTo(original.height, 0);
+  } finally {
+    await peer.close();
+  }
+});

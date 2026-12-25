@@ -628,6 +628,98 @@ describe("workspace controller", () => {
     },
   );
 
+  it("offers to retry the last save of a workspace the user has left", async () => {
+    const store = new FakeStore([
+      record(A, "One", 20),
+      record(B, "Two", 10),
+      record(C, "Three", 5),
+    ]);
+    const { controller, dispose } = setup(
+      store,
+      `#session=${A}`,
+      new FakeDeviceStore(new FakeDeviceBackend(device([A, B, C]))),
+    );
+    await controller.start();
+    const old = controller.binding()!;
+    await controller.select(B);
+    const edit = { workspace: { panels: { debugOpen: true } } };
+    const resample = vi.fn(async () => {});
+    store.updateFailure = new Error("offline");
+    await expect(old.patch(edit, undefined, resample)).rejects.toThrow(
+      "offline",
+    );
+    expect(controller.error()).toBe("One: offline");
+
+    // The workspace on screen reports first, and keeps its own Retry.
+    store.updateFailure = new Error("active save failed");
+    await expect(
+      controller.binding()!.patch({ name: "Current" }),
+    ).rejects.toThrow("active save failed");
+    expect(controller.error()).toBe("active save failed");
+    await controller.retry();
+    expect(controller.error()).toBe("One: offline");
+
+    // A failed switch leaves the message up.
+    store.attachmentMissing.add(C);
+    await expect(controller.select(C)).rejects.toThrow();
+    store.attachmentMissing.delete(C);
+    // Reselecting the tab dismisses the switch error above it.
+    await controller.select(B);
+    expect(controller.error()).toBe("One: offline");
+    store.updateFailure = new Error("still offline");
+    await expect(controller.retry()).rejects.toThrow("still offline");
+    expect(controller.error()).toBe("One: still offline");
+    await controller.retry();
+    expect(controller.error()).toBeNull();
+    // The disposed UI cannot be sampled again, so the edit itself is resent.
+    expect(resample).not.toHaveBeenCalled();
+    expect(
+      store.sessions.find(({ id }) => id === A)?.workspace.panels.debugOpen,
+    ).toBe(true);
+    expect(controller.current()?.id).toBe(B);
+    controller.dispose();
+    dispose();
+  });
+
+  it.each(["switch", "delete", "return"])(
+    "settles a failed final save on %s",
+    async (action) => {
+      const store = new FakeStore([
+        record(A, "One", 20),
+        record(B, "Two", 10),
+        record(C, "Three", 5),
+      ]);
+      const { controller, dispose } = setup(
+        store,
+        `#session=${A}`,
+        new FakeDeviceStore(new FakeDeviceBackend(device([A, B, C]))),
+      );
+      await controller.start();
+      const old = controller.binding()!;
+      await controller.select(B);
+      const fail = async () => {
+        store.updateFailure = new Error("offline");
+        await expect(old.patch({ name: "One" })).rejects.toThrow("offline");
+        expect(controller.error()).toBe("One: offline");
+      };
+      if (action === "return") {
+        // The new attachment for the same workspace never saw this edit.
+        await controller.select(A);
+        await fail();
+        await controller.binding()!.patch({ name: "One" });
+        expect(controller.error()).toBe("One: offline");
+        await controller.retry();
+      } else {
+        await fail();
+        if (action === "switch") await controller.select(C);
+        else await controller.delete(A);
+      }
+      expect(controller.error()).toBeNull();
+      controller.dispose();
+      dispose();
+    },
+  );
+
   it.each(["patch", "rename", "remote"])(
     "keeps a newer watched layout when a %s response arrives late",
     async (operation) => {

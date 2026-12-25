@@ -457,7 +457,11 @@ it.each(["watch", "catalogue", "catalogue after reboot"])(
     if (first === "watch") arrive(11n);
     await vi.advanceTimersByTimeAsync(300);
     expect(windowIds("[data-yas-pane-id]")).toEqual([11n, 7n]);
-    expect(windowIds("[data-yas-pane-focused]")).toEqual([7n]);
+    // A window that had already taken focus here keeps it where the peer put
+    // it. One that arrives into the peer's placement does not take focus.
+    expect(windowIds("[data-yas-pane-focused]")).toEqual([
+      first === "watch" ? 7n : 11n,
+    ]);
     expect(session.patch).not.toHaveBeenCalled();
   },
 );
@@ -540,7 +544,7 @@ it.each(["both placed", "one placed", "one still loading"])(
       flush();
     }
     expect(windowIds("[data-yas-pane-id]")).toEqual([11n, 7n, 13n]);
-    expect(windowIds("[data-yas-pane-focused]")).toEqual([both ? 7n : 13n]);
+    expect(windowIds("[data-yas-pane-focused]")).toEqual([13n]);
     if (both) expect(session.patch).not.toHaveBeenCalled();
     else {
       expect(session.patch).toHaveBeenCalledOnce();

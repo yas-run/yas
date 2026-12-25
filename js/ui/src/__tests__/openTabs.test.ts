@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createRoot, createSignal } from "solid-js";
 import { createOpenTabs } from "../ide/openTabs";
 
@@ -149,6 +149,40 @@ describe("createOpenTabs", () => {
       dispose();
     },
   );
+
+  it("keeps retrying a failed watch slowly until the server recovers", async () => {
+    vi.useFakeTimers();
+    try {
+      const { workspace, watches } = fakeWorkspace();
+      const open = workspace.watchKv.bind(workspace);
+      let failing = true;
+      const watchKv = vi.fn<typeof open>((...args) =>
+        failing ? Promise.reject(new Error("limit")) : open(...args),
+      );
+      workspace.watchKv = watchKv;
+      const { tabs, dispose } = createRoot((dispose) => ({
+        tabs: createOpenTabs(workspace as never, () => [conn("box")]),
+        dispose,
+      }));
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(watchKv).toHaveBeenCalledTimes(6);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(watchKv).toHaveBeenCalledTimes(6);
+      failing = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(watchKv).toHaveBeenCalledTimes(7);
+      const watch = watches.get("box")!;
+      watch.live.set("tabs/aaaa1111", entry("web:localhost:8080", 1n));
+      watch.push();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(tabs()).toHaveLength(1);
+      dispose();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(watchKv).toHaveBeenCalledTimes(7);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("ignores connections that are not ready or lack kv", async () => {
     const { workspace, watches } = fakeWorkspace();

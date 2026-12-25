@@ -239,7 +239,11 @@ includes only the original edits and any later local changes. A manual retry
 samples the current layout so an undo or a peer's subsequent placement can
 cancel the failed edit. After a workspace switch, outstanding saves still
 finish against their original workspace. Only the active attachment can
-change the error and retry action shown for its edits. Layout saves, device
+change the error and retry action shown for its edits. If a save fails after
+the user has left its workspace, the browser names that workspace in the error
+and lists it after the active workspace's own failures. Its retry sends the
+same edit to the original workspace. Switching again or deleting that workspace
+dismisses the error. Layout saves, device
 reattachment and changes to individual remotes have independent retries.
 The browser shows the most recent failure first. Toggling a remote again
 supersedes its previous retry as soon as the new change is queued.
@@ -247,6 +251,15 @@ If reattaching the current workspace fails, the browser keeps it open
 for retry. An explicit detach or a switch to another workspace still wins.
 Parked placements merge by resource reference, so restoring one window
 keeps the saved frame of a window parked by a peer.
+
+Everyone attached to a workspace shares its floating frames, but each browser
+has its own viewport. A software keyboard, dock or window resize keeps the
+windows in place on that device without saving new frames. The browser keeps
+the shared frame along with the viewport it was first shown in. Moving a
+window while the viewport is smaller converts only the edited coordinates back
+to that viewport, so a size clamped to fit is not saved. If the edit is made in
+a viewport that extends past the original one, that viewport takes its place.
+A peer's edit is shown relative to the same reference.
 
 The store reuses cached documents when the watch reports the same content
 hash and size. It checks an unexpected or missing watch entry against the server
@@ -268,12 +281,19 @@ remote cannot delay removal of a closed terminal or window on a ready
 connection. Arrow keys and Tab shortcuts can move focus out of a reserved
 pane and skip other unresolved panes.
 A center drop on a reserved pane groups the new view with the pending one.
+A pane waits for a connection's catalogue only if the layout naming it could
+be newer than that catalogue. When a remote connects or reconnects, its first
+complete catalogue releases the panes of terminals and windows that no longer
+exist. Closing a reserved pane closes its terminal or window once the catalogue
+lists it, unless the server has restarted in the meantime, and removes the
+registration of its tab.
 A missing tab keeps its pane until the registry entry arrives or the pane is
 reassigned or removed. A pending lookup follows the tab as it moves.
 If the lookup misses a large web tab, the browser reads it again when the
 registry reports its metadata. Replacing a connection starts a fresh lookup
 even if the remote name and generation match. If the registry watch fails
-to open or closes, the browser retries up to five times. A complete snapshot
+to open or closes, the browser retries five times in quick succession and then
+every 30 seconds. A complete snapshot
 or a new connection resets the retry count. Once the watch supplies the tab,
 the browser can save edits without
 waiting for the lookup. Resolving a tab from the registry leaves its recency
@@ -283,13 +303,16 @@ terminal launches. A parked web page keeps its iframe while a restore
 waits for the tab registry or the registry watch recovers. Only live
 registry entries can resolve new panes. Each host keeps its last complete
 tab list across reconnects, including deletions received before a reset.
-Exhausting watch retries leaves existing dock previews mounted.
+Existing dock previews stay mounted while the watch is being retried.
 Closing a preview while its pane awaits a lookup releases that pane.
 A late lookup result cannot reopen the closed view. The browser sends opens
 and closes for each tab in order, so closing a tab during an upload still
 removes its registration. This ordering also applies to opens and closes
 queued before the initial handshake. Changes to other protocol families
-keep that ordering intact. A new connection starts its own queue. Other
+keep that ordering intact. A new session starts its own queue. If the
+connection resets before a close is confirmed, the browser sends it again once
+the same connection is ready, unless the tab has been reopened. It never sends
+the close to a connection that replaces it under the same name. Other
 tabs can update independently.
 Cycling skips tabs that are waiting for confirmation of a local close.
 Opening a reserved tab locally fills its existing pane. A peer closing the
@@ -321,7 +344,9 @@ If the watch delivers a peer change during a failed save, the browser
 reapplies that change before sending queued edits. An acknowledgement
 of the earlier save leaves the new window queued. If the user has since
 selected another pane, reapplying the automatic placement preserves that
-selection.
+selection. A new window that already has focus keeps it when the peer placed
+the window elsewhere. Focus returns to the previous pane only if the peer
+parked or closed the window.
 
 Discrete edits publish after the current UI turn. During a resize, the
 browser sends the latest geometry at most once per 50 ms. Peer updates
@@ -329,13 +354,15 @@ preserve the resize deadline while panes are remapped. If a peer opens
 a tab that is still loading at the deadline, the browser sends the pending
 resize using the peer's saved pane references. Hiding or detaching the
 workspace flushes that edit immediately. This also covers edits made while
-a pane waits for its resource or a terminal launch. The browser leaves out
+a pane waits for its resource or a terminal launch. If the wait lasts more than
+a second, the browser saves them anyway, so an unreachable remote cannot keep
+edits from other devices. The browser leaves out
 panes reserved for launches and keeps the references of unresolved panes.
 If the stored result of a save differs from the layout the browser predicted,
 the browser checks the latest attached layout. A delayed save response
 cannot undo a newer change from the watch.
 
-Initial hydration and terminal creation hold back incomplete layouts.
+Initial hydration holds back incomplete layouts.
 When leaving a workspace during its initial restore, the browser can still
 save a divider adjustment if the pane paths and assignments match the
 stored layout after removing local reservations.

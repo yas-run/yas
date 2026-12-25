@@ -1688,6 +1688,42 @@ describe("workspace semantic persistence", () => {
     sequencer.dispose();
   });
 
+  it("gives each pane its own leaf when a peer's font follows a moved terminal", () => {
+    // Layout edits find panes by leaf identity, so a shared leaf would apply
+    // the next split or move to the wrong one.
+    const row = (...fontSizes: (number | undefined)[]) => ({
+      name: "Row",
+      root: {
+        type: "split" as const,
+        direction: "horizontal" as const,
+        children: fontSizes.map((fontSize) => ({
+          node: { type: "leaf" as const, ...(fontSize && { fontSize }) },
+          weight: 1,
+        })),
+      },
+    });
+    const initial: WorkspaceSessionWorkspace = {
+      ...state(),
+      layout: row(undefined, undefined, undefined),
+      assignments: { "0": "a", "1": "b", "2": "c" },
+    };
+    const sequencer = new WorkspaceSessionPatchSequencer();
+    sequencer.reset({ patch: async () => {} }, initial);
+    // A peer zooms B and C while this client moves A to the end.
+    const next = sequencer.receiveLayout(
+      { ...initial, layout: row(undefined, 16, 16) },
+      {
+        ...initial,
+        layout: row(undefined, undefined, undefined),
+        assignments: { "0": "b", "1": "c", "2": "a" },
+      },
+    )!;
+    expect(next.assignments).toEqual({ "0": "b", "1": "c", "2": "a" });
+    expect(next.layout).toEqual(row(16, 16, undefined));
+    const leaves = enumeratePanes(next.layout!.root).map(({ leaf }) => leaf);
+    expect(new Set(leaves).size).toBe(3);
+  });
+
   it("drains a newer snapshot after unmount instead of abandoning it", async () => {
     const stored = state();
     const first = state();

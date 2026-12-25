@@ -91,7 +91,12 @@ import {
   tileDragAssignment,
 } from "../ide/tileDrag";
 import type { OpenTab } from "../ide/openTabs";
-import { resolveTab, stripConn, tabId } from "../ide/tabRegistry";
+import {
+  resolveTab,
+  stripConn,
+  tabId,
+  unregisterTabId,
+} from "../ide/tabRegistry";
 import { ResizeHandle } from "./ResizeHandle";
 import {
   PaneSlot,
@@ -133,6 +138,7 @@ import {
   togglePaneFloating,
   type FloatingDragMode,
   type FloatingResizeEdge,
+  type FloatingViewport,
   type PanePlacement,
 } from "./floatingWindow";
 import {
@@ -161,6 +167,11 @@ import {
   type LayoutMutation,
   type TiledLayout,
 } from "./swayLayout";
+import {
+  createFrameProjection,
+  sameViewport,
+  type FloatingScene,
+} from "./floatingProjection";
 import { terminalFocusRequest } from "./terminalFocus";
 import {
   mergeUniquePaneAssignments,
@@ -187,6 +198,19 @@ function resolveLeafFontSize(leaf: LayoutLeaf, baseFontSize: number): number {
     resolved = baseFontSize;
   }
   return Math.max(6, Math.min(72, Math.round(resolved)));
+}
+
+/** Whether the server may have taken its catalogue snapshot already. Only
+ * then can the snapshot be older than a layout that arrives now. */
+function catalogueStarted(
+  connection: { ready: boolean; status: string } | undefined,
+): boolean {
+  return (
+    connection != null &&
+    (connection.ready ||
+      connection.status === "connected" ||
+      connection.status === "authenticating")
+  );
 }
 
 export interface TerminalPaneReservation {
@@ -441,6 +465,10 @@ export function LayoutContainer(props: {
   // The workspace watch can name a new window before this client sees
   // its terminal, surface or tab registry entry.
   const awaitingCatalogue = new Set<string>();
+  // Closing a reserved pane cannot reach its terminal or window until this
+  // client lists it. Handles are unique only within one server boot.
+  const pendingCloses = new Map<string, bigint>();
+  const [pendingClosesRevision, setPendingClosesRevision] = createSignal(0);
   // A command reserves its pane only until its first placement.
   const retiredCommands = new WeakSet<LayoutLeaf>();
   const [resolvingRefs, setResolvingRefs] = createSignal(
@@ -772,13 +800,13 @@ export function LayoutContainer(props: {
         });
       }
     }
-    const liveByKey = new Map<string, string>();
+    const liveByRef = new Map<string, string>();
     const connectionIds = new Map<string, string>();
     for (const s of allSessions) {
       connectionIds.set(s.id, s.connectionId);
       if (s.state !== "closed") {
         const key = durableSessionKeys.get(s.id)?.ref;
-        if (key) liveByKey.set(key, s.id);
+        if (key) liveByRef.set(key, s.id);
       }
     }
     const replacements = new Map<string, string>();
@@ -787,7 +815,7 @@ export function LayoutContainer(props: {
       if (s.state === "closed") {
         const key = durableSessionKeys.get(s.id);
         if (!key) continue;
-        const replacement = liveByKey.get(key.ref);
+        const replacement = liveByRef.get(key.ref);
         // A terminal can appear and close between renders. Its native
         // snapshot still knows the last boot where it was live.
         const boot = s.bootGeneration ?? key.boot;
@@ -805,13 +833,13 @@ export function LayoutContainer(props: {
     for (const [oldId, key] of durableSessionKeys) {
       if (!currentIds.has(oldId)) {
         if (!replacements.has(oldId)) {
-          const replacement = liveByKey.get(key.ref);
+          const replacement = liveByRef.get(key.ref);
           if (replacement) replacements.set(oldId, replacement);
         }
         connectionIds.set(oldId, key.connectionId);
       }
     }
-    return { replacements, connectionIds, closedRefs };
+    return { replacements, connectionIds, closedRefs, liveByRef };
   });
 
   createTrackedEffect(() => {
@@ -893,6 +921,7 @@ export function LayoutContainer(props: {
     }),
   );
   let layoutElement!: HTMLDivElement;
+  let floatingScene: FloatingScene | null = null;
   const initialFocus = untrack(focusedPaneId);
   const [recentPaneIds, setRecentPaneIds] = createSignal<string[]>(
     initialFocus ? [initialFocus] : [],
@@ -1076,7 +1105,16 @@ export function LayoutContainer(props: {
         if (oldId !== id) moved = true;
       }
       assignments[id] = ref && oldId ? (previous[oldId] ?? null) : null;
-      if (!assignments[id] && ref) awaitingCatalogue.add(ref);
+      // The first catalogue of a new connection already covers this layout.
+      const connectionId = ref && parseWorkspaceRef(ref)?.connectionId;
+      if (
+        !assignments[id] &&
+        connectionId &&
+        catalogueStarted(
+          workspaceState().connections.find((c) => c.id === connectionId),
+        )
+      )
+        awaitingCatalogue.add(ref);
     }
     // A structural change can detach the old slot before PersistentPanes
     // reattaches its contents. Remember the exact control (e.g. editor search)
@@ -1195,11 +1233,23 @@ export function LayoutContainer(props: {
         continue;
       }
       const parsed = parseWorkspaceRef(ref);
+      const connection = snapshots.find((c) => c.id === parsed?.connectionId);
+      // Whatever this connection still lacks after it starts over is gone.
+      if (!catalogueStarted(connection)) awaitingCatalogue.delete(ref);
       // The layout can trail both creation and close. A surface can even
       // come and go between renders without ever getting a live alias.
       let closed = false;
-      if (parsed?.kind === "terminal")
-        closed = sessionMaps().closedRefs.has(ref);
+      if (parsed?.kind === "terminal") {
+        const { closedRefs, liveByRef } = sessionMaps();
+        const alias = liveByRef.get(ref);
+        // A remote can become ready in the same turn as its terminals.
+        // The resolver assigns this one next, unless it has another pane.
+        if (alias && !Object.values(previous.assignments).includes(alias)) {
+          retained.add(leaf);
+          continue;
+        }
+        closed = closedRefs.has(ref);
+      }
       if (parsed?.kind === "surface") {
         surfaceCatalogueRevision();
         const store = workspace.getConnection(
@@ -1220,7 +1270,7 @@ export function LayoutContainer(props: {
         // Tab registration can follow even the initial workspace snapshot
         // and a completed point lookup on a ready connection.
         parsed.kind === "tab" ||
-        !snapshots.some((c) => c.id === parsed.connectionId && c.ready)
+        !connection?.ready
       ) {
         retained.add(leaf);
       } else {
@@ -1855,11 +1905,12 @@ export function LayoutContainer(props: {
           },
         }));
         if (requestedRect && Number.isInteger(index)) {
+          const rect = clampRect(requestedRect);
           updateRoot({
             ...current,
             children: current.children.map((child, childIndex) =>
               childIndex === index
-                ? { ...child, rect: clampRect(requestedRect) }
+                ? { ...child, rect: floatingScene?.stored(index, rect) ?? rect }
                 : child,
             ),
           });
@@ -1996,6 +2047,10 @@ export function LayoutContainer(props: {
         viewport?.width > 0 &&
         viewport.height > 0
       ) {
+        // The saved frame can refer to a larger viewport than this one.
+        const index = floatingFrameIndex(currentRoot, paneId);
+        if (index != null && floatingScene)
+          placement.rect = floatingScene.shown(index);
         const { left, top, width, height } = viewport;
         placement.viewport = { left, top, width, height };
       }
@@ -2106,7 +2161,59 @@ export function LayoutContainer(props: {
     setFocusedPaneId(nextFocus);
   }
 
+  /** Remember an explicit close until the catalogue supplies its target. */
+  function closeWhenListed(ref: string) {
+    const parsed = parseWorkspaceRef(ref);
+    if (!parsed) return;
+    if (parsed.kind === "tab") {
+      if (!props.closingTabRefs?.has(ref))
+        unregisterTabId(workspace, parsed.connectionId, parsed.tabId);
+      return;
+    }
+    const boot = workspaceState().connections.find(
+      (connection) => connection.id === parsed.connectionId,
+    )?.bootGeneration;
+    if (boot == null) return;
+    pendingCloses.set(ref, boot);
+    setPendingClosesRevision((revision) => revision + 1);
+  }
+
+  createTrackedEffect(() => {
+    pendingClosesRevision();
+    if (!pendingCloses.size) return;
+    const { liveByRef, closedRefs } = sessionMaps();
+    surfaceCatalogueRevision();
+    for (const [ref, boot] of pendingCloses) {
+      const parsed = parseWorkspaceRef(ref);
+      const connection = workspaceState().connections.find(
+        (candidate) => candidate.id === parsed?.connectionId,
+      );
+      if (!parsed || !connection || !connection.ready) continue;
+      if (connection.bootGeneration !== boot || closedRefs.has(ref)) {
+        pendingCloses.delete(ref);
+        continue;
+      }
+      let assignment: string | undefined;
+      if (parsed.kind === "terminal") assignment = liveByRef.get(ref);
+      else if (parsed.kind === "surface") {
+        const surfaceId = surfaceIdForWorkspaceRef(parsed);
+        if (
+          workspace
+            .getConnection(parsed.connectionId)
+            ?.surfaceStore.getSurfaces()
+            .has(surfaceId)
+        )
+          assignment = surfaceAssignment(parsed.connectionId, surfaceId);
+      }
+      if (!assignment) continue;
+      pendingCloses.delete(ref);
+      closeAssignment(assignment);
+    }
+  });
+
   function closePane(paneId: string) {
+    const ref = pendingRefs[paneId];
+    if (ref && layoutState().assignments[paneId] == null) closeWhenListed(ref);
     removePane(paneId, true);
   }
 
@@ -2243,10 +2350,16 @@ export function LayoutContainer(props: {
     const child = currentRoot.children[index];
     const box = layoutElement.getBoundingClientRect();
     if (!child || box.width <= 0 || box.height <= 0) return false;
+    const next = clampRect(
+      update(
+        floatingScene?.shown(index) ?? child.rect ?? cascadeRect(index),
+        box,
+      ),
+    );
     handleRectChange(
       currentRoot,
       index,
-      clampRect(update(child.rect ?? cascadeRect(index), box)),
+      floatingScene?.stored(index, next) ?? next,
     );
     raisePane(paneId.split(".")[0]);
     return true;
@@ -2707,26 +2820,6 @@ export function LayoutContainer(props: {
     );
   }
 
-  function handleRectsChange(
-    split: LayoutSplit,
-    rects: readonly (LayoutRect | null)[],
-  ) {
-    updateRoot(
-      replaceSplit(split, {
-        ...split,
-        children: split.children.map((child, index) => ({
-          ...child,
-          ...(rects[index]
-            ? { rect: clampRect(rects[index]) }
-            : child.rect
-              ? { rect: child.rect }
-              : {}),
-        })),
-      }),
-      true,
-    );
-  }
-
   function updateRoot(next: LayoutNode, debounceHistory = false) {
     setRoot(next);
     const updated: WorkspaceLayout = { ...props.layout, root: next };
@@ -2915,7 +3008,9 @@ export function LayoutContainer(props: {
     onToggleSolo: toggleSolo,
     assignmentTitle,
     onRectChange: handleRectChange,
-    onRectsChange: handleRectsChange,
+    onFloatingScene: (scene) => {
+      floatingScene = scene;
+    },
     floatingDepth,
     onRaisePane: raisePane,
     isFloatingPane: (paneId) => paneIsFloating(root(), paneId),
@@ -3834,37 +3929,22 @@ function WorkspaceScene(props: {
     key: object;
     preview: (current: LayoutRect) => LayoutRect;
   } | null>(null, { ownedWrite: true });
-  let previousLayerBox: DOMRect | null = null;
+  // Only this client's viewport changes when a keyboard or dock opens.
+  // Redraw the windows without publishing new frames to every other client.
+  const [viewport, setViewport] = createSignal<FloatingViewport | null>(null, {
+    ownedWrite: true,
+  });
+  const projection = createFrameProjection();
   let layerResizeFrame = 0;
   onSettled(() => {
-    previousLayerBox = layer.getBoundingClientRect();
+    setViewport(layer.getBoundingClientRect());
     const observer = new ResizeObserver(() => {
       cancelAnimationFrame(layerResizeFrame);
       layerResizeFrame = requestAnimationFrame(() => {
         layerResizeFrame = 0;
         const next = layer.getBoundingClientRect();
-        const previous = previousLayerBox;
-        previousLayerBox = next;
-        if (
-          !previous ||
-          dragging() ||
-          (previous.left === next.left &&
-            previous.top === next.top &&
-            previous.width === next.width &&
-            previous.height === next.height)
-        )
-          return;
-        ctx.onRectsChange(
-          props.split,
-          props.split.children.map((child, index) =>
-            isFrame(child)
-              ? rebaseFloatingRect(
-                  clampRect(child.rect ?? cascadeRect(index)),
-                  previous,
-                  next,
-                )
-              : null,
-          ),
+        setViewport((previous) =>
+          previous && sameViewport(previous, next) ? previous : next,
         );
       });
     });
@@ -3875,9 +3955,36 @@ function WorkspaceScene(props: {
     };
   });
 
+  const storedRect = (child: LayoutChild, index: number): LayoutRect =>
+    clampRect(child.rect ?? cascadeRect(index));
+  const shownRect = (child: LayoutChild, index: number): LayoutRect => {
+    const rect = storedRect(child, index);
+    const box = viewport();
+    return box ? projection.show(props.childKeys[index], rect, box) : rect;
+  };
+  const sharedRect = (index: number, next: LayoutRect): LayoutRect => {
+    const box = viewport();
+    return box
+      ? projection.store(
+          props.childKeys[index],
+          storedRect(props.split.children[index], index),
+          next,
+          box,
+        )
+      : next;
+  };
+  onSettled(() => {
+    ctx.onFloatingScene({
+      shown: (index) =>
+        untrack(() => shownRect(props.split.children[index], index)),
+      stored: (index, next) => untrack(() => sharedRect(index, next)),
+    });
+    return () => ctx.onFloatingScene(null);
+  });
+
   const rectOf = (child: LayoutChild, index: number): LayoutRect => {
     const live = dragging();
-    const rect = clampRect(child.rect ?? cascadeRect(index));
+    const rect = shownRect(child, index);
     return live && live.key === props.childKeys[index]
       ? live.preview(rect)
       : rect;
@@ -3892,17 +3999,25 @@ function WorkspaceScene(props: {
   ) => {
     if (event.button !== 0 && !(event.altKey && event.button === 2)) return;
     const key = props.childKeys[index];
-    const box = layer.getBoundingClientRect();
+    const startBox = layer.getBoundingClientRect();
     const originX = event.clientX;
     const originY = event.clientY;
     // Pointer deltas are relative to the press. Keep peer edits to the
     // other coordinates even between the last pointermove and pointerup.
-    const preview = (current: LayoutRect, dx: number, dy: number) => {
+    const preview = (current: LayoutRect, moveX: number, moveY: number) => {
+      // Pressing a title can dismiss the keyboard and grow the viewport
+      // mid-drag. Keep the window under the pointer.
+      const box = viewport() ?? startBox;
+      const dx = percentOf(moveX, box.width);
+      const dy = percentOf(moveY, box.height);
+      const origin = sameViewport(startBox, box)
+        ? start
+        : rebaseFloatingRect(start, startBox, box);
       const local =
         mode === "move"
-          ? { ...start, x: start.x + dx, y: start.y + dy }
-          : resizeFloatingRect(start, dx, dy, mode);
-      const next = rebaseLayoutRect(start, local, current);
+          ? { ...origin, x: origin.x + dx, y: origin.y + dy }
+          : resizeFloatingRect(origin, dx, dy, mode);
+      const next = rebaseLayoutRect(origin, local, current);
       // Use a fixed physical capture radius so snapping feels the same on a
       // narrow phone and a desktop viewport. The stored geometry remains in
       // percentages.
@@ -3913,13 +4028,13 @@ function WorkspaceScene(props: {
         const occupied = floatingPaneIds(child.node, [...props.path, at]).some(
           (paneId) => props.assignments[paneId] != null,
         );
-        return occupied ? [child.rect] : [];
+        return occupied ? [shownRect(child, at)] : [];
       });
       return snapFloatingRect(next, mode, snapX, snapY, neighbors);
     };
     const move = (moved: PointerEvent) => {
-      const dx = percentOf(moved.clientX - originX, box.width);
-      const dy = percentOf(moved.clientY - originY, box.height);
+      const dx = moved.clientX - originX;
+      const dy = moved.clientY - originY;
       setDragging({ key, preview: (current) => preview(current, dx, dy) });
     };
     const done = (completed: boolean) => {
@@ -3927,9 +4042,13 @@ function WorkspaceScene(props: {
       setDragging(null);
       if (!completed || !live) return;
       const at = props.childKeys.indexOf(live.key);
-      const rect = props.split.children[at]?.rect;
-      if (rect)
-        ctx.onRectChange(props.split, at, live.preview(clampRect(rect)));
+      const child = props.split.children[at];
+      if (child?.rect)
+        ctx.onRectChange(
+          props.split,
+          at,
+          sharedRect(at, live.preview(shownRect(child, at))),
+        );
     };
     if (startDrag(event, move, done)) ctx.onRaisePane(paneIdAt(index));
   };

@@ -263,7 +263,9 @@ non-US keyboard layouts.
 
 On narrow screens, presentation may show the focused container alone, but it
 does not rewrite the durable desktop tree. Returning to a larger viewport
-restores the same layout and weights.
+restores the same layout and weights. Floating frames work the same way: a
+software keyboard or a smaller browser window shifts and clamps them on that
+device only, and other devices attached to the workspace keep theirs.
 
 ## Layout representation
 

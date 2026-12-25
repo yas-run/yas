@@ -49,9 +49,12 @@ interface ConnectionInfo {
 }
 
 /** A native KV watch close (for example a resource limit) is worth
- *  retrying a few times; a dropped connection isn't retried here at all, since
+ *  retrying quickly a few times, then slowly: nothing else would notice the
+ *  server recovering. A dropped connection isn't retried here at all, since
  *  `ready` flips false and re-running on reconnect is the effect's job. */
-const MAX_REOPEN_ATTEMPTS = 5;
+const FAST_REOPEN_ATTEMPTS = 5;
+const FAST_REOPEN_MS = 250;
+const SLOW_REOPEN_MS = 30_000;
 
 function readTabs(
   connectionId: ConnectionId,
@@ -127,16 +130,20 @@ export function createOpenTabs(
     };
     // A point lookup can miss a newly assigned tab. Retry failed opens
     // and dropped watches, keeping the slot through backoff so connection
-    // updates cannot trigger extra attempts or bypass the retry limit.
+    // updates cannot trigger extra attempts or bypass the delay.
     const retry = () => {
       if (!active()) return;
       closed = true;
       watch.handle = null;
       watch.current = false;
-      if (++attempts <= MAX_REOPEN_ATTEMPTS) {
-        watch.retry = setTimeout(() => open(host, attempts), 250 * attempts);
-      }
-      // Exhausting retries says nothing about which tabs were closed.
+      attempts++;
+      watch.retry = setTimeout(
+        () => open(host, attempts),
+        attempts <= FAST_REOPEN_ATTEMPTS
+          ? FAST_REOPEN_MS * attempts
+          : SLOW_REOPEN_MS,
+      );
+      // A failed watch says nothing about which tabs were closed.
       // Keep the dock snapshot until the host leaves or its watch recovers.
       bump();
     };

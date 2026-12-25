@@ -348,6 +348,8 @@ export type Overlay =
   | null;
 
 const WORKSPACE_RESIZE_INTERVAL_MS = 50;
+/** Terminal creates and tab lookups normally settle well within this. */
+const WORKSPACE_UNRESOLVED_SAVE_MS = 1_000;
 const UI_SESSION_HISTORY_MAX_ITEMS = 4_096;
 const UI_SESSION_HISTORY_MAX_ENTRY_CHARS = 8_192;
 const UI_SESSION_HISTORY_MAX_BYTES = 16 * 1024 * 1024;
@@ -4390,10 +4392,19 @@ function WorkspaceScreen(props: {
       // split. Replay beside the original sibling, then follow that user's
       // selection once the new paths are known.
       focusAfterReplay = undefined;
-      if (lastReplay && initialFocus && initialFocus !== arrivals.at(-1)?.ref) {
+      // A window that already took focus here keeps it wherever the peer put
+      // it. Only parking or closing it returns focus to the previous pane.
+      const shown =
+        !!initialFocus &&
+        Object.values(next.assignments).includes(initialFocus);
+      if (
+        lastReplay &&
+        initialFocus &&
+        (shown || initialFocus !== arrivals.at(-1)?.ref)
+      ) {
         focusAfterReplay = { assignment: lastReplay, ref: initialFocus };
         focus = arrivals[0].prior.focusRef;
-      }
+      } else if (shown) focus = initialFocus;
       if (focus && focus !== initialFocus) {
         const previousPane = panes.get(focus);
         if (previousPane) focusPaneFn?.(previousPane);
@@ -5495,6 +5506,7 @@ function WorkspaceScreen(props: {
   // Name and activeRemotes are deliberately absent, so concurrent CRUD and
   // remote management are not overwritten by a layout/panel update.
   let workspacePatchTimer: ReturnType<typeof setTimeout> | undefined;
+  let unresolvedSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const workspacePatchSequencer = new WorkspaceSessionPatchSequencer(
     (sent, committed) => {
       if (!unpublishedSurfaceArrivals.size) return;
@@ -5624,6 +5636,16 @@ function WorkspaceScreen(props: {
       // resolved snapshot. Ordinary catalogue updates also keep the deadline.
       const wasReady = latestWorkspacePatchTarget === patchTarget;
       latestWorkspacePatchTarget = resolved && !previous ? patchTarget : null;
+      // A remote can stay unreachable for minutes. Wait briefly for panes to
+      // resolve, without letting further edits extend the delay.
+      if (resolved || previous || !patchTarget) {
+        clearTimeout(unresolvedSaveTimer);
+        unresolvedSaveTimer = undefined;
+      } else
+        unresolvedSaveTimer ??= setTimeout(
+          flushLiveWorkspace,
+          WORKSPACE_UNRESOLVED_SAVE_MS,
+        );
       if (
         patchTarget &&
         !previous &&
@@ -5699,9 +5721,12 @@ function WorkspaceScreen(props: {
     flush();
     return flushLiveWorkspace() ?? Promise.resolve();
   }
-  // Saves wait for every pane to resolve. A page hide, detach or retry cannot:
-  // a slow remote or CREATE would discard all the edits made in the meantime.
+  // Saves wait for every pane to resolve, but not for long. A page hide,
+  // detach or retry cannot wait at all: a slow remote or CREATE would discard
+  // the edits made in the meantime.
   function flushLiveWorkspace() {
+    clearTimeout(unresolvedSaveTimer);
+    unresolvedSaveTimer = undefined;
     if (!patchTarget || latestWorkspacePatchTarget)
       return flushWorkspacePatch();
     if (!liveUiWorkspace) {
