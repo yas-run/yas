@@ -54,6 +54,7 @@ let
         || pkgs.lib.hasSuffix "/crates/guest/README.md" path
         || baseNameOf path == "LICENSE"
         || pkgs.lib.hasInfix "/js/ui/dist/" path
+        || pkgs.lib.hasInfix "/crates/webserver/public/" path
         || pkgs.lib.hasSuffix ".h264" path
         || pkgs.lib.hasSuffix ".xkb" path
         || pkgs.lib.hasSuffix ".spv" path

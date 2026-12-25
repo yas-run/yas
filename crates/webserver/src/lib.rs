@@ -145,22 +145,8 @@ pub fn service_worker_response(
     }
 }
 
-/// Answer a reserved preview path when no worker is installed
-/// (docs/design/net.md § Reserve the prefix server-side).
-///
-/// Without this the edge's SPA fallback would render the yas UI inside the
-/// preview frame — a failure mode that looks like anything but "the worker did
-/// not intercept this".
-/// The routes every origin serving the yas UI must answer the same way,
-/// before its own WebSocket upgrade and before its SPA fallback: the preview
-/// service worker, and the preview path prefix.
-///
-/// One function rather than a copy per server, because the copies diverged:
-/// the edge had them and the local `yas web` server did not, so there
-/// `/sw.js` fell through to `index.html` and the browser rejected it on its
-/// MIME type. That is not a stray console line — the preview worker never
-/// installs, so web previews do not work on that origin at all.
-///
+/// Routes shared by the Edge and the local browser server. Handle these before
+/// the SPA fallback so workers, the install manifest and icons never get HTML.
 /// Returns `None` for paths the caller still owns.
 pub fn try_ui_route(
     path: &str,
@@ -182,7 +168,37 @@ pub fn try_ui_route(
     if path.starts_with(PREVIEW_PATH_PREFIX) {
         return Some(preview_unavailable_response());
     }
-    None
+
+    // Installers can fetch these outside the original page's lifetime. Keep
+    // them at stable URLs, independent of the app's JavaScript and WASM.
+    let (mime, body): (&str, &[u8]) = match path {
+        "/manifest.webmanifest" => (
+            "application/manifest+json",
+            include_bytes!("../public/manifest.webmanifest"),
+        ),
+        "/apple-touch-icon.png" => (
+            "image/png",
+            include_bytes!("../public/apple-touch-icon.png"),
+        ),
+        "/icon-192.png" => ("image/png", include_bytes!("../public/icon-192.png")),
+        "/icon-512.png" => ("image/png", include_bytes!("../public/icon-512.png")),
+        "/icon-1024.png" => ("image/png", include_bytes!("../public/icon-1024.png")),
+        "/install-preview.svg" => (
+            "image/svg+xml",
+            include_bytes!("../public/install-preview.svg"),
+        ),
+        _ => return None,
+    };
+    let etag = html_etag(body);
+    let headers = [
+        (header::ETAG, etag.as_str()),
+        (header::CACHE_CONTROL, "no-cache"),
+    ];
+    Some(if if_none_match_matches(if_none_match, &etag) {
+        (axum::http::StatusCode::NOT_MODIFIED, headers).into_response()
+    } else {
+        (headers, [(header::CONTENT_TYPE, mime)], body).into_response()
+    })
 }
 
 /// Serve a bundled worker script by exact path.

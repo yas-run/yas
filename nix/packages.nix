@@ -484,10 +484,8 @@
         '';
         installPhase = ''
           mkdir -p $out
-          # The service worker ships separately from the single-file app and
-          # the edge embeds it by name.
-          cp ui/dist/index.html ui/dist/index.html.br ui/dist/sw.js ui/dist/sw.js.br \
-            $out/
+          # Include the install manifest and icons alongside the app and worker.
+          cp -r ui/dist/. $out/
         '';
         doCheck = false;
       };

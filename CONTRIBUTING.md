@@ -99,6 +99,7 @@ nix build .#yas                  # complete product build
 ./bin/fmt                        # auto-fix formatting
 ./bin/lint --check               # fmt check + clippy (CI gate)
 ./bin/lint                       # auto-fix formatting + clippy
+./bin/build-icons                # regenerate the YAS install icons from logo.svg
 ./bin/build-shaders              # rebuild compositor SPIR-V, including color variants
 ./bin/build-shaders --check      # check source/binary consistency without writing
 ```
@@ -185,7 +186,9 @@ that only builds inside the repository; `package-crates` (a CI job) does. A
 crate's build must not reach outside its own directory: `yas-wire` builds from
 its checked-in `src/generated.rs` when `protocol/` is not there, and `yas-edge`
 embeds the web UI from `js/ui/dist`, or from the copy in `crates/edge/ui/` that
-both scripts put into its package.
+both scripts put into its package. The install manifest and icons live in
+`crates/webserver/public/`. Vite serves these files directly, and both YAS
+browser servers embed them at the same URLs.
 
 `build-tarballs` accepts an optional output directory argument (default `dist/tarballs`).
 The version and platform are derived from `flake.nix` and the build host.
