@@ -1477,6 +1477,52 @@ describe("WorkspaceSessionStore", () => {
     },
   );
 
+  it.each(["attach", "CAS retry"])(
+    "keeps a malformed record discovered by %s quarantined while the watch lags",
+    async (operation) => {
+      const backend = new FakeKvBackend();
+      const store = new WorkspaceSessionStore(backend.client());
+      await store.start();
+      const created = await store.create({ id: id(1) });
+      const attachment = await store.attach(created.id);
+      const key = `${WORKSPACE_SESSION_KEY_PREFIX}${created.id}`;
+      const [watch] = backend.watches;
+      backend.watches.delete(watch);
+      backend.setRaw(key, document({ ...created, name: "Intermediate" }));
+      const { hash, value, mtimeNs } = backend.entries.get(key)!;
+      const corrupt = async () => backend.setRaw(key, encoder.encode("{"));
+      if (operation === "attach") {
+        await corrupt();
+        (await store.attach(created.id)).detach();
+      } else {
+        backend.beforeCasPut = corrupt;
+        await expect(
+          store.rename(created.id, "Changed"),
+        ).rejects.toBeInstanceOf(WorkspaceSessionValidationError);
+        expect(backend.conflicts).toBe(1);
+      }
+      expect(store.getPresence(created.id)).toBe("quarantined");
+
+      // The next two deltas predate the malformed record. The first
+      // still has the last-good bytes and the second has an older edit.
+      watch.options.onUpdate?.(watch.mirror);
+      await settle();
+      expect(store.getPresence(created.id)).toBe("quarantined");
+      watch.mirror.live.set(key, { hash, value, mtimeNs, size: value.length });
+      watch.options.onUpdate?.(watch.mirror);
+      await settle();
+      expect(attachment.getSnapshot()).toEqual(created);
+      expect(store.getPresence(created.id)).toBe("quarantined");
+
+      backend.watches.add(watch);
+      const repaired = { ...created, name: "Repaired" };
+      backend.setRaw(key, document(repaired));
+      await settle();
+      expect(store.getPresence(created.id)).toBe("available");
+      expect(attachment.getSnapshot()).toEqual(repaired);
+    },
+  );
+
   it.each(["attach", "update"])(
     "protects a directly verified repair from delayed watch updates after %s",
     async (operation) => {

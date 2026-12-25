@@ -119,7 +119,9 @@ attachment releases its snapshot and stays subscribed. The store verifies
 a missing watch entry against the server before dropping that subscription,
 even when the warning list is full. It also checks for pending writes
 before restoring the snapshot. `getPresence(id)` distinguishes quarantine
-from deletion. The same attachment receives the repaired record or a
+from deletion. If an attach or a write retry detects a malformed record
+before the watch does, a delayed copy of the last good record cannot
+clear quarantine. The same attachment receives the repaired record or a
 subsequent deletion. When an attach or update reads a repaired record directly,
 the store checks late watch updates against the server even if the repair
 restored the exact contents of the last good record.

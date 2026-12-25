@@ -1601,7 +1601,16 @@ export class WorkspaceSessionStore {
       let lastConflict: WorkspaceSessionKvConflictError | null = null;
       for (let attempt = 0; attempt <= this.casRetries; attempt++) {
         this.assertOpen();
-        const current = await this.fetchIndexed(kv, id);
+        let current: IndexedSession | null;
+        try {
+          current = await this.fetchIndexed(kv, id);
+        } catch (error) {
+          if (error instanceof WorkspaceSessionValidationError) {
+            this.assertOpen();
+            this.quarantineLocal(id, error.message);
+          }
+          throw error;
+        }
         this.assertOpen();
         if (!current) {
           this.removeLocal(id);
@@ -1667,7 +1676,6 @@ export class WorkspaceSessionStore {
     return this.enqueueKvOperation(async (kv) => {
       this.assertOpen();
       const previous = this.entries.get(id) ?? null;
-      const key = workspaceSessionKey(id);
       let indexed: IndexedSession | null;
       try {
         const fetched = await this.fetchIndexed(kv, id);
@@ -1676,7 +1684,7 @@ export class WorkspaceSessionStore {
       } catch (error) {
         if (!(error instanceof WorkspaceSessionValidationError)) throw error;
         this.assertOpen();
-        this.quarantineLocal(key, error.message);
+        this.quarantineLocal(id, error.message);
         if (!previous) throw error;
         indexed = previous;
       }
@@ -2173,7 +2181,12 @@ export class WorkspaceSessionStore {
     ) {
       // A byte-for-byte repair matches the last good record, but the
       // mirror can still deliver intermediate edits before the repair.
-      if (!this.invalidRecords.has(workspaceSessionKey(id))) return previous;
+      if (
+        !this.invalidRecords.has(workspaceSessionKey(id)) &&
+        this.pending.get(id) !== null &&
+        !this.verifyOnReturn.has(id)
+      )
+        return previous;
       indexed = previous;
     } else {
       this.assertInstallCapacity(id, indexed.byteLength);
@@ -2316,9 +2329,14 @@ export class WorkspaceSessionStore {
       invalid("workspace retained-byte limit exceeded");
   }
 
-  private quarantineLocal(key: string, message: string): void {
+  private quarantineLocal(id: string, message: string): void {
+    // A point read can discover corruption before the watch. Verify a
+    // delayed entry even if its hash still matches the last good record.
+    if (this.entries.has(id) || this.attachments.has(id))
+      this.pending.set(id, null);
+    else this.rememberRemoval(id);
     const invalidNext = new Map(this.invalidRecords);
-    quarantine(invalidNext, key, message);
+    quarantine(invalidNext, workspaceSessionKey(id), message);
     this.commitCatalog(new Map(this.entries), invalidNext);
     this.updateReadyQuarantineError();
   }
