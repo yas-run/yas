@@ -344,6 +344,8 @@ let
 
       $plan_only && exit 0
 
+      : "''${CARGO_REGISTRY_TOKEN:?Set CARGO_REGISTRY_TOKEN to publish to crates.io}"
+
       # yas-edge's package carries the built web UI (crates/edge/build.rs).
       echo "=== Building the web UI yas-edge embeds ==="
       ui=$(nix build --no-link --print-out-paths .#yas-ui)
@@ -352,30 +354,6 @@ let
       chmod u+w crates/edge/ui/index.html.br crates/edge/ui/sw.js.br
 
       registry_user_agent='yas-release/1 (https://github.com/yas-run/yas)'
-      if [ -z "''${CARGO_REGISTRY_TOKEN:-}" ] \
-        && [ -n "''${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-        echo "=== Exchanging OIDC token for crates.io publish token ==="
-        oidc_response=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=crates.io")
-        oidc=$(echo "$oidc_response" | jq -r '.value // empty')
-        if [ -z "''${oidc:-}" ]; then
-          echo "FATAL: failed to get OIDC token from GitHub"
-          exit 1
-        fi
-
-        token_response=$(curl -fsS -X POST https://crates.io/api/v1/trusted_publishing/tokens \
-          -A "$registry_user_agent" \
-          -H "Content-Type: application/json" \
-          -d "{\"jwt\": \"$oidc\"}")
-        token=$(echo "$token_response" | jq -r '.token // empty')
-        if [ -z "''${token:-}" ]; then
-          echo "FATAL: failed to exchange OIDC token for crates.io publish token"
-          exit 1
-        fi
-        export CARGO_REGISTRY_TOKEN="$token"
-      fi
-
-      [ -n "''${CARGO_REGISTRY_TOKEN:-}" ] || { echo "FATAL: no CARGO_REGISTRY_TOKEN and not in GitHub Actions"; exit 1; }
 
       VERSION=$(jq -r '
         [

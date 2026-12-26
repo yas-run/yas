@@ -84,9 +84,24 @@ There is no Debian package, APT repository, GPG release-signing path, or
 GitHub Pages release site.
 
 The release also publishes workspace crates, JavaScript packages, binary npm
-packages, extensions, and the Homebrew update. `./bin/publish-crates` validates
-and publishes the fixed-version vendored terminal crate before
-`yas-terminal-driver`, waiting for each dependency layer to be indexed.
+packages, and extensions.
+
+### crates.io
+
+GitHub Actions uses [Trusted Publishing](https://crates.io/docs/trusted-publishing/)
+for every crate listed by `./bin/publish-crates --plan`. After building the UI,
+the `publish-crates` job exchanges its GitHub OIDC identity for a temporary
+`CARGO_REGISTRY_TOKEN`. The auth action revokes the token when the job ends.
+No GitHub secret is needed for crates.io.
+
+`./bin/publish-crates` validates and publishes the vendored forks
+`yas-alacritty-terminal` and `yas-cros-codecs` first. It skips published
+versions and waits for each dependency layer to be indexed.
+
+For a new crate name, publish the first version locally with a crates.io API
+token. In the crate’s **Settings → Trusted Publishing**, add GitHub with
+owner `yas-run`, repository `yas`, workflow filename `release.yml`, and no
+environment.
 
 ## Local service installation
 
