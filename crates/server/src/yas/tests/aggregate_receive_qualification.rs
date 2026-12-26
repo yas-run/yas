@@ -30,6 +30,37 @@ fn outbound_state_transfer_and_view_windows_share_one_exact_budget() {
 }
 
 #[test]
+fn concurrent_credit_grants_and_sends_preserve_the_terminal_reservation() {
+    const WINDOW: u64 = 8192;
+    let budget = Arc::new(CreditBudget::new(2 * WINDOW + 1));
+    let terminal = budget.try_lease_exact(1).unwrap();
+    let transfer = FlowControl::new(WINDOW, Arc::clone(&budget));
+
+    // The sender can spend the initial grant even if the session thread
+    // has yet to process the first credit update.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for sent in 1..=WINDOW {
+                assert!(transfer.record_sent(sent));
+                transfer.refreshed_limit();
+            }
+        });
+        for granted in WINDOW + 1..=2 * WINDOW {
+            assert!(transfer.grant(granted));
+        }
+    });
+    assert_eq!(transfer.lease.bytes(), WINDOW);
+    assert_eq!(budget.reserved.load(Ordering::Acquire), WINDOW + 1);
+
+    transfer.cancel();
+    // A late credit update must not reserve space on a cancelled transfer.
+    transfer.grant(2 * WINDOW + 1);
+    assert_eq!(budget.reserved.load(Ordering::Acquire), 1);
+    drop(terminal);
+    assert_eq!(budget.reserved.load(Ordering::Acquire), 0);
+}
+
+#[test]
 fn outbound_view_growth_is_exact_and_shrink_keeps_the_high_water_reservation() {
     let budget = Arc::new(CreditBudget::new(20));
     let state = FlowControl::new(5, Arc::clone(&budget));
@@ -582,12 +613,12 @@ const RETAINER_PATHS: &[RetainerPath] = &[
     RetainerPath {
         owner: Some(family::FS),
         source: "FsStageTransfer.receive_credit",
-        lifecycle: "FS upload rolling window",
+        lifecycle: "FS upload rolling window, shared with the writer until its last batch finishes",
     },
     RetainerPath {
         owner: Some(family::FS),
         source: "FS semantic task captured inbound_credit",
-        lifecycle: "original OPEN/WATCH/FETCH/READ/SEARCH/INDEX/GREP/COMMIT/APPLY frame through backend completion",
+        lifecycle: "original OPEN/WATCH/FETCH/READ/SEARCH/INDEX/GREP/STAGE_WRITE/COMMIT/APPLY frame through backend completion",
     },
     RetainerPath {
         owner: Some(family::NET),
@@ -685,7 +716,7 @@ const BOUNDED_LIFECYCLE_RETENTION: &[BoundedLifecycleRetention] = &[
         owner: family::FS,
         source: "PendingOperation::FsSemantic",
         cap: super::super::MAX_PENDING_FS_SEMANTIC_OPERATIONS,
-        lifecycle: "OPEN/WATCH/FETCH/READ/SEARCH/INDEX/GREP/COMMIT/APPLY permit and request lease survive wire CANCEL until backend completion",
+        lifecycle: "OPEN/WATCH/FETCH/READ/SEARCH/INDEX/GREP/STAGE_WRITE/COMMIT/APPLY permit and request lease survive wire CANCEL until backend completion",
     },
     BoundedLifecycleRetention {
         owner: family::SELECTION,

@@ -1179,6 +1179,8 @@ export const YAS_GIT_WATCH_REFS_SETTLE_MS_EXTENSION = 1 as const;
 export const YAS_GIT_WATCH_STATUS_SETTLE_MS_EXTENSION = 2 as const;
 export const YAS_GIT_WATCH_REF_PREFIXES_EXTENSION = 3 as const;
 export const YAS_GIT_WATCH_STATUS_SELECTION_EXTENSION = 4 as const;
+export const YAS_GIT_LOG_TOKEN_EXTENSION = 5 as const;
+export const YAS_GIT_PATCH_FRAGMENT_EXTENSION = 6 as const;
 export const YAS_GIT_WATCH_STATUS_UNTRACKED = 1 as const;
 export const YAS_GIT_WATCH_STATUS_IGNORED = 2 as const;
 export const YAS_GIT_WATCH_STATUS_SELECTION_FLAGS = 3 as const;
@@ -1187,6 +1189,9 @@ export const YAS_GIT_CURSOR_PATH = 2 as const;
 export const YAS_GIT_CURSOR_PLATFORM_PATH = 3 as const;
 export const YAS_GIT_CURSOR_PATCH = 4 as const;
 export const YAS_GIT_CURSOR_POSITION = 5 as const;
+export const YAS_GIT_CURSOR_PATCH_FRAGMENT = 6 as const;
+export const YAS_GIT_CURSOR_LOG_FOLLOW = 7 as const;
+export const YAS_GIT_CURSOR_LOG_TOKEN = 8 as const;
 export const YAS_GIT_ENDPOINT_EMPTY = 0 as const;
 export const YAS_GIT_ENDPOINT_COMMIT = 1 as const;
 export const YAS_GIT_ENDPOINT_TREE = 2 as const;
@@ -1275,6 +1280,7 @@ export const YAS_GIT_RESULT_PATCH_FILE = 12 as const;
 export const YAS_GIT_RESULT_PATCH_ROW = 13 as const;
 export const YAS_GIT_RESULT_PATCH_GAP = 14 as const;
 export const YAS_GIT_RESULT_PATCH_BASE = 15 as const;
+export const YAS_GIT_RESULT_PATCH_ROW_FRAGMENT = 16 as const;
 export const YAS_GIT_COMMIT_LOSSY_ENCODING = 1 as const;
 export const YAS_GIT_COMMIT_FLAGS = 1 as const;
 export const YAS_GIT_PAGE_INLINE = 0 as const;
@@ -9205,6 +9211,30 @@ export const YAS_SCHEMA = {
           "layout": "old_line:u32,new_line:u32,old_text:bytes_u32,new_text:bytes_u32,old_span_count:u16,reserved:u16=0,repeated old_span:{start:u32,length:u32},new_span_count:u16,reserved:u16=0,repeated new_span:{start:u32,length:u32}; line numbers are one-based and zero means that side is absent; at least one side exists; spans are sorted, non-overlapping byte ranges bounded by their side's text and capped by MAX_PATCH_SPANS"
         },
         {
+          "name": "patch_row_fragment_record",
+          "layout": "offset:u64,more:u8,reserved:[u8;3]=0,row:PatchRowRecord; REQUIRED record carrying a nonempty slice of old_text followed by new_text at byte offset, starting at zero. All fragments repeat both line numbers. Spans are clipped and relative to each local text. Concatenate each side before decoding text. Each fragment ends its page. more=1 continues with PATCH_FRAGMENT at the next byte. more=0 ends a row and requires offset>0"
+        },
+        {
+          "name": "log_follow_cursor",
+          "layout": "kind:u8=CURSOR_LOG_FOLLOW,reserved:[u8;3]=0,count:u16,reserved:u16=0,repeated ObjectId,path:bytes_u32 containing non-root FS WirePath. LOG with LOG_FOLLOW and a path can continue after a rename using this frontier and historical path. Replay the cursor unchanged with the original query"
+        },
+        {
+          "name": "log_token_cursor",
+          "layout": "kind:u8=CURSOR_LOG_TOKEN,reserved:[u8;3]=0,token:u64 nonzero. LOG only. The opaque token retains the complete frontier and historical path for this open repository handle. Replay it with the same LOG body. The record limit and receive credit may change. Tokens can be reused until eviction or repository close. An expired token returns STALE"
+        },
+        {
+          "name": "log_token_option",
+          "layout": "LOG opts in to CURSOR_LOG_TOKEN and CURSOR_LOG_FOLLOW with LOG_TOKEN_EXTENSION in QUERY Extensions or WATCH_QUERY StateWatch Extensions. REQUIRED must be clear and the value must be empty. Replaying either cursor also implies support. Older servers may ignore the extension"
+        },
+        {
+          "name": "patch_fragment_option",
+          "layout": "Structured PATCH opts in to RESULT_PATCH_ROW_FRAGMENT and CURSOR_PATCH_FRAGMENT with PATCH_FRAGMENT_EXTENSION in QUERY Extensions or WATCH_QUERY StateWatch Extensions. REQUIRED must be clear and the value must be empty. Replaying CURSOR_PATCH_FRAGMENT also implies support. Older servers may ignore the extension"
+        },
+        {
+          "name": "patch_fragment_cursor",
+          "layout": "kind:u8=CURSOR_PATCH_FRAGMENT,reserved:[u8;3]=0,path:bytes_u32 containing non-root FS WirePath,position:u64,offset:u64,snapshot:u64; for structured PATCH only. Position counts complete rows and gaps in this file, offset is the nonzero number of text bytes consumed in the next row. Echo the opaque snapshot unchanged. If a mutable file must be reloaded and its contents changed, return CONFLICT instead of continuing the row"
+        },
+        {
           "name": "patch_gap_record",
           "layout": "old_line:u32,new_line:u32; hunk elision/cursor coordinates, one-based with at least one nonzero"
         },
@@ -9347,6 +9377,14 @@ export const YAS_SCHEMA = {
           "value": 4
         },
         {
+          "name": "LOG_TOKEN_EXTENSION",
+          "value": 5
+        },
+        {
+          "name": "PATCH_FRAGMENT_EXTENSION",
+          "value": 6
+        },
+        {
           "name": "WATCH_STATUS_UNTRACKED",
           "value": 1
         },
@@ -9377,6 +9415,18 @@ export const YAS_SCHEMA = {
         {
           "name": "CURSOR_POSITION",
           "value": 5
+        },
+        {
+          "name": "CURSOR_PATCH_FRAGMENT",
+          "value": 6
+        },
+        {
+          "name": "CURSOR_LOG_FOLLOW",
+          "value": 7
+        },
+        {
+          "name": "CURSOR_LOG_TOKEN",
+          "value": 8
         },
         {
           "name": "ENDPOINT_EMPTY",
@@ -9729,6 +9779,10 @@ export const YAS_SCHEMA = {
         {
           "name": "RESULT_PATCH_BASE",
           "value": 15
+        },
+        {
+          "name": "RESULT_PATCH_ROW_FRAGMENT",
+          "value": 16
         },
         {
           "name": "COMMIT_LOSSY_ENCODING",
@@ -16305,6 +16359,14 @@ export const YAS_GOLDEN_VECTORS = {
       "hex": "0100000000000000200000002100000002000000010000000f00726566732f68656164732f6d61696e00000000000000001000000000000000000400000000000000000000"
     },
     {
+      "name": "git.log_follow_cursor.payload",
+      "hex": "07000000010000000014000001010101010101010101010101010101010101010f0000000200030073726306006f6c642e7273"
+    },
+    {
+      "name": "git.log_token_cursor.payload",
+      "hex": "080000000807060504030201"
+    },
+    {
       "name": "git.query_state.payload",
       "hex": "0700000090000000070000000100000001000000000000000100000000000000010072000000000000000000000000000000620000002000010000000100000000140000010101010101010101010101010101010101010101000000000000000100000000000000010000002400000020000000000000000000000000140000111111111111111111111111111111111111111100000000"
     },
@@ -16347,6 +16409,14 @@ export const YAS_GOLDEN_VECTORS = {
     {
       "name": "git.patch_row.payload",
       "hex": "0400000004000000080000006f6c642074657874080000006e65772074657874010000000000000003000000010000000000000003000000"
+    },
+    {
+      "name": "git.patch_row_fragment.payload",
+      "hex": "0000000000000000010000000400000004000000080000006f6c642074657874080000006e65772074657874010000000000000003000000010000000000000003000000"
+    },
+    {
+      "name": "git.patch_fragment_cursor.payload",
+      "hex": "060000000a000000010006006e65772e7273030000000000000010000000000000008967452301efcdab"
     },
     {
       "name": "git.patch_gap.payload",

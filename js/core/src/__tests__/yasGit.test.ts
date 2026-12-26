@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   YAS_GOLDEN_VECTORS,
+  YAS_GIT_LOG_FOLLOW,
+  YAS_GIT_LOG_TOKEN_EXTENSION,
+  YAS_GIT_PATCH_FRAGMENT_EXTENSION,
+  YAS_GIT_PATCH_TEXT,
+  YAS_GIT_RESULT_PATCH_ROW_FRAGMENT,
   YAS_GIT_WATCH_STATUS_IGNORED,
   YAS_GIT_WATCH_STATUS_SELECTION_EXTENSION,
   YAS_GIT_WATCH_STATUS_UNTRACKED,
@@ -26,6 +31,9 @@ import {
   decodeGitPatchFileRecord,
   decodeGitPatchGapRecord,
   decodeGitPatchRowRecord,
+  decodeGitPatchRowFragmentRecord,
+  decodeGitQueryRecord,
+  decodeTypedRecord,
   decodeGitQuery,
   decodeGitQueryCursor,
   decodeGitQueryPage,
@@ -59,6 +67,8 @@ import {
   encodeGitPatchFileRecord,
   encodeGitPatchGapRecord,
   encodeGitPatchRowRecord,
+  encodeGitPatchRowFragmentRecord,
+  encodeGitQueryRecord,
   encodeGitQuery,
   encodeGitQueryCursor,
   encodeGitQueryPage,
@@ -70,6 +80,7 @@ import {
   encodeGitWatch,
   encodeGitWatchOptions,
   encodeGitWatchQuery,
+  encodeWatch,
   encodeGitWorktreeRecord,
   decodeExtensions,
   encodeExtensions,
@@ -201,6 +212,15 @@ const cases: readonly [string, (payload: Uint8Array) => Uint8Array][] = [
     (payload) => encodeGitPatchRowRecord(decodeGitPatchRowRecord(payload)),
   ],
   [
+    "git.patch_row_fragment.payload",
+    (payload) =>
+      encodeGitPatchRowFragmentRecord(decodeGitPatchRowFragmentRecord(payload)),
+  ],
+  [
+    "git.patch_fragment_cursor.payload",
+    (payload) => encodeGitQueryCursor(decodeGitQueryCursor(payload)),
+  ],
+  [
     "git.patch_gap.payload",
     (payload) => encodeGitPatchGapRecord(decodeGitPatchGapRecord(payload)),
   ],
@@ -210,6 +230,14 @@ const cases: readonly [string, (payload: Uint8Array) => Uint8Array][] = [
   ],
   [
     "git.query_cursor.payload",
+    (payload) => encodeGitQueryCursor(decodeGitQueryCursor(payload)),
+  ],
+  [
+    "git.log_follow_cursor.payload",
+    (payload) => encodeGitQueryCursor(decodeGitQueryCursor(payload)),
+  ],
+  [
+    "git.log_token_cursor.payload",
     (payload) => encodeGitQueryCursor(decodeGitQueryCursor(payload)),
   ],
   [
@@ -290,7 +318,7 @@ describe("YAS Git v1", () => {
       const payload = bytes(name);
       expect(roundTrip(payload), name).toEqual(payload);
       for (
-        let end = name === "git.query_cursor.payload" ? 1 : 0;
+        let end = name.endsWith("_cursor.payload") ? 1 : 0;
         end < payload.length;
         end++
       )
@@ -299,6 +327,235 @@ describe("YAS Git v1", () => {
           `${name}@${end}`,
         ).toThrow(YasProtocolError);
     }
+  });
+
+  it("rejects MORE without a cursor and reserved page flags", () => {
+    const page = encodeGitQueryPage({
+      nextCursor: { kind: "start" },
+      totalHint: 0n,
+      flags: 0,
+      delivery: { kind: "inline", records: [] },
+      extensions: [],
+    });
+    for (const flags of [1, 2]) {
+      page[2 + 8] = flags; // empty cursor and total hint
+      expect(() => decodeGitQueryPage(page)).toThrow(
+        "invalid Git query page flags",
+      );
+    }
+  });
+
+  it("marks each row fragment required and nests only the row body", () => {
+    const body = bytes("git.patch_row_fragment.payload");
+    const fragment = decodeGitPatchRowFragmentRecord(body);
+    expect(fragment).toEqual({
+      kind: "patch-row-fragment",
+      offset: 0n,
+      more: true,
+      row: decodeGitPatchRowRecord(bytes("git.patch_row.payload")),
+    });
+    const encoded = encodeGitQueryRecord(fragment);
+    expect(decodeTypedRecord(new YasCursor(encoded))).toEqual({
+      flags: 1,
+      kind: YAS_GIT_RESULT_PATCH_ROW_FRAGMENT,
+      body,
+    });
+    expect(decodeGitQueryRecord(new YasCursor(encoded))).toEqual(fragment);
+  });
+
+  it("rejects malformed, empty and overflowing patch row fragments", () => {
+    const bytesOfFragment = bytes("git.patch_row_fragment.payload");
+    for (const [index, value] of [
+      [8, 0],
+      [8, 2],
+      [9, 1],
+    ] as const) {
+      const bad = bytesOfFragment.slice();
+      bad[index] = value;
+      expect(() => decodeGitPatchRowFragmentRecord(bad)).toThrow(
+        YasProtocolError,
+      );
+    }
+    const overflow = bytesOfFragment.slice();
+    overflow.fill(255, 0, 8);
+    expect(() => decodeGitPatchRowFragmentRecord(overflow)).toThrow(
+      YasProtocolError,
+    );
+    const fragment = decodeGitPatchRowFragmentRecord(bytesOfFragment);
+    expect(() =>
+      encodeGitPatchRowFragmentRecord({
+        ...fragment,
+        row: {
+          ...fragment.row,
+          oldText: new Uint8Array(),
+          newText: new Uint8Array(),
+          oldSpans: [],
+          newSpans: [],
+        },
+      }),
+    ).toThrow(YasProtocolError);
+    expect(() =>
+      encodeGitPatchRowFragmentRecord({
+        ...fragment,
+        row: { ...fragment.row, oldSpans: [{ start: 7, length: 2 }] },
+      }),
+    ).toThrow(YasProtocolError);
+  });
+
+  it("accepts historical paths only for logs following a path", () => {
+    const cursor = decodeGitQueryCursor(bytes("git.log_follow_cursor.payload"));
+    if (cursor.kind !== "log-frontier")
+      throw new Error("expected a log frontier");
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    expect(
+      cursor.followPath?.components.map((part) => decoder.decode(part)),
+    ).toEqual(["src", "old.rs"]);
+    const query = {
+      repositoryHandle: 1n,
+      maxRecords: 2,
+      initialReceiveCredit: 4096n,
+      cursor,
+      body: {
+        kind: "log",
+        flags: YAS_GIT_LOG_FOLLOW,
+        spec: encoder.encode("HEAD"),
+        tips: [],
+        hides: [],
+        path: { components: [encoder.encode("new.rs")] },
+      },
+    } as const;
+    expect(decodeGitQuery(encodeGitQuery(query)).cursor).toEqual(cursor);
+    for (const body of [
+      { ...query.body, flags: 0 },
+      { ...query.body, path: undefined },
+      { kind: "worktrees" as const },
+    ])
+      expect(() => encodeGitQuery({ ...query, body })).toThrow(
+        YasProtocolError,
+      );
+    expect(() =>
+      encodeGitQueryCursor({ ...cursor, followPath: { components: [] } }),
+    ).toThrow(YasProtocolError);
+  });
+
+  it("accepts nonzero LOG tokens and optional, empty token offers only on logs", () => {
+    const data = bytes("git.log_token_cursor.payload");
+    const cursor = decodeGitQueryCursor(data);
+    expect(cursor).toEqual({ kind: "log-token", token: 0x0102030405060708n });
+    const query = {
+      repositoryHandle: 1n,
+      maxRecords: 2,
+      initialReceiveCredit: 4096n,
+      cursor,
+      body: {
+        kind: "log",
+        flags: 0,
+        spec: new Uint8Array(),
+        tips: [],
+        hides: [],
+      },
+    } as const;
+    expect(decodeGitQuery(encodeGitQuery(query)).cursor).toEqual(cursor);
+    data.fill(0, 4);
+    expect(() => decodeGitQueryCursor(data)).toThrow(YasProtocolError);
+    const other = { kind: "worktrees" } as const;
+    expect(() => encodeGitQuery({ ...query, body: other })).toThrow(
+      YasProtocolError,
+    );
+    const offer = { tag: YAS_GIT_LOG_TOKEN_EXTENSION, value: new Uint8Array() };
+    for (const [body, extension] of [
+      [query.body, { ...offer, required: true }],
+      [query.body, { ...offer, value: Uint8Array.of(1) }],
+      [other, offer],
+    ] as const) {
+      const extensions = [extension];
+      expect(() =>
+        encodeGitQuery({
+          ...query,
+          cursor: { kind: "start" },
+          body,
+          extensions,
+        }),
+      ).toThrow(YasProtocolError);
+      expect(() =>
+        encodeGitWatchQuery(1n, 2, body, encodeWatch({ extensions }, 4096n)),
+      ).toThrow(YasProtocolError);
+    }
+  });
+
+  it("accepts patch cursors only for structured patches", () => {
+    const data = bytes("git.patch_fragment_cursor.payload");
+    const cursor = decodeGitQueryCursor(data);
+    expect(cursor).toMatchObject({
+      kind: "patch-fragment",
+      position: 3n,
+      offset: 16n,
+      snapshot: 0xabcdef0123456789n,
+    });
+    const query = {
+      repositoryHandle: 1n,
+      maxRecords: 2,
+      initialReceiveCredit: 4096n,
+      cursor,
+      body: {
+        kind: "patch",
+        flags: 0,
+        contextLines: 0,
+        renameThreshold: 0,
+        maxBytes: 0,
+        left: { kind: "index" },
+        right: { kind: "worktree" },
+      },
+    } as const;
+    expect(decodeGitQuery(encodeGitQuery(query)).cursor).toEqual(cursor);
+    const offer = {
+      tag: YAS_GIT_PATCH_FRAGMENT_EXTENSION,
+      value: new Uint8Array(),
+    };
+    for (const [body, extension] of [
+      [query.body, { ...offer, required: true }],
+      [query.body, { ...offer, value: Uint8Array.of(1) }],
+      [{ ...query.body, flags: YAS_GIT_PATCH_TEXT }, offer],
+      [{ kind: "worktrees" }, offer],
+    ] as const) {
+      const extensions = [extension];
+      expect(() =>
+        encodeGitQuery({
+          ...query,
+          cursor: { kind: "start" },
+          body,
+          extensions,
+        }),
+      ).toThrow(YasProtocolError);
+      expect(() =>
+        encodeGitWatchQuery(1n, 2, body, encodeWatch({ extensions }, 4096n)),
+      ).toThrow(YasProtocolError);
+    }
+    for (const continuation of [
+      cursor,
+      {
+        kind: "patch" as const,
+        path: { components: [Uint8Array.of(97)] },
+        position: 0n,
+      },
+    ]) {
+      expect(() =>
+        encodeGitQuery({
+          ...query,
+          cursor: continuation,
+          body: { ...query.body, flags: YAS_GIT_PATCH_TEXT },
+        }),
+      ).toThrow(YasProtocolError);
+    }
+    expect(() =>
+      encodeGitQuery({ ...query, body: { kind: "worktrees" } }),
+    ).toThrow(YasProtocolError);
+    expect(() => decodeGitQueryCursor(data.subarray(0, -8))).toThrow(
+      YasProtocolError,
+    );
+    data.fill(0, data.length - 16, data.length - 8);
+    expect(() => decodeGitQueryCursor(data)).toThrow(YasProtocolError);
   });
 
   it("decodes status selection from the shared WATCH-options vector", () => {

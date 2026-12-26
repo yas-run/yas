@@ -338,7 +338,7 @@ export function LogPanel(props: {
   const onScroll = (e: Event) => {
     const el = e.currentTarget as HTMLElement;
     setScrollTop(el.scrollTop);
-    if (!props.session?.hasMoreLog()) return;
+    if (!props.session?.hasMoreLog() || props.session.logPageError()) return;
     if (el.scrollHeight - el.scrollTop - el.clientHeight < 400) {
       props.session.loadMoreLog();
     }
@@ -536,6 +536,17 @@ export function LogPanel(props: {
           }}
         />
         <Show when={props.session?.hasMoreLog()}>
+          <Show when={props.session?.logPageError()}>
+            <div
+              style={{
+                "font-size": `${props.scale.xs}px`,
+                color: props.theme.errorText,
+                "text-align": "center",
+              }}
+            >
+              {props.session?.logPageError()}
+            </div>
+          </Show>
           <TapArea
             onClick={() => props.session?.loadMoreLog()}
             style={{

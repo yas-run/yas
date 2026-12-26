@@ -3,8 +3,8 @@
  *
  * Every diff/commit tile used to call `openRepo` independently, so opening
  * several tiles over the same working tree spun up several server-side repos.
- * This registry coalesces them: acquires are keyed by the *resolved* workdir,
- * so all tiles under one repo share a single `GitRepoHandle`. The handle is
+ * Acquires with the same resolved workdir and status selection share
+ * a single `GitRepoHandle`. The handle is
  * closed on the server only once the last consumer releases it.
  *
  * Consumers get a thin proxy whose `close()` drops their reference; every other
@@ -29,6 +29,7 @@ interface Entry {
   key: string;
   connectionId: string;
   workdir: string;
+  untracked: boolean;
   handle: YasNativeGitRepoHandle;
   refs: number;
   /** Pending close from the linger below, cancelled by a re-acquire. */
@@ -63,16 +64,6 @@ function isUnder(path: string, dir: string): boolean {
   const d = dir.endsWith("/") ? dir.slice(0, -1) : dir;
   return path === d || path.startsWith(`${d}/`);
 }
-
-// Options for the shared tile repo: watch (diffs re-run on worktree/ref changes
-// via the notifier) + status (worktree-change notifications). NOT untracked —
-// an untracked *diff* passes GIT_DIFF_UNTRACKED on the patch call itself, so the
-// repo needn't maintain an untracked status walk (expensive on large repos).
-// Commits need none of this; the flags are harmless for them.
-const SHARED_OPTIONS: YasNativeGitOpenOptions = {
-  watch: true,
-  status: true,
-};
 
 function makeProxy(ws: YasWorkspace, entry: Entry): YasNativeGitRepoHandle {
   let released = false;
@@ -109,12 +100,17 @@ export async function acquireRepo(
   ws: YasWorkspace,
   connectionId: string,
   path: string,
+  { untracked = false }: Pick<YasNativeGitOpenOptions, "untracked"> = {},
 ): Promise<YasNativeGitRepoHandle> {
   const m = mapFor(ws);
   // Reuse a cached repo whose workdir contains `path` — including one that is
   // lingering with no consumers, which is the whole point of the linger.
   for (const entry of m.values()) {
-    if (entry.connectionId === connectionId && isUnder(path, entry.workdir)) {
+    if (
+      entry.connectionId === connectionId &&
+      entry.untracked === untracked &&
+      isUnder(path, entry.workdir)
+    ) {
       entry.refs++;
       if (entry.closing !== undefined) {
         clearTimeout(entry.closing);
@@ -128,7 +124,10 @@ export async function acquireRepo(
   // never be handed to a later acquire — that acquire opens a fresh one.
   let entryRef: Entry | null = null;
   const handle = await ws.openRepo(connectionId, path, {
-    ...SHARED_OPTIONS,
+    watch: true,
+    status: true,
+    // Only tiles that include new files need an untracked status walk.
+    untracked,
     onClosed: () => {
       if (entryRef && mapFor(ws).get(entryRef.key) === entryRef) {
         mapFor(ws).delete(entryRef.key);
@@ -136,7 +135,7 @@ export async function acquireRepo(
     },
   });
   const workdir = handle.workdir;
-  const key = `${connectionId}\0${workdir}`;
+  const key = `${connectionId}\0${untracked}\0${workdir}`;
   const existing = m.get(key);
   if (existing) {
     // Race: a concurrent acquire opened the same workdir first — dedup.
@@ -148,7 +147,14 @@ export async function acquireRepo(
     }
     return makeProxy(ws, existing);
   }
-  const entry: Entry = { key, connectionId, workdir, handle, refs: 1 };
+  const entry: Entry = {
+    key,
+    connectionId,
+    workdir,
+    untracked,
+    handle,
+    refs: 1,
+  };
   entryRef = entry;
   m.set(key, entry);
   return makeProxy(ws, entry);

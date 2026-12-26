@@ -212,8 +212,12 @@ describe("left dock touch activation", () => {
     const setLogSpec = vi.fn();
     const onOpenWorktree = vi.fn();
     const onOpenTerminalIn = vi.fn();
+    const [worktreesError, setWorktreesError] = createSignal<string | null>(
+      null,
+    );
     const session = {
       ensureWorktrees: vi.fn(),
+      worktreesError,
       noRepo: () => false,
       logSpec: () => "",
       setLogSpec,
@@ -256,6 +260,15 @@ describe("left dock touch activation", () => {
     const worktree = document.querySelector<HTMLElement>(
       '[data-worktree="/repo"]',
     )!;
+    setWorktreesError("Could not refresh worktrees");
+    flush();
+    expect(document.body.textContent).toContain("Could not refresh worktrees");
+    expect(worktree.isConnected).toBe(true);
+    setWorktreesError(null);
+    flush();
+    expect(document.body.textContent).not.toContain(
+      "Could not refresh worktrees",
+    );
     tap(worktree.querySelector("button")!);
     expect(onOpenTerminalIn).toHaveBeenCalledExactlyOnceWith("/repo");
     expect(onOpenWorktree).not.toHaveBeenCalled();
@@ -273,6 +286,7 @@ describe("left dock touch activation", () => {
     );
     const onOpenTile = vi.fn();
     const loadMoreLog = vi.fn();
+    const [logPageError, setLogPageError] = createSignal<string | null>(null);
     const oid = "a".repeat(40);
     const session = {
       connectionId: "test",
@@ -292,6 +306,7 @@ describe("left dock touch activation", () => {
       logSpec: () => "",
       logSpecError: () => null,
       hasMoreLog: () => true,
+      logPageError,
       loadMoreLog,
     } as unknown as IdeSession;
     dispose = render(
@@ -312,8 +327,17 @@ describe("left dock touch activation", () => {
     const older = Array.from(
       document.querySelectorAll<HTMLElement>("[data-yas-tap]"),
     ).find((el) => el.textContent === t("log.loadOlder"))!;
-    tap(older);
+    const scroll = older.parentElement!;
+    scroll.dispatchEvent(new Event("scroll"));
     expect(loadMoreLog).toHaveBeenCalledOnce();
+    setLogPageError("log failed");
+    flush();
+    expect(scroll.textContent).toContain("log failed");
+    // A scroll near the end should not loop on a failed page.
+    scroll.dispatchEvent(new Event("scroll"));
+    expect(loadMoreLog).toHaveBeenCalledOnce();
+    tap(older);
+    expect(loadMoreLog).toHaveBeenCalledTimes(2);
   });
 
   it("opens a diagnostic from a touch-only tap", () => {

@@ -3099,6 +3099,26 @@ fn vectors(artifact: &Artifact) -> VectorArtifact {
     push_u16(&mut git_log_cursor, 1);
     push_u16(&mut git_log_cursor, 0);
     git_log_cursor.extend_from_slice(&git_oid_a);
+    let mut git_log_follow_cursor = git_log_cursor.clone();
+    git_log_follow_cursor[0] = family_constant(artifact, "yas.git", "CURSOR_LOG_FOLLOW") as u8;
+    push_bytes_u32(&mut git_log_follow_cursor, &fs_path(&[b"src", b"old.rs"]));
+    push_vector(
+        &mut vectors,
+        "git.log_follow_cursor.payload",
+        &git_log_follow_cursor,
+    );
+    let mut git_log_token_cursor = vec![
+        family_constant(artifact, "yas.git", "CURSOR_LOG_TOKEN") as u8,
+        0,
+        0,
+        0,
+    ];
+    push_u64(&mut git_log_token_cursor, 0x0102_0304_0506_0708);
+    push_vector(
+        &mut vectors,
+        "git.log_token_cursor.payload",
+        &git_log_token_cursor,
+    );
     let mut git_watched_page = Vec::new();
     push_bytes_u16(&mut git_watched_page, &git_log_cursor);
     push_u64(&mut git_watched_page, 1);
@@ -3292,6 +3312,30 @@ fn vectors(artifact: &Artifact) -> VectorArtifact {
     push_u32(&mut git_patch_row, 0);
     push_u32(&mut git_patch_row, 3);
     push_vector(&mut vectors, "git.patch_row.payload", &git_patch_row);
+
+    let mut git_patch_row_fragment = Vec::new();
+    push_u64(&mut git_patch_row_fragment, 0);
+    git_patch_row_fragment.extend_from_slice(&[1, 0, 0, 0]);
+    git_patch_row_fragment.extend_from_slice(&git_patch_row);
+    push_vector(
+        &mut vectors,
+        "git.patch_row_fragment.payload",
+        &git_patch_row_fragment,
+    );
+
+    let mut git_patch_fragment_cursor = Vec::new();
+    git_patch_fragment_cursor
+        .push(family_constant(artifact, "yas.git", "CURSOR_PATCH_FRAGMENT") as u8);
+    git_patch_fragment_cursor.extend_from_slice(&[0; 3]);
+    push_bytes_u32(&mut git_patch_fragment_cursor, &fs_path(&[b"new.rs"]));
+    push_u64(&mut git_patch_fragment_cursor, 3);
+    push_u64(&mut git_patch_fragment_cursor, 16);
+    push_u64(&mut git_patch_fragment_cursor, 0xabcdef0123456789);
+    push_vector(
+        &mut vectors,
+        "git.patch_fragment_cursor.payload",
+        &git_patch_fragment_cursor,
+    );
 
     let mut git_patch_gap = Vec::new();
     push_u32(&mut git_patch_gap, 9);

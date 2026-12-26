@@ -171,6 +171,16 @@ describe("YasNativeWorkspaceLsp buffer admission", () => {
     vi.unstubAllGlobals();
   });
 
+  it("rejects an LSP workspace already closed during OPEN", async () => {
+    const native = nativeWorkspace({
+      onClosed(listener) {
+        listener({ workspaceHandle: native.handle, reason: 1, detail: "gone" });
+        return () => undefined;
+      },
+    });
+    await expect(openHandle(native)).rejects.toThrow(/OPEN was pending/);
+  });
+
   it("self-closes an LSP workspace returned after permanent disposal", async () => {
     let resolveOpen!: (workspace: YasLspWorkspace) => void;
     const pendingOpen = new Promise<YasLspWorkspace>((resolve) => {

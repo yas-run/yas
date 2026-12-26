@@ -28,6 +28,7 @@ import {
   YAS_TRANSFER_SENDER_TO_RECEIVER,
   decodeInlineOrTransfer,
   decodeTransferDescriptor,
+  drainQueryTransfer,
   encodeInlineOrTransfer,
   encodeTransferDescriptor,
   requireTransferUploadStage,
@@ -2118,12 +2119,12 @@ export class YasFsCatalog {
     this.assertOpen();
     if (this.subscription?.active) return;
     if (this.watchPromise) return this.watchPromise;
-    this.clearState();
     const generation = this.generation;
     const flags = options.flags ?? g.YAS_FS_WATCH_RECURSIVE;
     const settleMs = options.settleMs ?? 0;
     const inlineMax = options.inlineMax ?? g.YAS_FS_MAX_INLINE_BYTES;
     const ignorePatterns = options.ignorePatterns ?? "";
+    const startup = new AbortController();
     const operation = YasStateSubscription.watch(
       this.connection,
       g.YAS_FAMILY_FS,
@@ -2131,8 +2132,11 @@ export class YasFsCatalog {
       g.YAS_FS_UNWATCH,
       g.YAS_FS_STATE,
       g.YAS_FS_STATE_ACK,
-      options,
-      (batch) => this.apply(batch),
+      { ...options, startupSignal: startup.signal },
+      (batch) => {
+        // A late Result can bring its first snapshot before UNWATCH.
+        if (generation === this.generation) this.apply(batch);
+      },
       {
         knownRecordKinds: new Set([
           YAS_STATE_ADD,
@@ -2162,11 +2166,16 @@ export class YasFsCatalog {
     });
     let cancel!: (error: Error) => void;
     const cancelled = new Promise<never>((_resolve, reject) => {
-      cancel = reject;
+      cancel = (error) => {
+        reject(error);
+        startup.abort();
+      };
     });
     this.cancelPendingWatch = cancel;
     const pending = Promise.race([operation, cancelled]);
     this.watchPromise = pending;
+    // Clearing the catalogue synchronously notifies listeners that can call watch again.
+    this.clearState();
     try {
       await pending;
     } finally {
@@ -2404,6 +2413,7 @@ export class YasFsCatalog {
 
   private cancelWatch(message: string): void {
     const cancel = this.cancelPendingWatch;
+    this.watchPromise = null;
     this.cancelPendingWatch = null;
     cancel?.(new YasProtocolError(message));
   }
@@ -2441,8 +2451,42 @@ function reportLifecycleListenerError(kind: string, error: unknown): void {
   }
 }
 
+// The server returns the same handle for repeated OPENs of a canonical
+// directory. One CLOSE tears down every watch and upload on that handle.
+// Share ownership across all FS clients using this session, including OPENs
+// whose canonical path (and therefore handle) isn't known yet.
+interface FsRootOwners {
+  counts: Map<bigint, number>;
+  opening: number;
+  deferred: Map<bigint, Uint8Array>;
+  waiting: Set<() => void>;
+}
+
+const rootOwners = new WeakMap<object, FsRootOwners>();
+
+function sessionRoots(connection: YasConnection): FsRootOwners {
+  // A reconnect can reuse a numeric handle.
+  const session = connection.hello ?? connection;
+  let owners = rootOwners.get(session);
+  if (!owners) {
+    owners = {
+      counts: new Map(),
+      opening: 0,
+      deferred: new Map(),
+      waiting: new Set(),
+    };
+    rootOwners.set(session, owners);
+  }
+  return owners;
+}
+
+async function closeRoot(connection: YasConnection, payload: Uint8Array) {
+  await connection.request(g.YAS_FAMILY_FS, g.YAS_FS_CLOSE, payload);
+}
+
 export class YasFsClient {
   private readonly roots = new Set<YasFsRoot>();
+  private readonly waiting = new Set<() => void>();
   private removeInvalidation: (() => void) | null;
   private generation = 0;
   private disposed = false;
@@ -2451,22 +2495,75 @@ export class YasFsClient {
     connection.family(g.YAS_FAMILY_FS, g.YAS_FS_VERSION);
     this.removeInvalidation = connection.onInvalidation(({ family }) => {
       if (family !== undefined && family !== g.YAS_FAMILY_FS) return;
-      this.generation++;
+      this.advanceGeneration();
       for (const root of [...this.roots]) root.invalidate();
       this.roots.clear();
     });
   }
 
+  /**
+   * Each caller owns an independent catalogue. Reopening the same server
+   * handle replaces its access and filesystem flags for all callers.
+   */
   async open(value: YasFsOpen): Promise<YasFsRoot> {
     this.assertOpen();
     const generation = this.generation;
-    const opened = await this.connection.requestDecoded(
-      g.YAS_FAMILY_FS,
-      g.YAS_FS_OPEN,
-      encodeFsOpen(value),
-      decodeFsOpenResult,
-    );
-    const root = new YasFsRoot(this, opened);
+    const owners = sessionRoots(this.connection);
+    const payload = encodeFsOpen(value);
+    // A continuous stream of OPENs can keep deferred CLOSEs from ever
+    // reaching the wire. Pause new OPENs when the in-flight requests
+    // could consume the last root slot. Let that batch drain even if
+    // one request reclaims a handle. Other FS operations can proceed.
+    if (
+      owners.waiting.size ||
+      (owners.deferred.size &&
+        owners.counts.size + owners.deferred.size + owners.opening >=
+          negotiatedStateLimitU32(
+            this.connection,
+            g.YAS_FAMILY_FS,
+            g.YAS_FS_VERSION,
+            g.YAS_FS_LIMIT_MAX_ROOTS_PER_SESSION,
+            g.YAS_FS_MAX_ROOTS_PER_SESSION,
+          ))
+    ) {
+      await new Promise<void>((resolve) => {
+        const resume = () => {
+          this.waiting.delete(resume);
+          owners.waiting.delete(resume);
+          resolve();
+        };
+        this.waiting.add(resume);
+        owners.waiting.add(resume);
+      });
+      if (
+        generation !== this.generation ||
+        owners !== sessionRoots(this.connection)
+      )
+        throw new YasProtocolError("FS client changed while OPEN was queued");
+    }
+    owners.opening++;
+    let root: YasFsRoot;
+    try {
+      const opened = await this.connection.requestDecoded(
+        g.YAS_FAMILY_FS,
+        g.YAS_FS_OPEN,
+        payload,
+        decodeFsOpenResult,
+      );
+      if (owners !== sessionRoots(this.connection))
+        throw new YasProtocolError("FS session changed while OPEN was pending");
+      root = new YasFsRoot(this, opened);
+    } finally {
+      if (--owners.opening === 0 && owners === sessionRoots(this.connection)) {
+        // A matching OPEN has reclaimed its handle. Release any remaining
+        // handles even if this last OPEN failed.
+        for (const [handle, payload] of owners.deferred) {
+          owners.deferred.delete(handle);
+          void closeRoot(this.connection, payload).catch(() => undefined);
+        }
+        for (const resume of owners.waiting) resume();
+      }
+    }
     if (this.disposed || generation !== this.generation) {
       await root.close().catch(() => undefined);
       throw new YasProtocolError("FS client changed while OPEN was pending");
@@ -2478,7 +2575,7 @@ export class YasFsClient {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.generation++;
+    this.advanceGeneration();
     this.removeInvalidation?.();
     this.removeInvalidation = null;
     for (const root of [...this.roots])
@@ -2490,6 +2587,11 @@ export class YasFsClient {
     this.roots.delete(root);
   }
 
+  private advanceGeneration(): void {
+    this.generation++;
+    for (const resume of this.waiting) resume();
+  }
+
   private assertOpen(): void {
     if (this.disposed) throw new YasProtocolError("FS client is closed");
   }
@@ -2498,6 +2600,7 @@ export class YasFsClient {
 export class YasFsRoot {
   readonly catalog: YasFsCatalog;
   private readonly transfers;
+  private readonly owners: FsRootOwners;
   private closed = false;
 
   constructor(
@@ -2506,6 +2609,10 @@ export class YasFsRoot {
   ) {
     this.catalog = new YasFsCatalog(client.connection, opened.rootHandle);
     this.transfers = transfersFor(client.connection);
+    this.owners = sessionRoots(client.connection);
+    this.owners.deferred.delete(this.handle);
+    const { counts } = this.owners;
+    counts.set(this.handle, (counts.get(this.handle) ?? 0) + 1);
   }
 
   get handle(): bigint {
@@ -2529,18 +2636,33 @@ export class YasFsRoot {
     this.closed = true;
     this.client.release(this);
     await this.catalog.dispose().catch(() => undefined);
-    await this.client.connection.request(
-      g.YAS_FAMILY_FS,
-      g.YAS_FS_CLOSE,
-      encodeFsClose(this.handle, extensions),
-    );
+    if (
+      !this.releaseOwner() ||
+      this.owners !== sessionRoots(this.client.connection)
+    )
+      return;
+    const payload = encodeFsClose(this.handle, extensions);
+    // Let pending OPENs hold the final reference. A slow OPEN must not
+    // block a completed read whose temporary root is being released.
+    if (this.owners.opening !== 0)
+      this.owners.deferred.set(this.handle, payload);
+    else await closeRoot(this.client.connection, payload);
   }
 
   invalidate(): void {
     if (this.closed) return;
     this.closed = true;
     this.client.release(this);
+    this.releaseOwner();
     void this.catalog.dispose().catch(() => undefined);
+  }
+
+  private releaseOwner(): boolean {
+    const { counts } = this.owners;
+    const remaining = counts.get(this.handle)! - 1;
+    if (remaining === 0) counts.delete(this.handle);
+    else counts.set(this.handle, remaining);
+    return remaining === 0;
   }
 
   async fetch(
@@ -2586,7 +2708,9 @@ export class YasFsRoot {
             lease,
           );
           accepted = true;
-          const bytes = transfer.collect(result.byteLength);
+          const bytes = drainQueryTransfer(() =>
+            transfer.collect(result.byteLength),
+          );
           return {
             byteLength: result.byteLength,
             contentHash: new Uint8Array(result.contentHash),
@@ -2658,17 +2782,22 @@ export class YasFsRoot {
     value: Omit<YasFsStageWrite, "rootHandle">,
   ): Promise<YasFsStagingUpload> {
     this.assertOpen();
-    const result = await this.client.connection.requestDecoded(
+    return this.client.connection.requestDecoded(
       g.YAS_FAMILY_FS,
       g.YAS_FS_STAGE_WRITE,
       encodeFsStageWrite({ ...value, rootHandle: this.handle }),
-      decodeFsStageWriteResult,
+      (body) => {
+        // A RESET can follow the Result in the same stream read.
+        const result = decodeFsStageWriteResult(body);
+        return {
+          stagingHandle: result.stagingHandle,
+          transfer: this.transfers.acceptServerUploadDescriptor(
+            result.descriptor,
+          ),
+          extensions: result.extensions,
+        };
+      },
     );
-    return {
-      stagingHandle: result.stagingHandle,
-      transfer: this.transfers.acceptServerUploadDescriptor(result.descriptor),
-      extensions: result.extensions,
-    };
   }
 
   commit(
@@ -2726,9 +2855,12 @@ export class YasFsRoot {
           const transfer = this.transfers.acceptServerDescriptor(
             result.delivery.descriptor,
             lease,
+            g.YAS_FS_MAX_QUERY_RECORDS,
           );
           accepted = true;
-          const records = collectFsQueryRecords(transfer);
+          const records = drainQueryTransfer(() =>
+            collectFsQueryRecords(transfer),
+          );
           return {
             nextCursor: new Uint8Array(result.nextCursor),
             totalHint: result.totalHint,
@@ -2955,6 +3087,8 @@ function validateFsQueryRecords(
     if (category !== undefined && category !== current)
       throw new YasProtocolError("mixed FS query record categories");
     category = current;
+    // File indices span MESSAGE batches. Check them on the assembled page.
+    if (!completePage) continue;
     if (decoded.kind === "grep-file") {
       if (decoded.value.fileIndex !== expectedMatches.length)
         throw new YasProtocolError("FS GREP file index is out of order");

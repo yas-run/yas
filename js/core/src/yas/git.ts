@@ -1,6 +1,7 @@
 /** YAS Git family v1 codecs and browser client. */
 
 import * as g from "./generated.js";
+import { scheduleRequest, withRequestSignal } from "./requestQueue.js";
 import type { YasConnection, YasReceiveBudgetLease } from "./session.js";
 import { decodeFsPath, encodeFsPath, type YasFsPath } from "./fs.js";
 import {
@@ -27,6 +28,7 @@ import {
   YAS_TRANSFER_MODE_MESSAGE,
   YAS_TRANSFER_SENDER_TO_RECEIVER,
   decodeTransferDescriptor,
+  drainQueryTransfer,
   encodeTransferDescriptor,
   transfersFor,
   type YasTransfer,
@@ -35,6 +37,7 @@ import {
 import {
   YasCursor,
   YasProtocolError,
+  YasResultError,
   YasWriter,
   decodeExtensions,
   encodeExtensions,
@@ -98,6 +101,8 @@ export interface YasGitWatchOptions {
 export type YasGitQueryWatchOptions = YasWatchOptions &
   Pick<YasGitWatchOptions, "refsSettleMs" | "statusSettleMs"> & {
     maxRecords?: number;
+    /** Request cancellation during startup. Close any watch that wins the race. */
+    signal?: AbortSignal;
   };
 
 export type YasGitQueryEndpoint =
@@ -110,10 +115,23 @@ export type YasGitQueryEndpoint =
 
 export type YasGitQueryCursor =
   | { kind: "start" }
-  | { kind: "log-frontier"; objects: readonly YasGitObjectId[] }
+  | { kind: "log-token"; token: bigint }
+  | {
+      kind: "log-frontier";
+      objects: readonly YasGitObjectId[];
+      /** Path at the frontier after following renames in earlier pages. */
+      followPath?: YasFsPath;
+    }
   | { kind: "path"; path: YasFsPath }
   | { kind: "platform-path"; path: Uint8Array }
   | { kind: "patch"; path: YasFsPath; position: bigint }
+  | {
+      kind: "patch-fragment";
+      path: YasFsPath;
+      position: bigint;
+      offset: bigint;
+      snapshot: bigint;
+    }
   | { kind: "position"; position: bigint };
 
 export type YasGitQueryBody =
@@ -264,6 +282,14 @@ export interface YasGitPatchRowRecord {
   newSpans: readonly YasGitPatchSpan[];
 }
 
+export interface YasGitPatchRowFragmentRecord {
+  kind: "patch-row-fragment";
+  /** Byte offset in the concatenation of the old and new sides of one row. */
+  offset: bigint;
+  more: boolean;
+  row: YasGitPatchRowRecord;
+}
+
 export interface YasGitPatchGapRecord {
   kind: "patch-gap";
   oldLine: number;
@@ -343,6 +369,7 @@ export type YasGitQueryRecord =
   | YasGitDiffRecord
   | YasGitPatchFileRecord
   | YasGitPatchRowRecord
+  | YasGitPatchRowFragmentRecord
   | YasGitPatchGapRecord
   | YasGitPatchBaseRecord
   | YasGitIndexEntryRecord
@@ -928,7 +955,11 @@ export function encodeGitQueryCursor(value: YasGitQueryCursor): Uint8Array {
       throw new YasProtocolError("invalid Git log frontier count");
     const seen = new Set<string>();
     writer
-      .u8(g.YAS_GIT_CURSOR_LOG_FRONTIER)
+      .u8(
+        value.followPath
+          ? g.YAS_GIT_CURSOR_LOG_FOLLOW
+          : g.YAS_GIT_CURSOR_LOG_FRONTIER,
+      )
       .bytes(new Uint8Array(3))
       .u16(value.objects.length)
       .u16(0);
@@ -939,6 +970,16 @@ export function encodeGitQueryCursor(value: YasGitQueryCursor): Uint8Array {
       seen.add(key);
       writer.bytes(encodeGitObjectId(object));
     }
+    if (value.followPath) {
+      requireNonRootPath(value.followPath);
+      writer.bytesU32(encodeFsPath(value.followPath));
+    }
+  } else if (value.kind === "log-token") {
+    requireHandle(value.token, "Git log token");
+    writer
+      .u8(g.YAS_GIT_CURSOR_LOG_TOKEN)
+      .bytes(new Uint8Array(3))
+      .u64(value.token);
   } else if (value.kind === "path") {
     requireNonRootPath(value.path);
     writer
@@ -951,13 +992,22 @@ export function encodeGitQueryCursor(value: YasGitQueryCursor): Uint8Array {
       .u8(g.YAS_GIT_CURSOR_PLATFORM_PATH)
       .bytes(new Uint8Array(3))
       .bytesU32(value.path);
-  } else if (value.kind === "patch") {
+  } else if (value.kind === "patch" || value.kind === "patch-fragment") {
     requireNonRootPath(value.path);
     writer
-      .u8(g.YAS_GIT_CURSOR_PATCH)
+      .u8(
+        value.kind === "patch"
+          ? g.YAS_GIT_CURSOR_PATCH
+          : g.YAS_GIT_CURSOR_PATCH_FRAGMENT,
+      )
       .bytes(new Uint8Array(3))
       .bytesU32(encodeFsPath(value.path))
       .u64(value.position);
+    if (value.kind === "patch-fragment") {
+      if (value.offset <= 0n)
+        throw new YasProtocolError("invalid Git patch fragment cursor offset");
+      writer.u64(value.offset).u64(value.snapshot);
+    }
   } else {
     writer
       .u8(g.YAS_GIT_CURSOR_POSITION)
@@ -976,7 +1026,10 @@ export function decodeGitQueryCursor(bytes: Uint8Array): YasGitQueryCursor {
   const kind = cursor.u8("Git cursor kind");
   requireZero(cursor.take(3, "Git cursor reserved"), "Git cursor");
   let value: YasGitQueryCursor;
-  if (kind === g.YAS_GIT_CURSOR_LOG_FRONTIER) {
+  if (
+    kind === g.YAS_GIT_CURSOR_LOG_FRONTIER ||
+    kind === g.YAS_GIT_CURSOR_LOG_FOLLOW
+  ) {
     const count = cursor.u16("Git frontier count");
     if (
       cursor.u16("Git frontier reserved") !== 0 ||
@@ -989,7 +1042,11 @@ export function decodeGitQueryCursor(bytes: Uint8Array): YasGitQueryCursor {
     for (let index = 0; index < count; index++)
       objects.push(decodeObjectId(cursor));
     value = { kind: "log-frontier", objects };
-  } else if (kind === g.YAS_GIT_CURSOR_PATH)
+    if (kind === g.YAS_GIT_CURSOR_LOG_FOLLOW)
+      value.followPath = decodeFsPath(cursor.bytesU32("Git log follow path"));
+  } else if (kind === g.YAS_GIT_CURSOR_LOG_TOKEN)
+    value = { kind: "log-token", token: cursor.u64("Git log token") };
+  else if (kind === g.YAS_GIT_CURSOR_PATH)
     value = {
       kind: "path",
       path: decodeFsPath(cursor.bytesU32("Git path cursor")),
@@ -999,13 +1056,23 @@ export function decodeGitQueryCursor(bytes: Uint8Array): YasGitQueryCursor {
       kind: "platform-path",
       path: new Uint8Array(cursor.bytesU32("Git platform cursor path")),
     };
-  else if (kind === g.YAS_GIT_CURSOR_PATCH)
-    value = {
-      kind: "patch",
-      path: decodeFsPath(cursor.bytesU32("Git patch cursor path")),
-      position: cursor.u64("Git patch cursor position"),
-    };
-  else if (kind === g.YAS_GIT_CURSOR_POSITION)
+  else if (
+    kind === g.YAS_GIT_CURSOR_PATCH ||
+    kind === g.YAS_GIT_CURSOR_PATCH_FRAGMENT
+  ) {
+    const path = decodeFsPath(cursor.bytesU32("Git patch cursor path"));
+    const position = cursor.u64("Git patch cursor position");
+    value =
+      kind === g.YAS_GIT_CURSOR_PATCH
+        ? { kind: "patch", path, position }
+        : {
+            kind: "patch-fragment",
+            path,
+            position,
+            offset: cursor.u64("Git patch fragment cursor offset"),
+            snapshot: cursor.u64("Git patch fragment cursor snapshot"),
+          };
+  } else if (kind === g.YAS_GIT_CURSOR_POSITION)
     value = { kind: "position", position: cursor.u64("Git cursor position") };
   else throw new YasProtocolError("unknown Git query cursor kind");
   cursor.end("Git query cursor");
@@ -1294,6 +1361,27 @@ export function decodeGitQueryBody(bytes: Uint8Array): YasGitQueryBody {
   return value;
 }
 
+function cursorExtensionTag(body: YasGitQueryBody) {
+  if (body.kind === "log") return g.YAS_GIT_LOG_TOKEN_EXTENSION;
+  if (body.kind === "patch" && !(body.flags & g.YAS_GIT_PATCH_TEXT))
+    return g.YAS_GIT_PATCH_FRAGMENT_EXTENSION;
+}
+
+function validateCursorExtensions(
+  body: YasGitQueryBody,
+  extensions: readonly YasExtension[] = [],
+): void {
+  for (const { tag, required, value } of extensions) {
+    if (
+      tag !== g.YAS_GIT_LOG_TOKEN_EXTENSION &&
+      tag !== g.YAS_GIT_PATCH_FRAGMENT_EXTENSION
+    )
+      continue;
+    if (tag !== cursorExtensionTag(body) || required || value.length)
+      throw new YasProtocolError("invalid Git cursor extension");
+  }
+}
+
 export function encodeGitQuery(value: YasGitQuery): Uint8Array {
   const discover = value.body.kind === "discover";
   if (discover !== (value.repositoryHandle === 0n))
@@ -1303,6 +1391,7 @@ export function encodeGitQuery(value: YasGitQuery): Uint8Array {
   if (value.maxRecords > g.YAS_GIT_MAX_QUERY_RECORDS)
     throw new YasProtocolError("invalid Git query page limits");
   validateQueryCursorForBody(value.cursor, value.body);
+  validateCursorExtensions(value.body, value.extensions);
   rejectRequired(value.extensions, "Git QUERY");
   return new YasWriter()
     .u64(value.repositoryHandle)
@@ -1343,6 +1432,21 @@ export function encodeGitWatchQuery(
   requireHandle(repositoryHandle, "Git repository handle");
   if (maxRecords > g.YAS_GIT_MAX_QUERY_RECORDS)
     throw new YasProtocolError("invalid Git watched query page limit");
+  const state = new YasCursor(encodedStateWatch);
+  const flags = state.u16("Git State WATCH flags");
+  state.take(10, "Git State WATCH reserved and credit");
+  if (flags & g.YAS_STATE_WATCH_RESUME)
+    state.take(24, "Git State WATCH resume");
+  const extensions = decodeExtensions(
+    state,
+    new Set([
+      g.YAS_GIT_WATCH_REFS_SETTLE_MS_EXTENSION,
+      g.YAS_GIT_WATCH_STATUS_SETTLE_MS_EXTENSION,
+    ]),
+    "Git WATCH_QUERY extensions",
+  );
+  state.end("Git State WATCH");
+  validateCursorExtensions(body, extensions);
   return new YasWriter()
     .u64(repositoryHandle)
     .u16(maxRecords)
@@ -1777,12 +1881,7 @@ export function decodeGitDiffRecord(bytes: Uint8Array): YasGitDiffRecord {
 export function encodeGitPatchFileRecord(
   value: YasGitPatchFileRecord,
 ): Uint8Array {
-  validatePatchPaths(value.status, value.oldPath, value.newPath);
-  if (
-    value.similarityPercent > 100 ||
-    value.flags & ~g.YAS_GIT_PATCH_FILE_FLAGS
-  )
-    throw new YasProtocolError("invalid Git patch file metadata");
+  validatePatchFile(value);
   return new YasWriter()
     .u8(value.status)
     .u8(value.similarityPercent)
@@ -1810,15 +1909,22 @@ export function decodeGitPatchFileRecord(
     newPath: newPath.length ? decodeFsPath(newPath) : undefined,
   };
   cursor.end("Git patch file record");
-  encodeGitPatchFileRecord(value);
+  validatePatchFile(value);
   return value;
 }
 
 export function encodeGitPatchRowRecord(
   value: YasGitPatchRowRecord,
 ): Uint8Array {
+  return writePatchRow(new YasWriter(), value);
+}
+
+function writePatchRow(
+  writer: YasWriter,
+  value: YasGitPatchRowRecord,
+): Uint8Array {
   validatePatchRow(value);
-  const writer = new YasWriter()
+  writer
     .u32(value.oldLine)
     .u32(value.newLine)
     .bytesU32(value.oldText)
@@ -1846,7 +1952,52 @@ export function decodeGitPatchRowRecord(
     newSpans: decodePatchSpans(cursor, "new"),
   };
   cursor.end("Git patch row record");
-  encodeGitPatchRowRecord(value);
+  validatePatchRow(value);
+  return value;
+}
+
+function validatePatchRowFragment(value: YasGitPatchRowFragmentRecord): void {
+  const length = value.row.oldText.length + value.row.newText.length;
+  if (
+    length === 0 ||
+    typeof value.more !== "boolean" ||
+    value.offset < 0n ||
+    (value.offset === 0n && !value.more) ||
+    value.offset + BigInt(length) > 0xffff_ffff_ffff_ffffn
+  )
+    throw new YasProtocolError("invalid Git patch row fragment");
+}
+
+export function encodeGitPatchRowFragmentRecord(
+  value: YasGitPatchRowFragmentRecord,
+): Uint8Array {
+  validatePatchRowFragment(value);
+  const writer = new YasWriter()
+    .u64(value.offset)
+    .u8(value.more ? 1 : 0)
+    .bytes(new Uint8Array(3));
+  return writePatchRow(writer, value.row);
+}
+
+export function decodeGitPatchRowFragmentRecord(
+  bytes: Uint8Array,
+): YasGitPatchRowFragmentRecord {
+  const cursor = new YasCursor(bytes);
+  const offset = cursor.u64("Git patch row fragment offset");
+  const more = cursor.u8("Git patch row fragment continuation");
+  if (more > 1)
+    throw new YasProtocolError("invalid Git patch row fragment continuation");
+  requireZero(
+    cursor.take(3, "Git patch row fragment reserved"),
+    "Git patch row fragment",
+  );
+  const value: YasGitPatchRowFragmentRecord = {
+    kind: "patch-row-fragment",
+    offset,
+    more: more === 1,
+    row: decodeGitPatchRowRecord(cursor.take(cursor.remaining)),
+  };
+  validatePatchRowFragment(value);
   return value;
 }
 
@@ -2211,6 +2362,9 @@ export function encodeGitQueryRecord(value: YasGitQueryRecord): Uint8Array {
   } else if (value.kind === "patch-row") {
     kind = g.YAS_GIT_RESULT_PATCH_ROW;
     body = encodeGitPatchRowRecord(value);
+  } else if (value.kind === "patch-row-fragment") {
+    kind = g.YAS_GIT_RESULT_PATCH_ROW_FRAGMENT;
+    body = encodeGitPatchRowFragmentRecord(value);
   } else if (value.kind === "patch-gap") {
     kind = g.YAS_GIT_RESULT_PATCH_GAP;
     body = encodeGitPatchGapRecord(value);
@@ -2236,7 +2390,11 @@ export function encodeGitQueryRecord(value: YasGitQueryRecord): Uint8Array {
     kind = g.YAS_GIT_RESULT_WORKTREE;
     body = encodeGitWorktreeRecord(value);
   } else throw new YasProtocolError("unknown Git query record kind");
-  return encodeTypedRecord({ kind, flags: 0, body });
+  return encodeTypedRecord({
+    kind,
+    flags: value.kind === "patch-row-fragment" ? 1 : 0,
+    body,
+  });
 }
 
 export function decodeGitQueryRecord(
@@ -2247,6 +2405,13 @@ export function decodeGitQueryRecord(
   const kind = record.u16("Git query record kind");
   const flags = record.u16("Git query record flags");
   if (flags & ~1) throw new YasProtocolError("invalid Git query record flags");
+  // Patch file and row decoders copy the paths and text they retain.
+  if (kind === g.YAS_GIT_RESULT_PATCH_FILE)
+    return decodeGitPatchFileRecord(record.take(record.remaining));
+  if (kind === g.YAS_GIT_RESULT_PATCH_ROW)
+    return decodeGitPatchRowRecord(record.take(record.remaining));
+  if (kind === g.YAS_GIT_RESULT_PATCH_ROW_FRAGMENT)
+    return decodeGitPatchRowFragmentRecord(record.take(record.remaining));
   const body = new Uint8Array(record.take(record.remaining));
   if (kind === g.YAS_GIT_RESULT_OBJECT) return decodeGitObjectRecord(body);
   if (kind === g.YAS_GIT_RESULT_COMMIT) return decodeGitCommitRecord(body);
@@ -2256,9 +2421,6 @@ export function decodeGitQueryRecord(
   if (kind === g.YAS_GIT_RESULT_BLOB)
     return decodeGitContentRecord(body, "blob");
   if (kind === g.YAS_GIT_RESULT_DIFF) return decodeGitDiffRecord(body);
-  if (kind === g.YAS_GIT_RESULT_PATCH_FILE)
-    return decodeGitPatchFileRecord(body);
-  if (kind === g.YAS_GIT_RESULT_PATCH_ROW) return decodeGitPatchRowRecord(body);
   if (kind === g.YAS_GIT_RESULT_PATCH_GAP) return decodeGitPatchGapRecord(body);
   if (kind === g.YAS_GIT_RESULT_PATCH_BASE)
     return decodeGitPatchBaseRecord(body);
@@ -2276,14 +2438,20 @@ export function decodeGitQueryRecord(
   return undefined;
 }
 
-export function encodeGitQueryPage(value: YasGitQueryPageWire): Uint8Array {
-  const nextCursor = encodeGitQueryCursor(value.nextCursor);
+function validateQueryPageFlags(
+  flags: number,
+  nextCursor: YasGitQueryCursor,
+): void {
   if (
-    value.flags & ~g.YAS_GIT_QUERY_PAGE_FLAGS ||
-    Boolean(value.flags & g.YAS_GIT_QUERY_PAGE_MORE) !==
-      (value.nextCursor.kind !== "start")
+    flags & ~g.YAS_GIT_QUERY_PAGE_FLAGS ||
+    Boolean(flags & g.YAS_GIT_QUERY_PAGE_MORE) !== (nextCursor.kind !== "start")
   )
     throw new YasProtocolError("invalid Git query page flags");
+}
+
+export function encodeGitQueryPage(value: YasGitQueryPageWire): Uint8Array {
+  const nextCursor = encodeGitQueryCursor(value.nextCursor);
+  validateQueryPageFlags(value.flags, value.nextCursor);
   rejectRequired(value.extensions, "Git query page");
   const writer = new YasWriter()
     .bytesU16(nextCursor)
@@ -2318,6 +2486,7 @@ export function decodeGitQueryPage(bytes: Uint8Array): YasGitQueryPageWire {
   const nextCursor = decodeGitQueryCursor(cursor.bytesU16("Git query cursor"));
   const totalHint = cursor.u64("Git query total hint");
   const flags = cursor.u16("Git query page flags");
+  validateQueryPageFlags(flags, nextCursor);
   if (cursor.u16("Git query page reserved") !== 0)
     throw new YasProtocolError("Git query page reserved field is nonzero");
   const deliveryKind = cursor.u8("Git page delivery");
@@ -2361,7 +2530,6 @@ export function decodeGitQueryPage(bytes: Uint8Array): YasGitQueryPageWire {
     extensions: decodeExtensions(cursor, new Set(), "Git page extensions"),
   };
   cursor.end("Git query page");
-  encodeGitQueryPage(value);
   return value;
 }
 
@@ -3076,8 +3244,8 @@ export class YasGitCatalog {
     this.assertOpen();
     if (this.subscription?.active) return;
     if (this.watchPromise) return this.watchPromise;
-    this.clearState();
     const generation = this.generation;
+    const startup = new AbortController();
     const operation = YasStateSubscription.watch(
       this.connection,
       g.YAS_FAMILY_GIT,
@@ -3087,12 +3255,16 @@ export class YasGitCatalog {
       g.YAS_GIT_STATE_ACK,
       {
         ...options,
+        startupSignal: startup.signal,
         extensions: [
           ...(options.extensions ?? []),
           ...encodeGitWatchOptions(options),
         ],
       },
-      (batch) => this.apply(batch),
+      (batch) => {
+        // A late Result can bring its first snapshot before UNWATCH.
+        if (generation === this.generation) this.apply(batch);
+      },
       {
         knownRecordKinds: new Set([
           YAS_STATE_ADD,
@@ -3118,11 +3290,16 @@ export class YasGitCatalog {
     });
     let cancel!: (error: Error) => void;
     const cancelled = new Promise<never>((_resolve, reject) => {
-      cancel = reject;
+      cancel = (error) => {
+        reject(error);
+        startup.abort();
+      };
     });
     this.cancelPendingWatch = cancel;
     const pending = Promise.race([operation, cancelled]);
     this.watchPromise = pending;
+    // Clearing the catalogue synchronously notifies listeners that can call watch again.
+    this.clearState();
     try {
       await pending;
     } finally {
@@ -3336,6 +3513,7 @@ export class YasGitCatalog {
 
   private cancelWatch(message: string): void {
     const cancel = this.cancelPendingWatch;
+    this.watchPromise = null;
     this.cancelPendingWatch = null;
     cancel?.(new YasProtocolError(message));
   }
@@ -3347,8 +3525,76 @@ export class YasGitCatalog {
   }
 }
 
+// The catalogue validates the required u32 extensions. Consult the current
+// descriptor on each request since a FAMILY_UPDATE can reduce the page limits.
+function queryLimits(connection: YasConnection, maxRecords: number) {
+  if (maxRecords > g.YAS_GIT_MAX_QUERY_RECORDS)
+    throw new YasProtocolError("invalid Git query page limits");
+  const { limits } = connection.family(g.YAS_FAMILY_GIT, g.YAS_GIT_VERSION);
+  const read = (tag: number) => {
+    const limit = limits.find((entry) => entry.tag === tag);
+    if (!limit) throw new YasProtocolError("missing Git query limit");
+    return new YasCursor(limit.value).u32("Git query limit");
+  };
+  return {
+    records: Math.min(maxRecords, read(g.YAS_GIT_LIMIT_MAX_QUERY_RECORDS)),
+    bytes: BigInt(read(g.YAS_GIT_LIMIT_MAX_QUERY_BYTES)),
+    concurrent: read(g.YAS_GIT_LIMIT_MAX_CONCURRENT_QUERIES),
+  };
+}
+
+interface GitQueryOptions {
+  maxRecords?: number;
+  cursor?: YasGitQueryCursor;
+  initialReceiveCredit?: bigint;
+  signal?: AbortSignal;
+  extensions?: readonly YasExtension[];
+}
+
+// Advertise support for extended cursors only in the client. Keep the
+// low-level encoders literal so legacy requests round-trip unchanged.
+function queryExtensions(
+  body: YasGitQueryBody,
+  extensions: readonly YasExtension[] = [],
+) {
+  const tag = cursorExtensionTag(body);
+  if (tag === undefined) return extensions;
+  const entries = [...extensions];
+  if (!entries.some((entry) => entry.tag === tag))
+    entries.push({ tag, value: new Uint8Array() });
+  return entries.sort((a, b) => a.tag - b.tag);
+}
+
+type GitContentTransfers = WeakMap<YasGitContentRecord, Promise<Uint8Array>>;
+
+// The server admits QUERY per session, including DISCOVER. Wait before
+// reserving receive credit, and yield the slot at Result, even if a Transfer
+// continues afterwards. The same signal covers the wait and the request on the
+// wire. A successful Result still owns any Transfer it published first.
+function scheduleQuery(
+  connection: YasConnection,
+  maxRecords: number,
+  owner: AbortController,
+  caller: AbortSignal | undefined,
+  send: (
+    limits: ReturnType<typeof queryLimits>,
+    signal: AbortSignal,
+  ) => Promise<YasGitQueryPage>,
+): Promise<YasGitQueryPage> {
+  return withRequestSignal(owner.signal, caller, (signal) =>
+    scheduleRequest(
+      connection,
+      g.YAS_FAMILY_GIT,
+      () => queryLimits(connection, maxRecords).concurrent,
+      signal,
+      () => send(queryLimits(connection, maxRecords), signal),
+    ),
+  );
+}
+
 export class YasGitClient {
   private readonly transfers;
+  private readonly lifetime = new AbortController();
   private readonly repositories = new Map<bigint, YasGitRepository>();
   private readonly progressListeners = new Set<
     (progress: YasGitProgress) => void
@@ -3394,24 +3640,31 @@ export class YasGitClient {
   async open(value: YasGitOpen): Promise<YasGitRepository> {
     this.assertOpen();
     const generation = this.generation;
-    const opened = await this.connection.requestDecoded(
+    const repository = await this.connection.requestDecoded(
       g.YAS_FAMILY_GIT,
       g.YAS_GIT_OPEN,
       encodeGitOpen(value),
-      decodeGitOpenResult,
+      (payload) => {
+        // CLOSED can follow the OPEN Result before the await resumes.
+        const repo = new YasGitRepository(this, decodeGitOpenResult(payload));
+        if (!this.disposed && generation === this.generation)
+          this.repositories.set(repo.handle, repo);
+        return repo;
+      },
+      undefined,
+      this.lifetime.signal,
     );
-    const repository = new YasGitRepository(this, opened);
     if (this.disposed || generation !== this.generation) {
       await repository.close().catch(() => undefined);
       throw new YasProtocolError("Git client changed while OPEN was pending");
     }
-    this.repositories.set(opened.repositoryHandle, repository);
     return repository;
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.lifetime.abort();
     this.generation++;
     for (const remove of this.removeEvents.splice(0)) remove();
     this.removeInvalidation?.();
@@ -3424,67 +3677,34 @@ export class YasGitClient {
 
   async discover(
     source: YasGitRepositorySource,
-    options: {
-      maxDepth?: number;
-      flags?: number;
-      maxRecords?: number;
-      cursor?: YasGitQueryCursor;
-      initialReceiveCredit?: bigint;
-    } = {},
+    options: GitQueryOptions & { maxDepth?: number; flags?: number } = {},
   ): Promise<YasGitQueryPage> {
     this.assertOpen();
-    const lease = this.transfers.reserveReceiveCredit(
-      options.initialReceiveCredit ?? 1024n * 1024n,
-      1n,
-    );
-    let accepted = false;
-    let released = false;
-    try {
-      return await this.connection.requestDecoded(
-        g.YAS_FAMILY_GIT,
-        g.YAS_GIT_QUERY,
-        encodeGitQuery({
-          repositoryHandle: 0n,
-          maxRecords: options.maxRecords ?? 256,
-          cursor: options.cursor ?? { kind: "start" },
-          initialReceiveCredit: lease.bytes,
-          body: {
+    const generation = this.generation;
+    return scheduleQuery(
+      this.connection,
+      options.maxRecords ?? 256,
+      this.lifetime,
+      options.signal,
+      (limits, signal) => {
+        if (generation !== this.generation)
+          throw new YasProtocolError(
+            "Git client changed while DISCOVER was queued",
+          );
+        return sendQuery(
+          this,
+          0n,
+          {
             kind: "discover",
             source,
             maxDepth: options.maxDepth ?? 0,
             flags: options.flags ?? 0,
           },
-        }),
-        (payload) => {
-          const page = decodeGitQueryPage(payload);
-          if (page.delivery.kind === "inline") {
-            lease.release();
-            released = true;
-            const records = page.delivery.records.map(cloneQueryRecord);
-            return {
-              nextCursor: cloneQueryCursor(page.nextCursor),
-              totalHint: page.totalHint,
-              flags: page.flags,
-              records: () => Promise.resolve(records.map(cloneQueryRecord)),
-            };
-          }
-          const transfer = this.transfers.acceptServerDescriptor(
-            page.delivery.descriptor,
-            lease,
-          );
-          accepted = true;
-          return {
-            nextCursor: cloneQueryCursor(page.nextCursor),
-            totalHint: page.totalHint,
-            flags: page.flags,
-            records: () => collectGitQueryRecords(transfer),
-          };
-        },
-      );
-    } catch (error) {
-      if (!accepted && !released) lease.release();
-      throw error;
-    }
+          { ...options, signal },
+          limits,
+        );
+      },
+    );
   }
 
   transferManager() {
@@ -3503,6 +3723,8 @@ export class YasGitClient {
 
 export class YasGitRepository {
   readonly catalog: YasGitCatalog;
+  private readonly lifetime = new AbortController();
+  private readonly contentTransfers: GitContentTransfers = new WeakMap();
   private closed = false;
   private closeEvent: YasGitClosed | null = null;
   private readonly closeListeners = new Set<(event: YasGitClosed) => void>();
@@ -3542,8 +3764,11 @@ export class YasGitRepository {
       detail: "",
     };
     this.finish(event, false);
-    await Promise.allSettled(watchedQueries.map((query) => query.close()));
-    await this.catalog.dispose().catch(() => undefined);
+    // Cancel a pending catalogue WATCH before waiting on any UNWATCH Result.
+    await Promise.allSettled([
+      ...watchedQueries.map((query) => query.close()),
+      this.catalog.dispose(),
+    ]);
     await this.client.connection.request(
       g.YAS_FAMILY_GIT,
       g.YAS_GIT_CLOSE,
@@ -3552,9 +3777,11 @@ export class YasGitRepository {
   }
 
   onClosed(listener: (event: YasGitClosed) => void): () => void {
-    this.closeListeners.add(listener);
-    if (this.closeEvent)
+    if (this.closeEvent) {
       invokeLifecycleListener(listener, this.closeEvent, "Git close");
+      return () => undefined;
+    }
+    this.closeListeners.add(listener);
     return () => this.closeListeners.delete(listener);
   }
 
@@ -3573,63 +3800,26 @@ export class YasGitRepository {
 
   async query(
     body: YasGitQueryBody,
-    options: {
-      maxRecords?: number;
-      cursor?: YasGitQueryCursor;
-      initialReceiveCredit?: bigint;
-      extensions?: readonly YasExtension[];
-    } = {},
+    options: GitQueryOptions = {},
   ): Promise<YasGitQueryPage> {
     this.assertOpen();
-    const manager = this.client.transferManager();
-    const lease = manager.reserveReceiveCredit(
-      options.initialReceiveCredit ?? 1024n * 1024n,
-      1n,
-    );
-    let accepted = false;
-    let released = false;
-    try {
-      return await this.client.connection.requestDecoded(
-        g.YAS_FAMILY_GIT,
-        g.YAS_GIT_QUERY,
-        encodeGitQuery({
-          repositoryHandle: this.handle,
-          maxRecords: options.maxRecords ?? 256,
-          cursor: options.cursor ?? { kind: "start" },
-          initialReceiveCredit: lease.bytes,
+    return scheduleQuery(
+      this.client.connection,
+      options.maxRecords ?? 256,
+      this.lifetime,
+      options.signal,
+      (limits, signal) => {
+        this.assertOpen();
+        return sendQuery(
+          this.client,
+          this.handle,
           body,
-          extensions: options.extensions,
-        }),
-        (payload) => {
-          const page = decodeGitQueryPage(payload);
-          if (page.delivery.kind === "inline") {
-            lease.release();
-            released = true;
-            const records = page.delivery.records.map(cloneQueryRecord);
-            return {
-              nextCursor: cloneQueryCursor(page.nextCursor),
-              totalHint: page.totalHint,
-              flags: page.flags,
-              records: () => Promise.resolve(records.map(cloneQueryRecord)),
-            };
-          }
-          const transfer = manager.acceptServerDescriptor(
-            page.delivery.descriptor,
-            lease,
-          );
-          accepted = true;
-          return {
-            nextCursor: cloneQueryCursor(page.nextCursor),
-            totalHint: page.totalHint,
-            flags: page.flags,
-            records: () => collectGitQueryRecords(transfer),
-          };
-        },
-      );
-    } catch (error) {
-      if (!accepted && !released) lease.release();
-      throw error;
-    }
+          { ...options, signal },
+          limits,
+          this.contentTransfers,
+        );
+      },
+    );
   }
 
   fetch(
@@ -3650,11 +3840,11 @@ export class YasGitRepository {
     options: YasGitQueryWatchOptions = {},
   ): Promise<YasGitWatchedQuery> {
     this.assertOpen();
-    const operation = YasGitWatchedQuery.open(
-      this,
-      body,
-      onUpdate,
-      options,
+    const operation = withRequestSignal(
+      this.lifetime.signal,
+      options.signal,
+      (signal) =>
+        YasGitWatchedQuery.open(this, body, onUpdate, { ...options, signal }),
     ).then(async (query) => {
       if (this.closed) {
         await query.close().catch(() => undefined);
@@ -3687,38 +3877,22 @@ export class YasGitRepository {
   ): Promise<Uint8Array> {
     if (record.delivery.kind === "inline")
       return new Uint8Array(record.delivery.bytes);
+    const length = record.nextOffset - record.offset;
+    const registered = this.contentTransfers.get(record);
+    if (registered) return (await registered).slice();
     const manager = this.client.transferManager();
     const lease = manager.reserveReceiveCredit(initialCredit, 1n);
-    let accepted = false;
+    let transfer: YasTransfer;
     try {
-      const transfer = manager.acceptServerDescriptor(
+      transfer = manager.acceptServerDescriptor(
         record.delivery.descriptor,
         lease,
       );
-      accepted = true;
-      const chunks: Uint8Array[] = [];
-      let length = 0;
-      while (true) {
-        const chunk = await transfer.read();
-        if (chunk === null) break;
-        length += chunk.length;
-        if (BigInt(length) > record.byteLength)
-          throw new YasProtocolError("Git content exceeds declared length");
-        chunks.push(chunk);
-      }
-      if (BigInt(length) !== record.nextOffset - record.offset)
-        throw new YasProtocolError("Git content length does not match window");
-      const output = new Uint8Array(length);
-      let offset = 0;
-      for (const chunk of chunks) {
-        output.set(chunk, offset);
-        offset += chunk.length;
-      }
-      return output;
     } catch (error) {
-      if (!accepted) lease.release();
+      lease.release();
       throw error;
     }
+    return transfer.collect(length);
   }
 
   private assertOpen(): void {
@@ -3729,6 +3903,7 @@ export class YasGitRepository {
     if (this.closeEvent) return;
     this.closed = true;
     this.closeEvent = event;
+    this.lifetime.abort();
     const cancellationError = new YasProtocolError(
       "Git repository closed while WATCH QUERY was pending",
     );
@@ -3786,28 +3961,34 @@ export class YasGitWatchedQuery {
     options: YasGitQueryWatchOptions,
   ): Promise<YasGitWatchedQuery> {
     const preferred = options.initialCredit ?? 1024n * 1024n;
+    const limits = queryLimits(
+      repository.client.connection,
+      options.maxRecords ?? 0,
+    );
     const lease = repository.client.connection.receiveBudget.reserve(
       preferred,
       1024n,
     );
+    let query: YasGitWatchedQuery;
+    let startupSignal = options.signal;
     try {
-      return await repository.client.connection.requestDecoded(
+      query = await repository.client.connection.requestDecoded(
         g.YAS_FAMILY_GIT,
         g.YAS_GIT_WATCH_QUERY,
         encodeGitWatchQuery(
           repository.handle,
-          options.maxRecords ?? 0,
+          limits.records,
           body,
           encodeWatch(
             {
               ...options,
-              extensions: [
+              extensions: queryExtensions(body, [
                 ...(options.extensions ?? []),
                 ...encodeGitWatchOptions({
                   refsSettleMs: options.refsSettleMs,
                   statusSettleMs: options.statusSettleMs,
                 }),
-              ],
+              ]),
             },
             lease.bytes,
           ),
@@ -3818,14 +3999,28 @@ export class YasGitWatchedQuery {
             repository,
             result.subscriptionId,
             lease,
-            onUpdate,
+            // Startup can be cancelled between decoding the Result and
+            // delivering its first snapshot, even in one stream read.
+            (update) => {
+              if (!startupSignal?.aborted) onUpdate(update);
+            },
           );
         },
+        undefined,
+        startupSignal,
       );
     } catch (error) {
       lease.release();
       throw error;
     }
+    if (startupSignal?.aborted) {
+      // The server published a subscription before seeing CANCEL. Keep
+      // its State lease until UNWATCH_QUERY completes.
+      void query.close().catch(() => undefined);
+      throw new YasResultError(g.YAS_STATUS_CANCELLED, new Uint8Array());
+    }
+    startupSignal = undefined;
+    return query;
   }
 
   async close(): Promise<void> {
@@ -3989,6 +4184,114 @@ function reportLifecycleListenerError(kind: string, error: unknown): void {
   }
 }
 
+async function sendQuery(
+  client: YasGitClient,
+  repositoryHandle: bigint,
+  body: YasGitQueryBody,
+  options: GitQueryOptions,
+  limits: ReturnType<typeof queryLimits>,
+  contentTransfers?: GitContentTransfers,
+): Promise<YasGitQueryPage> {
+  const manager = client.transferManager();
+  const textPatch =
+    body.kind === "patch" && Boolean(body.flags & g.YAS_GIT_PATCH_TEXT);
+  const credit = options.initialReceiveCredit ?? 1024n * 1024n;
+  // Record queries can get an inline page even when other views hold all
+  // Transfer credit. BYTE content needs a nonempty window of its own.
+  const contentQuery = body.kind === "blob" || textPatch;
+  const lease = manager.reserveReceiveCredit(
+    contentQuery || credit < limits.bytes ? credit : limits.bytes,
+    contentQuery ? 1n : 0n,
+  );
+  let accepted = false;
+  try {
+    return await client.connection.requestDecoded(
+      g.YAS_FAMILY_GIT,
+      g.YAS_GIT_QUERY,
+      encodeGitQuery({
+        repositoryHandle,
+        maxRecords: limits.records,
+        cursor: options.cursor ?? { kind: "start" },
+        initialReceiveCredit: lease.bytes,
+        body,
+        extensions: queryExtensions(body, options.extensions),
+      }),
+      (payload) => {
+        const page = decodeGitQueryPage(payload);
+        if (page.delivery.kind === "inline") {
+          const { records } = page.delivery;
+          // BLOB and PATCH_TEXT each return a single content record. DATA
+          // can follow the Result in this same stream read, before the
+          // caller can await records(). Hand the query lease directly to
+          // that Transfer so no other consumer can claim its credit.
+          const item = records.length === 1 ? records[0] : undefined;
+          let content: Promise<Uint8Array> | undefined;
+          if (
+            (item?.kind === "patch" || item?.kind === "blob") &&
+            item.delivery.kind === "transfer"
+          ) {
+            const transfer = manager.acceptServerDescriptor(
+              item.delivery.descriptor,
+              lease,
+            );
+            accepted = true;
+            content = drainQueryTransfer(() =>
+              transfer.collect(item.nextOffset - item.offset),
+            );
+          } else {
+            lease.release();
+          }
+          return {
+            nextCursor: page.nextCursor,
+            totalHint: page.totalHint,
+            flags: page.flags,
+            records: async () => {
+              const copy = records.map(cloneQueryRecord);
+              const first = copy[0];
+              if (
+                content &&
+                (first?.kind === "patch" || first?.kind === "blob")
+              )
+                contentTransfers?.set(first, content);
+              return copy;
+            },
+          };
+        }
+        // Stream framing can deliver an entire page of one-record
+        // MESSAGEs before the first readMessage() continuation runs.
+        const transfer = manager.acceptServerDescriptor(
+          page.delivery.descriptor,
+          lease,
+          g.YAS_GIT_MAX_QUERY_RECORDS,
+        );
+        accepted = true;
+        // An older server may still select MESSAGE. With no credit
+        // there is no first record to consume to make progress.
+        if (lease.bytes === 0n) transfer.reset(g.YAS_STATUS_RESOURCE_EXHAUSTED);
+        return transferredQueryPage(page, transfer);
+      },
+      undefined,
+      options.signal,
+    );
+  } catch (error) {
+    if (!accepted) lease.release();
+    throw error;
+  }
+}
+
+function transferredQueryPage(
+  page: YasGitQueryPageWire,
+  transfer: YasTransfer,
+): YasGitQueryPage {
+  const records = drainQueryTransfer(() => collectGitQueryRecords(transfer));
+  return {
+    nextCursor: page.nextCursor,
+    totalHint: page.totalHint,
+    flags: page.flags,
+    records: async () => (await records).map(cloneQueryRecord),
+  };
+}
+
 async function collectGitQueryRecords(
   transfer: YasTransfer,
 ): Promise<readonly YasGitQueryRecord[]> {
@@ -4106,20 +4409,24 @@ function validateQueryCursorForBody(
 ): void {
   if (cursor.kind === "start") return;
   const valid =
-    (body.kind === "log" && cursor.kind === "log-frontier") ||
+    (body.kind === "log" && cursor.kind === "log-token") ||
+    (body.kind === "log" &&
+      cursor.kind === "log-frontier" &&
+      (!cursor.followPath ||
+        (Boolean(body.flags & g.YAS_GIT_LOG_FOLLOW) &&
+          body.path !== undefined))) ||
     (["tree", "diff", "index"].includes(body.kind) && cursor.kind === "path") ||
-    (body.kind === "patch" && cursor.kind === "patch") ||
+    (body.kind === "patch" &&
+      !(body.flags & g.YAS_GIT_PATCH_TEXT) &&
+      (cursor.kind === "patch" || cursor.kind === "patch-fragment")) ||
     (body.kind === "discover" && cursor.kind === "platform-path") ||
     (["blame", "reflog", "worktrees"].includes(body.kind) &&
       cursor.kind === "position");
   if (!valid) throw new YasProtocolError("invalid Git query cursor kind");
 }
 
-function validatePatchPaths(
-  status: number,
-  oldPath: YasFsPath | undefined,
-  newPath: YasFsPath | undefined,
-): void {
+function validatePatchFile(value: YasGitPatchFileRecord): void {
+  const { status, oldPath, newPath } = value;
   const valid =
     status === g.YAS_GIT_DIFF_ADDED
       ? !oldPath && Boolean(newPath)
@@ -4131,8 +4438,14 @@ function validatePatchPaths(
           Boolean(oldPath) &&
           Boolean(newPath);
   if (!valid) throw new YasProtocolError("invalid Git patch file paths");
-  if (oldPath) requireNonRootPath(oldPath);
-  if (newPath) requireNonRootPath(newPath);
+  // Both FS path codecs already validate each component.
+  if (oldPath?.components.length === 0 || newPath?.components.length === 0)
+    throw new YasProtocolError("empty Git path");
+  if (
+    value.similarityPercent > 100 ||
+    value.flags & ~g.YAS_GIT_PATCH_FILE_FLAGS
+  )
+    throw new YasProtocolError("invalid Git patch file metadata");
 }
 
 function validatePatchRow(value: YasGitPatchRowRecord): void {
@@ -4473,7 +4786,34 @@ function entityKey(kind: number, key: Uint8Array): string {
   return `${kind}:${hex(key)}`;
 }
 
+// An inline page can hold thousands of files or rows. Copy their mutable
+// fields directly so records() doesn't serialize and parse them again.
+function clonePatchPath(path?: YasFsPath): YasFsPath | undefined {
+  if (!path) return undefined;
+  return { components: path.components.map((part) => part.slice()) };
+}
+
+function clonePatchRow(row: YasGitPatchRowRecord): YasGitPatchRowRecord {
+  return {
+    ...row,
+    oldText: row.oldText.slice(),
+    newText: row.newText.slice(),
+    oldSpans: row.oldSpans.map((span) => ({ ...span })),
+    newSpans: row.newSpans.map((span) => ({ ...span })),
+  };
+}
+
 function cloneQueryRecord(value: YasGitQueryRecord): YasGitQueryRecord {
+  if (value.kind === "patch-file")
+    return {
+      ...value,
+      oldPath: clonePatchPath(value.oldPath),
+      newPath: clonePatchPath(value.newPath),
+    };
+  if (value.kind === "patch-gap") return { ...value };
+  if (value.kind === "patch-row") return clonePatchRow(value);
+  if (value.kind === "patch-row-fragment")
+    return { ...value, row: clonePatchRow(value.row) };
   const cursor = new YasCursor(encodeGitQueryRecord(value));
   const clone = decodeGitQueryRecord(cursor);
   cursor.end("cloned Git query record");

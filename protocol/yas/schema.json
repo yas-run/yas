@@ -6245,6 +6245,30 @@
           "layout": "old_line:u32,new_line:u32,old_text:bytes_u32,new_text:bytes_u32,old_span_count:u16,reserved:u16=0,repeated old_span:{start:u32,length:u32},new_span_count:u16,reserved:u16=0,repeated new_span:{start:u32,length:u32}; line numbers are one-based and zero means that side is absent; at least one side exists; spans are sorted, non-overlapping byte ranges bounded by their side's text and capped by MAX_PATCH_SPANS"
         },
         {
+          "name": "patch_row_fragment_record",
+          "layout": "offset:u64,more:u8,reserved:[u8;3]=0,row:PatchRowRecord; REQUIRED record carrying a nonempty slice of old_text followed by new_text at byte offset, starting at zero. All fragments repeat both line numbers. Spans are clipped and relative to each local text. Concatenate each side before decoding text. Each fragment ends its page. more=1 continues with PATCH_FRAGMENT at the next byte. more=0 ends a row and requires offset>0"
+        },
+        {
+          "name": "log_follow_cursor",
+          "layout": "kind:u8=CURSOR_LOG_FOLLOW,reserved:[u8;3]=0,count:u16,reserved:u16=0,repeated ObjectId,path:bytes_u32 containing non-root FS WirePath. LOG with LOG_FOLLOW and a path can continue after a rename using this frontier and historical path. Replay the cursor unchanged with the original query"
+        },
+        {
+          "name": "log_token_cursor",
+          "layout": "kind:u8=CURSOR_LOG_TOKEN,reserved:[u8;3]=0,token:u64 nonzero. LOG only. The opaque token retains the complete frontier and historical path for this open repository handle. Replay it with the same LOG body. The record limit and receive credit may change. Tokens can be reused until eviction or repository close. An expired token returns STALE"
+        },
+        {
+          "name": "log_token_option",
+          "layout": "LOG opts in to CURSOR_LOG_TOKEN and CURSOR_LOG_FOLLOW with LOG_TOKEN_EXTENSION in QUERY Extensions or WATCH_QUERY StateWatch Extensions. REQUIRED must be clear and the value must be empty. Replaying either cursor also implies support. Older servers may ignore the extension"
+        },
+        {
+          "name": "patch_fragment_option",
+          "layout": "Structured PATCH opts in to RESULT_PATCH_ROW_FRAGMENT and CURSOR_PATCH_FRAGMENT with PATCH_FRAGMENT_EXTENSION in QUERY Extensions or WATCH_QUERY StateWatch Extensions. REQUIRED must be clear and the value must be empty. Replaying CURSOR_PATCH_FRAGMENT also implies support. Older servers may ignore the extension"
+        },
+        {
+          "name": "patch_fragment_cursor",
+          "layout": "kind:u8=CURSOR_PATCH_FRAGMENT,reserved:[u8;3]=0,path:bytes_u32 containing non-root FS WirePath,position:u64,offset:u64,snapshot:u64; for structured PATCH only. Position counts complete rows and gaps in this file, offset is the nonzero number of text bytes consumed in the next row. Echo the opaque snapshot unchanged. If a mutable file must be reloaded and its contents changed, return CONFLICT instead of continuing the row"
+        },
+        {
           "name": "patch_gap_record",
           "layout": "old_line:u32,new_line:u32; hunk elision/cursor coordinates, one-based with at least one nonzero"
         },
@@ -6387,6 +6411,14 @@
           "value": 4
         },
         {
+          "name": "LOG_TOKEN_EXTENSION",
+          "value": 5
+        },
+        {
+          "name": "PATCH_FRAGMENT_EXTENSION",
+          "value": 6
+        },
+        {
           "name": "WATCH_STATUS_UNTRACKED",
           "value": 1
         },
@@ -6417,6 +6449,18 @@
         {
           "name": "CURSOR_POSITION",
           "value": 5
+        },
+        {
+          "name": "CURSOR_PATCH_FRAGMENT",
+          "value": 6
+        },
+        {
+          "name": "CURSOR_LOG_FOLLOW",
+          "value": 7
+        },
+        {
+          "name": "CURSOR_LOG_TOKEN",
+          "value": 8
         },
         {
           "name": "ENDPOINT_EMPTY",
@@ -6769,6 +6813,10 @@
         {
           "name": "RESULT_PATCH_BASE",
           "value": 15
+        },
+        {
+          "name": "RESULT_PATCH_ROW_FRAGMENT",
+          "value": 16
         },
         {
           "name": "COMMIT_LOSSY_ENCODING",

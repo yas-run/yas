@@ -25,6 +25,7 @@ import {
   YAS_STATUS_CANCELLED,
   YAS_STATUS_INVALID,
   YAS_STATUS_OK,
+  YAS_STATUS_RESOURCE_EXHAUSTED,
   YasCursor,
   YasProtocolError,
   YasResultError,
@@ -526,6 +527,16 @@ function requireTransferId(value: number): void {
     throw new YasProtocolError("Transfer ID is invalid");
 }
 
+// A caller can discard a successful query or read only its metadata. Drain
+// once so it cannot retain session credit. Start after synchronous dispatch
+// to avoid sending CREDIT for data coalesced with CLOSE. Keep failures for
+// later readers without reporting an unhandled rejection for discarded pages.
+export function drainQueryTransfer<T>(read: () => Promise<T>): Promise<T> {
+  const result = Promise.resolve().then(read);
+  void result.catch(() => {});
+  return result;
+}
+
 interface ReadWaiter {
   resolve: (value: Uint8Array | null) => void;
   reject: (error: unknown) => void;
@@ -536,10 +547,34 @@ interface WriteWaiter {
   reject: (error: unknown) => void;
 }
 
-interface OpenMessage {
-  sequence: bigint;
-  bytes: Uint8Array[];
-  length: number;
+// Small frames can split one query result into thousands of fragments.
+// Retain one growing buffer, allocating only as bytes arrive. A declared
+// length alone must never cause a large allocation.
+class TransferBuffer {
+  private bytes = new Uint8Array(0);
+  length = 0;
+
+  constructor(private readonly limit: number) {}
+
+  append(data: Uint8Array, last = false) {
+    const length = this.length + data.length;
+    if (length > this.bytes.length) {
+      const capacity = last
+        ? length
+        : Math.min(this.limit, Math.max(length, 2 * this.bytes.length));
+      const bytes = new Uint8Array(capacity);
+      bytes.set(this.bytes);
+      this.bytes = bytes;
+    }
+    this.bytes.set(data, this.length);
+    this.length = length;
+  }
+
+  finish(): Uint8Array {
+    return this.bytes.length === this.length
+      ? this.bytes
+      : this.bytes.slice(0, this.length);
+  }
 }
 
 interface YasTransferReceiveLease {
@@ -564,11 +599,12 @@ export class YasTransfer {
   private readWaiters: ReadWaiter[] = [];
   private writeWaiters: WriteWaiter[] = [];
   private outgoingCreditListeners = new Set<(available: bigint) => void>();
-  private openMessages = new Map<bigint, OpenMessage>();
+  private openMessages = new Map<bigint, TransferBuffer>();
   private completedMessages = new Map<bigint, Uint8Array>();
   private nextMessageStart = 0n;
   private nextMessageReceive = 0n;
   private nextMessageSend = 0n;
+  private outgoingMessageOpen = false;
   private messageSendChain: Promise<void> = Promise.resolve();
   private terminalObserved = false;
   private terminalListeners = new Set<() => void>();
@@ -583,6 +619,7 @@ export class YasTransfer {
     readonly descriptor: YasTransferDescriptor,
     private readonly receiveLease: YasTransferReceiveLease,
     private readonly localIsDescriptorSender = false,
+    private readonly maxBufferedItems = 1024,
   ) {
     this.incomingGranted = localIsDescriptorSender
       ? descriptor.receiverSendCredit
@@ -701,7 +738,7 @@ export class YasTransfer {
     let offset = 0;
     while (offset < data.length) {
       await this.waitForCredit();
-      this.throwIfReset();
+      this.assertWritable();
       const available = this.outgoingLimit - this.outgoingOffset;
       const length = Math.min(
         data.length - offset,
@@ -757,7 +794,7 @@ export class YasTransfer {
     let offset = 0;
     do {
       if (message.length !== 0) await this.waitForCredit();
-      this.throwIfReset();
+      this.assertWritable();
       const available = this.outgoingLimit - this.outgoingOffset;
       const length =
         message.length === 0
@@ -788,6 +825,7 @@ export class YasTransfer {
           .finish(),
         this.descriptor.sensitiveContent,
       );
+      this.outgoingMessageOpen = !last;
       this.outgoingOffset += BigInt(length);
       offset += length;
       if (last) break;
@@ -815,32 +853,37 @@ export class YasTransfer {
       expectedLength !== undefined &&
       expectedLength > BigInt(Number.MAX_SAFE_INTEGER)
     )
-      throw new YasProtocolError("Transfer item is too large for this client");
-    const chunks: Uint8Array[] = [];
-    let length = 0;
+      throw this.localReset(
+        YAS_STATUS_RESOURCE_EXHAUSTED,
+        "Transfer item is too large for this client",
+      );
+    const buffer = new TransferBuffer(
+      expectedLength === undefined
+        ? Number.MAX_SAFE_INTEGER
+        : Number(expectedLength),
+    );
     while (true) {
       const chunk = await this.read();
       if (chunk === null) break;
-      chunks.push(chunk);
-      length += chunk.length;
-      if (expectedLength !== undefined && BigInt(length) > expectedLength)
+      if (
+        expectedLength !== undefined &&
+        BigInt(buffer.length + chunk.length) > expectedLength
+      )
         throw this.localReset(
           YAS_STATUS_INVALID,
           "Transfer exceeded expected length",
         );
+      buffer.append(chunk);
     }
-    if (expectedLength !== undefined && BigInt(length) !== expectedLength)
+    if (
+      expectedLength !== undefined &&
+      BigInt(buffer.length) !== expectedLength
+    )
       throw this.localReset(
         YAS_STATUS_INVALID,
         "Transfer ended at the wrong length",
       );
-    const output = new Uint8Array(length);
-    let offset = 0;
-    for (const chunk of chunks) {
-      output.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return output;
+    return buffer.finish();
   }
 
   closeWrite(
@@ -848,6 +891,15 @@ export class YasTransfer {
     detail: Uint8Array = new Uint8Array(0),
   ): void {
     if (this.outgoingClosed) return;
+    // A receiver cannot accept CLOSE between START and END. Waiting for
+    // enough credit to finish the message could block shutdown indefinitely.
+    if (this.outgoingMessageOpen) {
+      this.reset(
+        status === YAS_STATUS_OK ? YAS_STATUS_CANCELLED : status,
+        detail,
+      );
+      return;
+    }
     this.outgoingClosed = true;
     this.observeTerminal();
     const closed = new YasProtocolError("Transfer send direction is closed");
@@ -870,7 +922,13 @@ export class YasTransfer {
     status: number = YAS_STATUS_CANCELLED,
     detail: Uint8Array = new Uint8Array(0),
   ): void {
-    if (this.resetError || this.resetObserved) return;
+    if (this.resetObserved) return;
+    // A failed CLOSE still lets readers consume earlier data. A reader
+    // abandoning that data must release the queue and its receive lease.
+    if (this.resetError && this.outgoingClosed) {
+      this.abort(this.resetError);
+      return;
+    }
     this.observeTerminal();
     this.observeReset();
     this.manager.send(
@@ -959,7 +1017,12 @@ export class YasTransfer {
           YAS_STATUS_INVALID,
           "too many open Transfer messages",
         );
-      message = { sequence, bytes: [], length: 0 };
+      message = new TransferBuffer(
+        Math.min(
+          Number(this.descriptor.maxItemBytes),
+          Number(this.receiveLease.bytes),
+        ),
+      );
       this.openMessages.set(sequence, message);
       this.nextMessageStart++;
     }
@@ -968,29 +1031,36 @@ export class YasTransfer {
         YAS_STATUS_INVALID,
         "non-contiguous MESSAGE_DATA fragment",
       );
-    if (BigInt(message.length + data.length) > this.descriptor.maxItemBytes)
+    const length = message.length + data.length;
+    if (BigInt(length) > this.descriptor.maxItemBytes)
       throw this.localReset(
         YAS_STATUS_INVALID,
         "Transfer message exceeds max_item_bytes",
       );
-    message.bytes.push(new Uint8Array(data));
-    message.length += data.length;
+    message.append(data, Boolean(flags & YAS_MESSAGE_END));
     this.incomingOffset += BigInt(data.length);
     if (flags & YAS_MESSAGE_END) {
-      const output = new Uint8Array(message.length);
-      let offset = 0;
-      for (const chunk of message.bytes) {
-        output.set(chunk, offset);
-        offset += chunk.length;
-      }
       this.openMessages.delete(sequence);
-      this.completedMessages.set(sequence, output);
+      // A single unfinished message can keep many later completions out
+      // of the read queue. They still occupy buffered item slots.
+      if (sequence !== this.nextMessageReceive) this.ensureBufferSpace();
+      this.completedMessages.set(sequence, message.finish());
       while (this.completedMessages.has(this.nextMessageReceive)) {
-        this.enqueue(this.completedMessages.get(this.nextMessageReceive)!);
+        const item = this.completedMessages.get(this.nextMessageReceive)!;
         this.completedMessages.delete(this.nextMessageReceive);
         this.nextMessageReceive++;
+        this.enqueue(item);
       }
     }
+    // Only reading a complete, in-order message returns credit. If the
+    // whole window is stuck in fragments or later messages, neither peer
+    // can make progress. Leave other transfers on this session running.
+    if (
+      this.incomingOffset === this.incomingGranted &&
+      this.openMessages.size !== 0 &&
+      this.queue.length === 0
+    )
+      this.reset(YAS_STATUS_RESOURCE_EXHAUSTED);
   }
 
   onCredit(cumulativeLimit: bigint): void {
@@ -1081,13 +1151,53 @@ export class YasTransfer {
       waiter.resolve(item);
       this.maybeFinish();
     } else {
-      if (this.queue.length >= 1024)
-        throw this.localReset(
-          YAS_STATUS_INVALID,
-          "too many buffered Transfer items",
-        );
+      // A stream read can contain thousands of short BYTE_DATA frames
+      // within the receive window. Only MESSAGE boundaries are significant.
+      if (
+        this.queue.length >= this.maxBufferedItems &&
+        this.descriptor.mode === YAS_TRANSFER_MODE_BYTE
+      )
+        this.compactByteQueue();
+      this.ensureBufferSpace();
       this.queue.push(item);
     }
+  }
+
+  private ensureBufferSpace(): void {
+    if (
+      this.queue.length + this.completedMessages.size >=
+      this.maxBufferedItems
+    )
+      throw this.localReset(
+        YAS_STATUS_INVALID,
+        "too many buffered Transfer items",
+      );
+  }
+
+  private compactByteQueue(): void {
+    let count = 0;
+    for (let start = 0; start < this.queue.length; ) {
+      let end = start + 1;
+      let length = this.queue[start]!.length;
+      while (
+        end < this.queue.length &&
+        length + this.queue[end]!.length <= YAS_MAX_BULK_CHUNK
+      )
+        length += this.queue[end++]!.length;
+      if (end === start + 1) {
+        this.queue[count++] = this.queue[start++]!;
+        continue;
+      }
+      const merged = new Uint8Array(length);
+      let offset = 0;
+      while (start < end) {
+        const chunk = this.queue[start++]!;
+        merged.set(chunk, offset);
+        offset += chunk.length;
+      }
+      this.queue[count++] = merged;
+    }
+    this.queue.length = count;
   }
 
   private flushReaders(): void {
@@ -1115,15 +1225,19 @@ export class YasTransfer {
   }
 
   private waitForCredit(): Promise<void> {
-    this.throwIfReset();
+    this.assertWritable();
     if (this.outgoingOffset < this.outgoingLimit) return Promise.resolve();
     return new Promise((resolve, reject) =>
       this.writeWaiters.push({ resolve, reject }),
     );
   }
 
-  private throwIfReset(): void {
+  // A grant can wake a writer just before closeWrite() runs. Check both
+  // before waiting and when the writer resumes, even for immediate credit.
+  private assertWritable(): void {
     if (this.resetError) throw this.resetError;
+    if (this.outgoingClosed)
+      throw new YasProtocolError("Transfer send direction is closed");
   }
 
   private localReset(status: number, message: string): Error {
@@ -1212,6 +1326,7 @@ export class YasTransferManager {
   acceptServerDescriptor(
     descriptor: YasTransferDescriptor,
     lease: YasReceiveBudgetLease,
+    maxBufferedItems?: number,
   ): YasTransfer {
     if ((descriptor.transferId & 1) !== 0)
       throw new YasProtocolError("server allocated an odd Transfer ID");
@@ -1231,7 +1346,13 @@ export class YasTransferManager {
       lease.release();
       throw new YasProtocolError("Transfer ID was reused");
     }
-    const transfer = new YasTransfer(this, descriptor, lease);
+    const transfer = new YasTransfer(
+      this,
+      descriptor,
+      lease,
+      false,
+      maxBufferedItems,
+    );
     this.transfers.set(descriptor.transferId, transfer);
     transfer.activateReceiveCredit();
     return transfer;
@@ -1453,15 +1574,17 @@ export class YasTransferManager {
     if (!transfer) {
       // A late frame for a completed ID is resource-local. Tell the peer to
       // stop without turning one stale stream into a session failure.
+      // The descriptor is gone and even a sensitive stream can send plain
+      // CREDIT. Mark RESET sensitive in case the peer still has the stream.
       if (kind !== YAS_TRANSFER_RESET) {
         this.send(
           YAS_TRANSFER_RESET,
-          new YasWriter()
-            .u32(transferId)
-            .u16(YAS_STATUS_INVALID)
-            .u16(0)
-            .u32(0)
-            .finish(),
+          encodeTransferReset({
+            transferId,
+            status: YAS_STATUS_INVALID,
+            detail: new Uint8Array(),
+          }),
+          true,
         );
       }
       return;

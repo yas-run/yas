@@ -1,6 +1,7 @@
-//! Session-level PUBLISH replay and admission contracts. Native syscall failures live in
-//! yas_fs_publish_tests.rs; these tests exercise the real async Session::publish adapter.
+//! Session-level FS replay and admission contracts. Native publication
+//! syscall failures live in yas_fs_publish_tests.rs.
 use super::*;
+use yas_wire::Decode;
 
 fn runtime() -> Runtime {
     let app = crate::tests::process_transport::test_state(crate::process::Server::new(false, true));
@@ -10,6 +11,13 @@ fn runtime() -> Runtime {
     inner.enabled = true;
     inner.writes_enabled = true;
     runtime
+}
+
+impl Session {
+    async fn open(&self, request: &wire::Open) -> Result<wire::OpenResult, Error> {
+        let body = self.publish_open(self.prepare_open(request, None).await?, usize::MAX)?;
+        Ok(wire::OpenResult::decode(&body).unwrap())
+    }
 }
 
 struct Fixture {
@@ -72,6 +80,171 @@ fn path(component: &[u8]) -> wire::Path {
     }
 }
 
+#[tokio::test]
+async fn cancelled_or_oversized_reopen_leaves_the_current_root_unchanged() {
+    let fixture = Fixture::new(runtime(), 0, true).await;
+    let session = &fixture.session;
+    let pending = session
+        .prepare_open(
+            &wire::Open {
+                source: wire::RootSource::PlatformPath(os_path_bytes(fixture.directory.path())),
+                flags: schema::fs::OPEN_READ_ONLY as u16,
+                extensions: Extensions::default(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.root.handle, fixture.request.root_handle);
+    // A read-only reopen can also fail to fit its canonical path.
+    assert_eq!(
+        session.publish_open(pending.clone(), 1),
+        Err(Error::ResourceExhausted)
+    );
+    // CANCEL wins the race with completion of this read-only OPEN.
+    drop(pending);
+    assert!(
+        !session
+            .opened(fixture.request.root_handle)
+            .unwrap()
+            .read_only
+    );
+}
+
+#[tokio::test]
+async fn captured_roots_still_resolve_after_a_pipelined_close() {
+    let fixture = Fixture::new(runtime(), 0, true).await;
+    let session = &fixture.session;
+    let root_handle = fixture.request.root_handle;
+    let path = wire::Path {
+        components: Vec::new(),
+    };
+    let captured = session.roots();
+    session.close(root_handle).unwrap();
+    assert!(captured.resolved_path(root_handle, &path).await.is_ok());
+    assert!(
+        session
+            .roots()
+            .resolved_path(root_handle, &path)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn cleanup_runs_when_the_runtime_drops_the_queued_job() {
+    let (started, ready) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let done = Arc::new(AtomicBool::new(false));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        ready.recv().unwrap();
+        let done = Arc::clone(&done);
+        cleanup_files(move || done.store(true, Ordering::Release));
+    });
+    assert!(!done.load(Ordering::Acquire));
+    runtime.shutdown_background();
+    release.send(()).unwrap();
+    for _ in 0..200 {
+        if done.load(Ordering::Acquire) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the queued cleanup never ran");
+}
+
+#[tokio::test]
+async fn late_watches_and_stages_cannot_attach_to_a_reopened_root() {
+    let fixture = Fixture::new(runtime(), 0, true).await;
+    let session = &fixture.session;
+    let root_handle = fixture.request.root_handle;
+    let request = wire::Watch {
+        root_handle,
+        flags: 0,
+        settle_ms: 0,
+        inline_max: 0,
+        ignore_patterns: String::new(),
+        state: yas_wire::state::Watch {
+            initial_credit: 1024 * 1024,
+            resume: None,
+            extensions: Extensions::default(),
+        },
+    };
+    let watch = session
+        .watch(session.opened(root_handle).unwrap(), &request)
+        .await
+        .unwrap();
+    // These workers are dispatched before CLOSE but first polled after
+    // the same numeric handle has been assigned to a fresh OPEN.
+    let pending_watch = session.watch(session.opened(root_handle).unwrap(), &request);
+    let stage_request = wire::StageWrite {
+        root_handle,
+        path: path(b"destination"),
+        precondition: wire::Precondition::Absent,
+        flags: 0,
+        mode: 0o600,
+        byte_len: 1,
+        content_hash: *blake3::hash(b"x").as_bytes(),
+        initial_receive_credit: 1,
+        extensions: Extensions::default(),
+    };
+    let pending_stage =
+        session.prepare_stage(session.opened(root_handle).unwrap(), stage_request.clone());
+    let reopen = session
+        .prepare_open(
+            &wire::Open {
+                source: wire::RootSource::PlatformPath(os_path_bytes(fixture.directory.path())),
+                flags: 0,
+                extensions: Extensions::default(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    session.close(root_handle).unwrap();
+    assert_eq!(session.publish_watch(&watch), Err(Error::NotFound));
+    assert_eq!(
+        wire::OpenResult::decode(&session.publish_open(reopen, usize::MAX).unwrap())
+            .unwrap()
+            .root_handle,
+        root_handle
+    );
+    assert_eq!(session.publish_watch(&watch), Err(Error::NotFound));
+    let late_watch = pending_watch.await.unwrap();
+    assert_eq!(session.publish_watch(&late_watch), Err(Error::NotFound));
+    assert_eq!(
+        session.publish_stage(pending_stage.await.unwrap()),
+        Err(Error::NotFound)
+    );
+
+    // A reopen without CLOSE preserves the lifetime, but a pending stage
+    // must still observe newly read-only flags at publication.
+    let prepared = session
+        .prepare_stage(session.opened(root_handle).unwrap(), stage_request)
+        .await
+        .unwrap();
+    let read_only = session
+        .open(&wire::Open {
+            source: wire::RootSource::PlatformPath(os_path_bytes(fixture.directory.path())),
+            flags: schema::fs::OPEN_READ_ONLY as u16,
+            extensions: Extensions::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(read_only.root_handle, root_handle);
+    assert_eq!(session.publish_stage(prepared), Err(Error::Permission));
+    assert!(session.inner.watches.lock().unwrap().is_empty());
+    assert!(session.inner.stages.lock().unwrap().is_empty());
+}
+
 #[test]
 fn publish_capability_matches_native_directory_durability_support() {
     let runtime = runtime();
@@ -124,6 +297,90 @@ async fn publish_read_only_open_and_server_write_policy_both_deny_without_replay
         assert_eq!(error.kind(), &Error::Permission);
         fixture.assert_not_published();
     }
+}
+
+fn absent_write(root_handle: u64, operation_id: [u8; 16]) -> wire::Apply {
+    wire::Apply {
+        root_handle,
+        operation_id,
+        flags: 0,
+        items: vec![wire::ApplyItem::WriteInline {
+            path: path(b"inline"),
+            precondition: wire::Precondition::Absent,
+            mode: 0o600,
+            content: b"first".to_vec(),
+            create_parents: false,
+            in_place: false,
+        }],
+        extensions: Extensions::default(),
+    }
+}
+
+#[tokio::test]
+async fn concurrent_apply_replays_the_same_absent_write() {
+    let fixture = Fixture::new(runtime(), 0, true).await;
+    let request = absent_write(fixture.request.root_handle, [19; 16]);
+    let apply = || fixture.session.apply(&request, 4096);
+    let (a, b, c) = tokio::join!(apply(), apply(), apply());
+    let replay = apply().await.unwrap();
+    assert_eq!(fs::read(fixture.file("inline")).unwrap(), b"first");
+    for result in [a, b, c] {
+        assert_eq!(result.unwrap(), replay);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_commit_replays_after_waiting_for_the_same_seal() {
+    let fixture = Fixture::new(runtime(), 0, true).await;
+    let session = &fixture.session;
+    let root_handle = fixture.request.root_handle;
+    let prepared = session
+        .prepare_stage(
+            session.opened(root_handle).unwrap(),
+            wire::StageWrite {
+                root_handle,
+                path: path(b"new"),
+                precondition: wire::Precondition::Absent,
+                flags: 0,
+                mode: 0o600,
+                byte_len: 1,
+                content_hash: *blake3::hash(b"x").as_bytes(),
+                initial_receive_credit: 1,
+                extensions: Extensions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    let staging_handle = session.publish_stage(prepared).unwrap().staging_handle;
+    let batch = session
+        .queue_stage(staging_handle, b"x".to_vec(), true)
+        .unwrap()
+        .unwrap();
+    let request = wire::Commit {
+        staging_handle,
+        operation_id: [19; 16],
+        flags: 0,
+        extensions: Extensions::default(),
+    };
+    let conflicting = absent_write(root_handle, request.operation_id);
+    let (a, b, reused, sealed) = tokio::join!(
+        biased;
+        session.commit(&request),
+        session.commit(&request),
+        session.apply(&conflicting, 4096),
+        async {
+            // A different operation ID must make progress before the seal.
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                session.apply(&absent_write(root_handle, [20; 16]), 4096),
+            ).await.unwrap().unwrap();
+            session.write_batch(staging_handle, batch).await
+        },
+    );
+    sealed.unwrap();
+    assert!(matches!(reused, Err(Error::Invalid(_))));
+    assert_eq!(a.unwrap(), b.unwrap());
+    assert_eq!(fs::read(fixture.file("new")).unwrap(), b"x");
 }
 
 #[cfg(unix)]

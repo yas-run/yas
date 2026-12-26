@@ -520,7 +520,7 @@ export class YasStateSubscription {
     unwatchKind: number,
     stateKind: number,
     stateAckKind: number,
-    options: YasWatchOptions,
+    options: YasWatchOptions & { startupSignal?: AbortSignal },
     onBatch: (batch: YasStateBatch) => void,
     eventSchema: YasStateEventSchema = {},
     buildPayload: YasWatchPayloadBuilder = (payload) => payload,
@@ -560,6 +560,8 @@ export class YasStateSubscription {
           );
           return subscription;
         },
+        undefined,
+        options.startupSignal,
       );
     } catch (error) {
       lease.release();

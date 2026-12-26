@@ -157,7 +157,7 @@ request!(GitLogRequest { nonce: u16, repo_id: u16, flags: u8, limit: u16, path: 
 request!(GitTreeRequest { nonce: u16, repo_id: u16, flags: u8, oid: GitOid, path: &'a str, after: &'a str });
 request!(GitBlobRequest { nonce: u16, repo_id: u16, flags: u8, oid: GitOid, path: &'a str, offset: u64, max_len: u32 });
 request!(GitDiffRequest { nonce: u16, repo_id: u16, flags: u8, rename: u8, old: GitEndpoint, new: GitEndpoint, path: &'a str, after: &'a str });
-request!(GitPatchRequest { nonce: u16, repo_id: u16, flags: u16, context: u8, rename: u8, old: GitEndpoint, new: GitEndpoint, path: &'a str, max_len: u32, after: &'a str, after_pos: u64 });
+request!(GitPatchRequest { nonce: u16, repo_id: u16, flags: u16, context: u8, rename: u8, old: GitEndpoint, new: GitEndpoint, path: &'a str, max_len: u32, after: &'a str, after_pos: u64, after_offset: u64, after_snapshot: u64 });
 request!(GitIndexRequest { nonce: u16, repo_id: u16, flags: u8, path: &'a str, after: &'a str });
 request!(GitBlameRequest { nonce: u16, repo_id: u16, flags: u8, oid: GitOid, start_line: u32, line_count: u32, path: &'a str });
 request!(GitReflogRequest { nonce: u16, repo_id: u16, flags: u8, limit: u16, ref_name: &'a str, after_pos: u64 });
@@ -195,6 +195,7 @@ pub enum GitStateRecord<'a> {
         unstaged: u8,
         flags: u8,
         oid: GitOid,
+        identity: &'a crate::diffs::StatusIdentity,
         old_path: &'a str,
         path: &'a str,
     },
@@ -248,6 +249,7 @@ pub enum OwnedGitStateRecord {
         unstaged: u8,
         flags: u8,
         oid: GitOid,
+        identity: crate::diffs::StatusIdentity,
         old_path: String,
         path: String,
     },
@@ -277,30 +279,6 @@ pub enum OwnedGitStateRecord {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GitCommitRecord<'a> {
-    Commit {
-        flags: u8,
-        oid: GitOid,
-        tree: GitOid,
-        parents: Vec<GitOid>,
-        author_time: i64,
-        author_tz: i16,
-        committer_time: i64,
-        committer_tz: i16,
-        author_name: &'a str,
-        author_email: &'a str,
-        committer_name: &'a str,
-        committer_email: &'a str,
-        message: &'a str,
-    },
-    PathAt {
-        otype: u8,
-        mode: u32,
-        oid: GitOid,
-        path: &'a str,
-    },
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnedGitCommitRecord {
     Commit {
@@ -402,16 +380,17 @@ pub enum GitPatchRecord<'a> {
         st: u8,
         similarity: u8,
         flags: u8,
-        old_path: &'a str,
-        new_path: &'a str,
+        old_path: &'a [u8],
+        new_path: &'a [u8],
     },
     Row {
+        fragment: Option<(u64, bool)>,
         old_line: u32,
         new_line: u32,
         old_text: &'a [u8],
         new_text: &'a [u8],
-        old_spans: Vec<(u32, u32)>,
-        new_spans: Vec<(u32, u32)>,
+        old_spans: &'a [(u32, u32)],
+        new_spans: &'a [(u32, u32)],
     },
     Gap {
         old_line: u32,
@@ -419,10 +398,13 @@ pub enum GitPatchRecord<'a> {
     },
     Base {
         oid: GitOid,
+        oid_len: usize,
     },
     Cursor {
         after: &'a str,
         pos: u64,
+        offset: u64,
+        snapshot: u64,
     },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,6 +417,7 @@ pub enum OwnedGitPatchRecord {
         new_path: String,
     },
     Row {
+        fragment: Option<(u64, bool)>,
         old_line: u32,
         new_line: u32,
         old_text: Vec<u8>,
@@ -452,6 +435,8 @@ pub enum OwnedGitPatchRecord {
     Cursor {
         after: String,
         pos: u64,
+        offset: u64,
+        snapshot: u64,
     },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -631,7 +616,9 @@ pub struct Response<T> {
 pub struct CommitsResponse {
     pub status: u8,
     pub flags: u8,
+    pub compact_cursor: bool,
     pub frontier: Vec<GitOid>,
+    pub follow_path: Option<String>,
     pub records: Vec<OwnedGitCommitRecord>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -670,57 +657,15 @@ push_owned!(push_git_state_record, GitStateRecord, OwnedGitStateRecord, {
     Head { flags, oid, name } => { flags: *flags, oid: *oid, name: (*name).to_owned() },
     Ref { flags, oid, peeled, name, target } => { flags: *flags, oid: *oid, peeled: *peeled, name: (*name).to_owned(), target: (*target).to_owned() },
     Op { op, oid, detail } => { op: *op, oid: *oid, detail: (*detail).to_owned() },
-    Status { staged, unstaged, flags, oid, old_path, path } => { staged: *staged, unstaged: *unstaged, flags: *flags, oid: *oid, old_path: (*old_path).to_owned(), path: (*path).to_owned() },
+    Status { staged, unstaged, flags, oid, identity, old_path, path } => {
+        staged: *staged, unstaged: *unstaged, flags: *flags, oid: *oid,
+        identity: (*identity).clone(), old_path: (*old_path).to_owned(), path: (*path).to_owned()
+    },
     Upstream { flags, ahead, behind, name, upstream } => { flags: *flags, ahead: *ahead, behind: *behind, name: (*name).to_owned(), upstream: (*upstream).to_owned() },
     Stash { index, oid, time, tz, msg } => { index: *index, oid: *oid, time: *time, tz: *tz, msg: (*msg).to_owned() },
     Remote { flags, name, fetch_url, push_url } => { flags: *flags, name: (*name).to_owned(), fetch_url: (*fetch_url).to_owned(), push_url: (*push_url).to_owned() },
     WorktreeGen { count, digest } => { count: *count, digest: *digest }
 });
-
-pub fn push_git_commit_record(out: &mut Vec<OwnedGitCommitRecord>, value: &GitCommitRecord<'_>) {
-    out.push(match value {
-        GitCommitRecord::Commit {
-            flags,
-            oid,
-            tree,
-            parents,
-            author_time,
-            author_tz,
-            committer_time,
-            committer_tz,
-            author_name,
-            author_email,
-            committer_name,
-            committer_email,
-            message,
-        } => OwnedGitCommitRecord::Commit {
-            flags: *flags,
-            oid: *oid,
-            tree: *tree,
-            parents: parents.clone(),
-            author_time: *author_time,
-            author_tz: *author_tz,
-            committer_time: *committer_time,
-            committer_tz: *committer_tz,
-            author_name: (*author_name).to_owned(),
-            author_email: (*author_email).to_owned(),
-            committer_name: (*committer_name).to_owned(),
-            committer_email: (*committer_email).to_owned(),
-            message: (*message).to_owned(),
-        },
-        GitCommitRecord::PathAt {
-            otype,
-            mode,
-            oid,
-            path,
-        } => OwnedGitCommitRecord::PathAt {
-            otype: *otype,
-            mode: *mode,
-            oid: *oid,
-            path: (*path).to_owned(),
-        },
-    });
-}
 
 macro_rules! simple_push {
     ($fn:ident, $borrowed:ident, $owned:ident, $body:expr) => {
@@ -799,10 +744,11 @@ simple_push!(
             st: *st,
             similarity: *similarity,
             flags: *flags,
-            old_path: (*old_path).to_owned(),
-            new_path: (*new_path).to_owned()
+            old_path: crate::escape_bstr(old_path),
+            new_path: crate::escape_bstr(new_path)
         },
         GitPatchRecord::Row {
+            fragment,
             old_line,
             new_line,
             old_text,
@@ -810,21 +756,29 @@ simple_push!(
             old_spans,
             new_spans,
         } => OwnedGitPatchRecord::Row {
+            fragment: *fragment,
             old_line: *old_line,
             new_line: *new_line,
             old_text: (*old_text).to_vec(),
             new_text: (*new_text).to_vec(),
-            old_spans: old_spans.clone(),
-            new_spans: new_spans.clone()
+            old_spans: old_spans.to_vec(),
+            new_spans: new_spans.to_vec()
         },
         GitPatchRecord::Gap { old_line, new_line } => OwnedGitPatchRecord::Gap {
             old_line: *old_line,
             new_line: *new_line
         },
-        GitPatchRecord::Base { oid } => OwnedGitPatchRecord::Base { oid: *oid },
-        GitPatchRecord::Cursor { after, pos } => OwnedGitPatchRecord::Cursor {
+        GitPatchRecord::Base { oid, .. } => OwnedGitPatchRecord::Base { oid: *oid },
+        GitPatchRecord::Cursor {
+            after,
+            pos,
+            offset,
+            snapshot,
+        } => OwnedGitPatchRecord::Cursor {
             after: (*after).to_owned(),
-            pos: *pos
+            pos: *pos,
+            offset: *offset,
+            snapshot: *snapshot
         },
     }
 );
@@ -975,20 +929,6 @@ simple_push!(
     }
 );
 
-pub fn commits_response(
-    _nonce: u16,
-    status: u8,
-    flags: u8,
-    frontier: &[GitOid],
-    records: &[OwnedGitCommitRecord],
-) -> CommitsResponse {
-    CommitsResponse {
-        status,
-        flags,
-        frontier: frontier.to_vec(),
-        records: records.to_vec(),
-    }
-}
 pub fn tree_response(
     _nonce: u16,
     status: u8,
@@ -1020,23 +960,23 @@ pub fn diff_response(
         value: records.to_vec(),
     }
 }
-pub fn patch_text_response(_nonce: u16, status: u8, flags: u8, data: &[u8]) -> PatchResponse {
+pub fn patch_text_response(_nonce: u16, status: u8, flags: u8, data: Vec<u8>) -> PatchResponse {
     PatchResponse {
         status,
         flags,
-        payload: PatchPayload::Text(data.to_vec()),
+        payload: PatchPayload::Text(data),
     }
 }
 pub fn patch_records_response(
     _nonce: u16,
     status: u8,
     flags: u8,
-    records: &[OwnedGitPatchRecord],
+    records: Vec<OwnedGitPatchRecord>,
 ) -> PatchResponse {
     PatchResponse {
         status,
         flags,
-        payload: PatchPayload::Structured(records.to_vec()),
+        payload: PatchPayload::Structured(records),
     }
 }
 pub fn index_response(
@@ -1131,48 +1071,45 @@ pub fn worktrees_response(
     }
 }
 
-pub fn patch_records_size(records: &[OwnedGitPatchRecord]) -> usize {
-    records
-        .iter()
-        .map(|record| match record {
-            OwnedGitPatchRecord::File {
-                old_path, new_path, ..
-            } => 16 + old_path.len() + new_path.len(),
-            OwnedGitPatchRecord::Row {
-                old_text,
-                new_text,
-                old_spans,
-                new_spans,
-                ..
-            } => 24 + old_text.len() + new_text.len() + 8 * (old_spans.len() + new_spans.len()),
-            OwnedGitPatchRecord::Gap { .. } => 12,
-            OwnedGitPatchRecord::Base { .. } => 36,
-            OwnedGitPatchRecord::Cursor { after, .. } => 16 + after.len(),
-        })
-        .sum()
+// Git schema limits for one encoded row, including its typed envelope.
+pub const MAX_PATCH_SPANS: usize = 4096;
+pub const PATCH_FRAGMENT_BYTES: usize = 8 + 24 + 12;
+
+pub fn patch_path_size(path: &[u8]) -> usize {
+    if path.is_empty() {
+        return 0;
+    }
+    // Component count and length-prefixed components.
+    2 + path
+        .split(|&byte| byte == b'/')
+        .map(|part| 2 + part.len())
+        .sum::<usize>()
 }
 
-pub fn commit_records_size(records: &[OwnedGitCommitRecord]) -> usize {
-    records
-        .iter()
-        .map(|record| match record {
-            OwnedGitCommitRecord::Commit {
-                parents,
-                author_name,
-                author_email,
-                committer_name,
-                committer_email,
-                message,
-                ..
-            } => {
-                96 + 32 * parents.len()
-                    + author_name.len()
-                    + author_email.len()
-                    + committer_name.len()
-                    + committer_email.len()
-                    + message.len()
-            }
-            OwnedGitCommitRecord::PathAt { path, .. } => 44 + path.len(),
-        })
-        .sum()
+/// Encoded size of one typed patch record, including its 8-byte envelope.
+pub fn patch_record_size(record: &GitPatchRecord<'_>) -> usize {
+    8 + match record {
+        GitPatchRecord::File {
+            old_path, new_path, ..
+        } => 12 + patch_path_size(old_path) + patch_path_size(new_path),
+        GitPatchRecord::Row {
+            fragment,
+            old_text,
+            new_text,
+            old_spans,
+            new_spans,
+            ..
+        } => {
+            let header = if fragment.is_some() {
+                PATCH_FRAGMENT_BYTES - 8
+            } else {
+                24
+            };
+            header + old_text.len() + new_text.len() + 8 * (old_spans.len() + new_spans.len())
+        }
+        GitPatchRecord::Gap { .. } => 8,
+        GitPatchRecord::Base { oid_len, .. } => 4 + oid_len,
+        // The cursor is page metadata, outside the record stream.
+        GitPatchRecord::Cursor { .. } => return 0,
+    }
 }

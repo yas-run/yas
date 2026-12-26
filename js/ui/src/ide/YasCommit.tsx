@@ -19,7 +19,6 @@ import type {
   YasWorkspace,
   ConnectionId,
   YasNativeGitRepoHandle,
-  GitPatchRecord,
   TerminalPalette,
 } from "@yas-run/core";
 import {
@@ -30,6 +29,7 @@ import {
   GIT_ENDPOINT_EMPTY,
   GIT_LOG_FULL_MESSAGE,
   GIT_OID_NONE,
+  YAS_GIT_REPOSITORY_SHALLOW,
 } from "@yas-run/core";
 import { commitAssignment, editorAssignment } from "@yas-run/core/layout";
 import { createYasWorkspaceState } from "@yas-run/solid";
@@ -53,7 +53,14 @@ import {
 import { langForFile } from "./languages";
 import { CommitMarkdown } from "./CommitMarkdown";
 import { buildDiffHighlighter, lineColors } from "./diff-highlight";
-import { renderHunkText } from "./diff-render";
+import {
+  fileOnlyLabel,
+  renderHunkText,
+  unifiedFor,
+  patchLineReveal,
+  type PatchLine,
+} from "./diff-render";
+import { patchGutter, PatchWindow } from "./PatchWindow";
 import { lineWrap } from "./editorPrefs";
 import { setReveal } from "./reveal";
 import {
@@ -63,8 +70,6 @@ import {
   type CommitController,
 } from "./activeEditor";
 import { t, tp } from "../i18n";
-
-const dec = new TextDecoder();
 
 export function YasCommit(props: {
   workspace: YasWorkspace;
@@ -165,20 +170,33 @@ export function YasCommit(props: {
   const [files, setFiles] = createSignal<FileDiff[] | null>(null);
   const [error, setError] = createSignal<string | null>(null);
 
-  // A file's rows beyond this start collapsed and render only on demand, so
-  // one huge generated file doesn't stall the whole commit view.
-  const COLLAPSE_ROWS = 400;
-  const [expandedFiles, setExpandedFiles] = createSignal<Set<number>>(
-    new Set(),
-  );
-  const toggleFile = (idx: number) =>
-    setExpandedFiles((cur) => {
-      const next = new Set(cur);
-      if (next.has(idx)) next.delete(idx);
-      else next.add(idx);
+  const [collapsedFiles, setCollapsedFiles] = createSignal(new Set<FileDiff>());
+  const toggleFile = (file: FileDiff) =>
+    setCollapsedFiles((current) => {
+      const next = new Set(current);
+      if (!next.delete(file)) next.add(file);
       return next;
     });
 
+  // A mounted tile keeps its immutable patch across reconnects, including
+  // patches too large for the shared cache. Only mark completed loads so
+  // a replacement handle still retries an interrupted request.
+  let loadedKey: string | undefined;
+  let requestedKey: string | undefined;
+  const showCached = (key: string) => {
+    if (key === loadedKey) return true;
+    loadedKey = undefined;
+    setCollapsedFiles(new Set<FileDiff>());
+    const cached = getCachedCommit(key);
+    if (!cached) {
+      setFiles(null);
+      return false;
+    }
+    loadedKey = key;
+    setCommit(cached.commit);
+    setFiles(cached.files);
+    return true;
+  };
   createEffect(
     () =>
       [repo.handle(), props.oid, props.connectionId, props.repoPath] as const,
@@ -189,27 +207,35 @@ export function YasCommit(props: {
         setError(t("commit.invalidId"));
         return;
       }
-      // A commit's message and patch are immutable, so a tile that has already
-      // loaded them renders from the cache. This is what makes moving a commit
-      // to the dock and back free: the view is rebuilt, but nothing is asked of
-      // the server a second time.
+      setError(null);
+      // LOG treats shallow boundaries as roots. A fetch can move the
+      // boundary without changing the commit or the repository's shallow
+      // flag. Check the visible parent before reusing a shallow patch.
+      const shallow = !!(h.repoFlags & YAS_GIT_REPOSITORY_SHALLOW);
       const key = commitCacheKey(connectionId, repoPath, hex);
-      const cached = getCachedCommit(key);
-      if (cached) {
-        setCommit(cached.commit);
-        setFiles(cached.files);
-        setError(null);
-        return;
+      if (key !== requestedKey) {
+        requestedKey = key;
+        loadedKey = undefined;
+        setCommit(null);
+        setFiles(null);
       }
-      setFiles(null); // a re-acquired handle refetches; show loading again
-      setExpandedFiles(new Set<number>());
-      h.log({ tips: [oid], limit: 1, flags: GIT_LOG_FULL_MESSAGE })
+      if (!shallow && showCached(key)) return;
+      const load = new AbortController();
+      const { signal } = load;
+      h.log({ tips: [oid], limit: 1, flags: GIT_LOG_FULL_MESSAGE }, { signal })
         .then(async (page) => {
+          if (signal.aborted) return;
           const rec = page.records.find((r) => r.kind === "commit");
           if (!rec || rec.kind !== "commit") {
             setError(t("commit.notFound"));
             return;
           }
+          const parent = rec.parents[0];
+          const patchKey =
+            shallow && !parent
+              ? commitCacheKey(connectionId, repoPath, hex, true)
+              : key;
+          if (shallow && showCached(patchKey)) return;
           const info: CommitInfo = {
             short: hex.slice(0, 10),
             message: rec.message,
@@ -222,30 +248,43 @@ export function YasCommit(props: {
             parents: rec.parents.map((p) => gitOidHex(p, h.oidFormat)),
           };
           setCommit(info);
-          const parent = rec.parents[0];
           const oldEp = parent
             ? { kind: GIT_ENDPOINT_COMMIT, oid: parent }
             : { kind: GIT_ENDPOINT_EMPTY, oid: GIT_OID_NONE };
-          const res = await h.patch(oldEp, { kind: GIT_ENDPOINT_COMMIT, oid });
+          const res = await h.patch(
+            oldEp,
+            { kind: GIT_ENDPOINT_COMMIT, oid },
+            {
+              signal,
+            },
+          );
+          if (signal.aborted) return;
           const out: FileDiff[] = [];
           let cur: FileDiff | null = null;
           for (const r of res.records) {
             if (r.kind === "file") {
-              cur = { newPath: r.newPath, oldPath: r.oldPath, rows: [] };
+              cur = {
+                flags: r.flags,
+                newPath: r.newPath,
+                oldPath: r.oldPath,
+                rows: [],
+              };
               out.push(cur);
-            } else if (r.kind !== "base" && cur) {
+            } else if ((r.kind === "row" || r.kind === "gap") && cur) {
               cur.rows.push(r);
             }
           }
+          loadedKey = patchKey;
           setFiles(out);
-          putCachedCommit(key, { commit: info, files: out });
+          putCachedCommit(patchKey, { commit: info, files: out });
         })
         .catch((e: unknown) => {
           // A reset mid-request re-acquires the repo and refetches; showing
           // the transport's own message would just flash a dead end.
-          if (isTransientConnError(e)) return;
+          if (signal.aborted || isTransientConnError(e)) return;
           setError(e instanceof Error ? e.message : String(e));
         });
+      return () => load.abort();
     },
   );
 
@@ -273,15 +312,11 @@ export function YasCommit(props: {
   // over the tail of a descender, so the bottom of a `g` went missing.
   const cell = createMemo(() => measureCell(props.fontFamily, props.fontSize));
   const rowH = () => `${cell().h}px`;
-  const numCol: JSX.CSSProperties = {
+  const numCol = createMemo<JSX.CSSProperties>(() => ({
     width: "40px",
-    "flex-shrink": 0,
-    "text-align": "right",
-    padding: "0 6px",
+    ...patchGutter,
     color: props.theme.dimFg,
-    "font-variant-numeric": "tabular-nums",
-    "user-select": "none",
-  };
+  }));
   // Follows the editor's shared soft-wrap preference (./editorPrefs), so
   // one toggle covers every code pane. Wrapped rows grow past one line —
   // hence min-height rather than height on the rows, and `break-word` so
@@ -290,9 +325,10 @@ export function YasCommit(props: {
     flex: 1,
     "min-width": 0,
     padding: "0 6px",
-    "white-space": lineWrap() ? "pre-wrap" : "pre",
+    "white-space": lineWrap() ? "break-spaces" : "pre",
     "overflow-wrap": lineWrap() ? "break-word" : "normal",
-    overflow: lineWrap() ? "visible" : "hidden",
+    "overflow-x": lineWrap() ? "visible" : "auto",
+    "overflow-y": lineWrap() ? "visible" : "hidden",
   });
 
   /** Replace this tile with another commit's view (a parent, usually). */
@@ -304,15 +340,9 @@ export function YasCommit(props: {
 
   // Open a changed file in the live editor, relocating to the clicked line's
   // current position (matched by text; falls back to the line number).
-  function openAt(file: FileDiff, r: GitPatchRecord) {
-    if (r.kind !== "row") return;
-    const abs = `${props.repoPath}/${file.newPath}`;
-    const line = r.newLine || r.oldLine;
-    const bytes = r.newLine ? r.newText : r.oldText;
-    setReveal(props.connectionId, abs, {
-      text: dec.decode(bytes).replace(/[\r\n]+$/, ""),
-      line: line || 1,
-    });
+  function openAt(file: FileDiff, row: PatchLine, side: "old" | "new") {
+    const abs = `${props.repoPath}/${file.newPath || file.oldPath}`;
+    setReveal(props.connectionId, abs, patchLineReveal(row, side));
     props.onOpenTile(editorAssignment(props.connectionId, abs));
   }
 
@@ -523,20 +553,18 @@ export function YasCommit(props: {
           </Show>
 
           {/* Patch */}
-          <For each={files() ?? []}>
-            {(file, fileIdx) => {
-              const collapsible = file.rows.length > COLLAPSE_ROWS;
-              const collapsed = () =>
-                collapsible && !expandedFiles().has(fileIdx());
-              return (
-                <>
+          <Show when={files()}>
+            <PatchWindow
+              files={files()!}
+              cell={cell()}
+              split={viewMode() === "split"}
+              collapsed={collapsedFiles()}
+              header={(file) => {
+                const collapsible = file.rows.length > 0;
+                return (
                   <div
-                    onClick={
-                      collapsible ? () => toggleFile(fileIdx()) : undefined
-                    }
+                    onClick={collapsible ? () => toggleFile(file) : undefined}
                     style={{
-                      position: "sticky",
-                      top: 0,
                       padding: `${props.scale.controlY}px ${props.scale.panelPadding}px`,
                       background: props.theme.panelBg,
                       "border-top": `1px solid ${props.theme.subtleBorder}`,
@@ -549,7 +577,7 @@ export function YasCommit(props: {
                       cursor: collapsible ? "pointer" : undefined,
                       "user-select": collapsible ? "none" : undefined,
                     }}
-                    title={file.newPath}
+                    title={file.newPath || file.oldPath}
                   >
                     <Show when={collapsible}>
                       <span
@@ -558,143 +586,63 @@ export function YasCommit(props: {
                           "margin-right": `${props.scale.tightGap}px`,
                         }}
                       >
-                        {collapsed() ? "▸" : "▾"}
+                        {collapsedFiles().has(file) ? "▸" : "▾"}
                       </span>
                     </Show>
-                    {file.oldPath && file.oldPath !== file.newPath
+                    {file.oldPath &&
+                    file.newPath &&
+                    file.oldPath !== file.newPath
                       ? `${file.oldPath} → ${file.newPath}`
-                      : file.newPath}
-                    <Show when={collapsed()}>
-                      <span
-                        style={{
-                          color: props.theme.dimFg,
-                          "font-weight": 400,
-                          "font-size": `${props.scale.xs}px`,
-                          "margin-left": `${props.scale.tightGap}px`,
-                        }}
-                      >
-                        {file.rows.length} rows
-                      </span>
-                    </Show>
+                      : file.newPath || file.oldPath}
+                    <span
+                      style={{
+                        color: props.theme.dimFg,
+                        "font-weight": 400,
+                        "font-size": `${props.scale.xs}px`,
+                        "margin-left": `${props.scale.tightGap}px`,
+                      }}
+                    >
+                      {collapsible
+                        ? `${file.rows.length} rows`
+                        : fileOnlyLabel(file.flags)}
+                    </span>
                   </div>
-                  <For each={collapsed() ? [] : file.rows}>
-                    {(r) => {
-                      if (r.kind === "gap") {
-                        return (
-                          <div
-                            style={{
-                              padding: `0 ${props.scale.panelPadding}px`,
-                              color: props.theme.dimFg,
-                              background: props.theme.hoverBg,
-                              "font-size": `${props.scale.xs}px`,
-                            }}
-                          >
-                            {"⋯"}
-                          </div>
-                        );
-                      }
-                      if (r.kind !== "row") return null;
-                      const added = r.oldLine === 0;
-                      const deleted = r.newLine === 0;
-                      const lang = langForFile(file.newPath || file.oldPath);
-                      if (viewMode() === "split") {
-                        // Old on the left, new on the right — the aligned
-                        // record already pairs them, so nothing has to be
-                        // re-matched here.
-                        const oldStr = dec.decode(r.oldText);
-                        const newStr = dec.decode(r.newText);
-                        const oldColors = lineColors(
-                          oldStr,
-                          lang,
-                          highlighter(),
-                        );
-                        // A context row is the same text twice: parse once.
-                        const newColors =
-                          newStr === oldStr
-                            ? oldColors
-                            : lineColors(newStr, lang, highlighter());
-                        return (
-                          <div
-                            style={{
-                              display: "flex",
-                              "min-height": rowH(),
-                              "line-height": rowH(),
-                            }}
-                          >
-                            <div
-                              style={{
-                                ...numCol,
-                                cursor: "pointer",
-                                background: deleted ? delBg() : "transparent",
-                              }}
-                              onClick={() => openAt(file, r)}
-                              title={t("ide.openEditorAtLine")}
-                            >
-                              {r.oldLine || ""}
-                            </div>
-                            <div
-                              style={{
-                                ...textCol(),
-                                background: deleted ? delBg() : "transparent",
-                                "border-right": `1px solid ${props.theme.subtleBorder}`,
-                              }}
-                            >
-                              {renderHunkText(
-                                r.oldText,
-                                r.oldSpans,
-                                delSpan(),
-                                oldColors,
-                              )}
-                            </div>
-                            <div
-                              style={{
-                                ...numCol,
-                                cursor: "pointer",
-                                background: added ? addBg() : "transparent",
-                              }}
-                              onClick={() => openAt(file, r)}
-                              title={t("ide.openEditorAtLine")}
-                            >
-                              {r.newLine || ""}
-                            </div>
-                            <div
-                              style={{
-                                ...textCol(),
-                                background: added ? addBg() : "transparent",
-                              }}
-                            >
-                              {renderHunkText(
-                                r.newText,
-                                r.newSpans,
-                                addSpan(),
-                                newColors,
-                              )}
-                            </div>
-                          </div>
-                        );
-                      }
-                      const text = added
-                        ? r.newText
-                        : deleted
-                          ? r.oldText
-                          : r.newText.length
-                            ? r.newText
-                            : r.oldText;
-                      const spans = added
-                        ? r.newSpans
-                        : deleted
-                          ? r.oldSpans
-                          : [];
-                      const changedBg = added
-                        ? addSpan()
-                        : deleted
-                          ? delSpan()
-                          : "transparent";
-                      const colors = lineColors(
-                        dec.decode(text),
-                        lang,
-                        highlighter(),
+                );
+              }}
+            >
+              {(file, rows) => (
+                <For
+                  each={
+                    viewMode() === "split" ? rows() : rows().flatMap(unifiedFor)
+                  }
+                >
+                  {(r) => {
+                    if (r.kind === "gap") {
+                      return (
+                        <div
+                          style={{
+                            padding: `0 ${props.scale.panelPadding}px`,
+                            color: props.theme.dimFg,
+                            background: props.theme.hoverBg,
+                            "font-size": `${props.scale.xs}px`,
+                          }}
+                        >
+                          {"⋯"}
+                        </div>
                       );
+                    }
+                    if (r.kind !== "row" && r.kind !== "line") return null;
+                    const added = r.oldLine === 0;
+                    const deleted = r.newLine === 0;
+                    const lang = createMemo(() =>
+                      langForFile(file.newPath || file.oldPath),
+                    );
+                    const colors = (text: Uint8Array) =>
+                      lineColors(text, lang(), highlighter());
+                    if (r.kind === "row") {
+                      // Old on the left, new on the right — the aligned
+                      // record already pairs them, so nothing has to be
+                      // re-matched here.
                       return (
                         <div
                           style={{
@@ -705,23 +653,36 @@ export function YasCommit(props: {
                         >
                           <div
                             style={{
-                              ...numCol,
+                              ...numCol(),
                               cursor: "pointer",
                               background: deleted ? delBg() : "transparent",
                             }}
-                            onClick={() => openAt(file, r)}
+                            onClick={() => openAt(file, r, "old")}
                             title={t("ide.openEditorAtLine")}
                           >
                             {r.oldLine || ""}
                           </div>
                           <div
                             style={{
-                              ...numCol,
-                              cursor: "pointer",
-                              background: added ? addBg() : "transparent",
+                              ...textCol(),
+                              background: deleted ? delBg() : "transparent",
                               "border-right": `1px solid ${props.theme.subtleBorder}`,
                             }}
-                            onClick={() => openAt(file, r)}
+                          >
+                            {renderHunkText(
+                              r.oldText,
+                              r.oldSpans,
+                              delSpan,
+                              colors,
+                            )}
+                          </div>
+                          <div
+                            style={{
+                              ...numCol(),
+                              cursor: "pointer",
+                              background: added ? addBg() : "transparent",
+                            }}
+                            onClick={() => openAt(file, r, "new")}
                             title={t("ide.openEditorAtLine")}
                           >
                             {r.newLine || ""}
@@ -729,23 +690,72 @@ export function YasCommit(props: {
                           <div
                             style={{
                               ...textCol(),
-                              background: added
-                                ? addBg()
-                                : deleted
-                                  ? delBg()
-                                  : "transparent",
+                              background: added ? addBg() : "transparent",
                             }}
                           >
-                            {renderHunkText(text, spans, changedBg, colors)}
+                            {renderHunkText(
+                              r.newText,
+                              r.newSpans,
+                              addSpan,
+                              colors,
+                            )}
                           </div>
                         </div>
                       );
-                    }}
-                  </For>
-                </>
-              );
-            }}
-          </For>
+                    }
+                    const { text, spans } = r;
+                    const changedBg = () =>
+                      added ? addSpan() : deleted ? delSpan() : "transparent";
+                    return (
+                      <div
+                        style={{
+                          display: "flex",
+                          "min-height": rowH(),
+                          "line-height": rowH(),
+                        }}
+                      >
+                        <div
+                          style={{
+                            ...numCol(),
+                            cursor: "pointer",
+                            background: deleted ? delBg() : "transparent",
+                          }}
+                          onClick={() => openAt(file, r, "old")}
+                          title={t("ide.openEditorAtLine")}
+                        >
+                          {r.oldLine || ""}
+                        </div>
+                        <div
+                          style={{
+                            ...numCol(),
+                            cursor: "pointer",
+                            background: added ? addBg() : "transparent",
+                            "border-right": `1px solid ${props.theme.subtleBorder}`,
+                          }}
+                          onClick={() => openAt(file, r, "new")}
+                          title={t("ide.openEditorAtLine")}
+                        >
+                          {r.newLine || ""}
+                        </div>
+                        <div
+                          style={{
+                            ...textCol(),
+                            background: added
+                              ? addBg()
+                              : deleted
+                                ? delBg()
+                                : "transparent",
+                          }}
+                        >
+                          {renderHunkText(text, spans, changedBg, colors)}
+                        </div>
+                      </div>
+                    );
+                  }}
+                </For>
+              )}
+            </PatchWindow>
+          </Show>
           <Show when={files() === null}>
             <div style={{ padding: "10px", color: props.theme.dimFg }}>
               {t("common.loading")}

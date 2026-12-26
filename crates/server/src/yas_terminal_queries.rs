@@ -217,9 +217,13 @@ impl Runtime {
     }
 
     pub(crate) async fn cwd(&self, request: &wire::CwdQuery) -> Result<QueryData, Error> {
-        let session = self.state.session.lock().await;
-        let pty = terminal(&session, request.terminal_handle, request.generation)?;
-        let cwd = resolve_term_cwd(pty.osc7_cwd.as_deref(), || super::pty::pty_cwd(&pty.handle))
+        let (reported, lookup) = {
+            let session = self.state.session.lock().await;
+            let pty = terminal(&session, request.terminal_handle, request.generation)?;
+            (pty.osc7_cwd.clone(), super::pty::cwd_lookup(&pty.handle))
+        };
+        let cwd = resolve_term_cwd(reported, lookup)
+            .await
             .ok_or(Error::NotFound)?;
         Ok(QueryData {
             content_kind: schema::terminal::CONTENT_PATH as u8,

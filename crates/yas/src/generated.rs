@@ -2692,6 +2692,8 @@ pub const WATCH_REFS_SETTLE_MS_EXTENSION: u64 = 1;
 pub const WATCH_STATUS_SETTLE_MS_EXTENSION: u64 = 2;
 pub const WATCH_REF_PREFIXES_EXTENSION: u64 = 3;
 pub const WATCH_STATUS_SELECTION_EXTENSION: u64 = 4;
+pub const LOG_TOKEN_EXTENSION: u64 = 5;
+pub const PATCH_FRAGMENT_EXTENSION: u64 = 6;
 pub const WATCH_STATUS_UNTRACKED: u64 = 1;
 pub const WATCH_STATUS_IGNORED: u64 = 2;
 pub const WATCH_STATUS_SELECTION_FLAGS: u64 = 3;
@@ -2700,6 +2702,9 @@ pub const CURSOR_PATH: u64 = 2;
 pub const CURSOR_PLATFORM_PATH: u64 = 3;
 pub const CURSOR_PATCH: u64 = 4;
 pub const CURSOR_POSITION: u64 = 5;
+pub const CURSOR_PATCH_FRAGMENT: u64 = 6;
+pub const CURSOR_LOG_FOLLOW: u64 = 7;
+pub const CURSOR_LOG_TOKEN: u64 = 8;
 pub const ENDPOINT_EMPTY: u64 = 0;
 pub const ENDPOINT_COMMIT: u64 = 1;
 pub const ENDPOINT_TREE: u64 = 2;
@@ -2788,6 +2793,7 @@ pub const RESULT_PATCH_FILE: u64 = 12;
 pub const RESULT_PATCH_ROW: u64 = 13;
 pub const RESULT_PATCH_GAP: u64 = 14;
 pub const RESULT_PATCH_BASE: u64 = 15;
+pub const RESULT_PATCH_ROW_FRAGMENT: u64 = 16;
 pub const COMMIT_LOSSY_ENCODING: u64 = 1;
 pub const COMMIT_FLAGS: u64 = 1;
 pub const PAGE_INLINE: u64 = 0;
@@ -2967,6 +2973,12 @@ super::TypeMetadata { name: "content_record", layout: "object:ObjectId,byte_len:
 super::TypeMetadata { name: "diff_record", layout: "status:u8,similarity_percent:u8,flags:u16,old_path:bytes_u32 empty or FS WirePath,new_path:bytes_u32 empty or FS WirePath,old_mode:u32,new_mode:u32,old_object_present:u8,new_object_present:u8,reserved:u16=0,optional old_object:ObjectId,optional new_object:ObjectId; BINARY,SUBMODULE,FILTERED preserve diff classification" },
 super::TypeMetadata { name: "patch_file_record", layout: "status:u8,similarity_percent:u8,flags:u16,old_path:bytes_u32 empty or non-root FS WirePath,new_path:bytes_u32 empty or non-root FS WirePath; begins a structured file section and preserves added/modified/deleted/renamed/copied plus BINARY/FILTERED; at least one path is nonempty" },
 super::TypeMetadata { name: "patch_row_record", layout: "old_line:u32,new_line:u32,old_text:bytes_u32,new_text:bytes_u32,old_span_count:u16,reserved:u16=0,repeated old_span:{start:u32,length:u32},new_span_count:u16,reserved:u16=0,repeated new_span:{start:u32,length:u32}; line numbers are one-based and zero means that side is absent; at least one side exists; spans are sorted, non-overlapping byte ranges bounded by their side's text and capped by MAX_PATCH_SPANS" },
+super::TypeMetadata { name: "patch_row_fragment_record", layout: "offset:u64,more:u8,reserved:[u8;3]=0,row:PatchRowRecord; REQUIRED record carrying a nonempty slice of old_text followed by new_text at byte offset, starting at zero. All fragments repeat both line numbers. Spans are clipped and relative to each local text. Concatenate each side before decoding text. Each fragment ends its page. more=1 continues with PATCH_FRAGMENT at the next byte. more=0 ends a row and requires offset>0" },
+super::TypeMetadata { name: "log_follow_cursor", layout: "kind:u8=CURSOR_LOG_FOLLOW,reserved:[u8;3]=0,count:u16,reserved:u16=0,repeated ObjectId,path:bytes_u32 containing non-root FS WirePath. LOG with LOG_FOLLOW and a path can continue after a rename using this frontier and historical path. Replay the cursor unchanged with the original query" },
+super::TypeMetadata { name: "log_token_cursor", layout: "kind:u8=CURSOR_LOG_TOKEN,reserved:[u8;3]=0,token:u64 nonzero. LOG only. The opaque token retains the complete frontier and historical path for this open repository handle. Replay it with the same LOG body. The record limit and receive credit may change. Tokens can be reused until eviction or repository close. An expired token returns STALE" },
+super::TypeMetadata { name: "log_token_option", layout: "LOG opts in to CURSOR_LOG_TOKEN and CURSOR_LOG_FOLLOW with LOG_TOKEN_EXTENSION in QUERY Extensions or WATCH_QUERY StateWatch Extensions. REQUIRED must be clear and the value must be empty. Replaying either cursor also implies support. Older servers may ignore the extension" },
+super::TypeMetadata { name: "patch_fragment_option", layout: "Structured PATCH opts in to RESULT_PATCH_ROW_FRAGMENT and CURSOR_PATCH_FRAGMENT with PATCH_FRAGMENT_EXTENSION in QUERY Extensions or WATCH_QUERY StateWatch Extensions. REQUIRED must be clear and the value must be empty. Replaying CURSOR_PATCH_FRAGMENT also implies support. Older servers may ignore the extension" },
+super::TypeMetadata { name: "patch_fragment_cursor", layout: "kind:u8=CURSOR_PATCH_FRAGMENT,reserved:[u8;3]=0,path:bytes_u32 containing non-root FS WirePath,position:u64,offset:u64,snapshot:u64; for structured PATCH only. Position counts complete rows and gaps in this file, offset is the nonzero number of text bytes consumed in the next row. Echo the opaque snapshot unchanged. If a mutable file must be reloaded and its contents changed, return CONFLICT instead of continuing the row" },
 super::TypeMetadata { name: "patch_gap_record", layout: "old_line:u32,new_line:u32; hunk elision/cursor coordinates, one-based with at least one nonzero" },
 super::TypeMetadata { name: "patch_base_record", layout: "object:ObjectId; effective merge base used for the structured patch" },
 super::TypeMetadata { name: "index_entry_record", layout: "stage:u8,status:u8,flags:u16,path:bytes_u32 containing non-root FS WirePath,mode:u32,size:u64,modified_unix_ns:i64,object:ObjectId; stage is 0..3 and flags preserve conflicted,intent-to-add,skip-worktree" },
@@ -3016,6 +3028,8 @@ super::ConstantMetadata { name: "WATCH_REFS_SETTLE_MS_EXTENSION", value: 1 },
 super::ConstantMetadata { name: "WATCH_STATUS_SETTLE_MS_EXTENSION", value: 2 },
 super::ConstantMetadata { name: "WATCH_REF_PREFIXES_EXTENSION", value: 3 },
 super::ConstantMetadata { name: "WATCH_STATUS_SELECTION_EXTENSION", value: 4 },
+super::ConstantMetadata { name: "LOG_TOKEN_EXTENSION", value: 5 },
+super::ConstantMetadata { name: "PATCH_FRAGMENT_EXTENSION", value: 6 },
 super::ConstantMetadata { name: "WATCH_STATUS_UNTRACKED", value: 1 },
 super::ConstantMetadata { name: "WATCH_STATUS_IGNORED", value: 2 },
 super::ConstantMetadata { name: "WATCH_STATUS_SELECTION_FLAGS", value: 3 },
@@ -3024,6 +3038,9 @@ super::ConstantMetadata { name: "CURSOR_PATH", value: 2 },
 super::ConstantMetadata { name: "CURSOR_PLATFORM_PATH", value: 3 },
 super::ConstantMetadata { name: "CURSOR_PATCH", value: 4 },
 super::ConstantMetadata { name: "CURSOR_POSITION", value: 5 },
+super::ConstantMetadata { name: "CURSOR_PATCH_FRAGMENT", value: 6 },
+super::ConstantMetadata { name: "CURSOR_LOG_FOLLOW", value: 7 },
+super::ConstantMetadata { name: "CURSOR_LOG_TOKEN", value: 8 },
 super::ConstantMetadata { name: "ENDPOINT_EMPTY", value: 0 },
 super::ConstantMetadata { name: "ENDPOINT_COMMIT", value: 1 },
 super::ConstantMetadata { name: "ENDPOINT_TREE", value: 2 },
@@ -3112,6 +3129,7 @@ super::ConstantMetadata { name: "RESULT_PATCH_FILE", value: 12 },
 super::ConstantMetadata { name: "RESULT_PATCH_ROW", value: 13 },
 super::ConstantMetadata { name: "RESULT_PATCH_GAP", value: 14 },
 super::ConstantMetadata { name: "RESULT_PATCH_BASE", value: 15 },
+super::ConstantMetadata { name: "RESULT_PATCH_ROW_FRAGMENT", value: 16 },
 super::ConstantMetadata { name: "COMMIT_LOSSY_ENCODING", value: 1 },
 super::ConstantMetadata { name: "COMMIT_FLAGS", value: 1 },
 super::ConstantMetadata { name: "PAGE_INLINE", value: 0 },
@@ -5280,6 +5298,8 @@ GoldenVector { name: "git.blame_query.payload", hex: "0100000000000000400000000c
 GoldenVector { name: "git.reflog_query.payload", hex: "0100000000000000640000000c0005000000c90000000000000000100000000000000e0000000a0000000100000004004845414400000000" },
 GoldenVector { name: "git.worktrees_query.payload", hex: "0100000000000000400000000c0005000000c9000000000000000010000000000000040000000b00000000000000" },
 GoldenVector { name: "git.watch_query.payload", hex: "0100000000000000200000002100000002000000010000000f00726566732f68656164732f6d61696e00000000000000001000000000000000000400000000000000000000" },
+GoldenVector { name: "git.log_follow_cursor.payload", hex: "07000000010000000014000001010101010101010101010101010101010101010f0000000200030073726306006f6c642e7273" },
+GoldenVector { name: "git.log_token_cursor.payload", hex: "080000000807060504030201" },
 GoldenVector { name: "git.query_state.payload", hex: "0700000090000000070000000100000001000000000000000100000000000000010072000000000000000000000000000000620000002000010000000100000000140000010101010101010101010101010101010101010101000000000000000100000000000000010000002400000020000000000000000000000000140000111111111111111111111111111111111111111100000000" },
 GoldenVector { name: "git.query_state_error.payload", hex: "070000003d00000007000000030000000100000000000000020000000000000001001f00000001000000030000000f00000072656620646973617070656172656400000000" },
 GoldenVector { name: "git.unwatch_query.payload", hex: "02000000" },
@@ -5291,6 +5311,8 @@ GoldenVector { name: "git.commit.payload", hex: "0000000000140000010101010101010
 GoldenVector { name: "git.log_path.payload", hex: "00010000a48100000014000001010101010101010101010101010101010101010f0000000200030073726306006c69622e7273" },
 GoldenVector { name: "git.patch_file.payload", hex: "035a00000a000000010006006f6c642e72730a000000010006006e65772e7273" },
 GoldenVector { name: "git.patch_row.payload", hex: "0400000004000000080000006f6c642074657874080000006e65772074657874010000000000000003000000010000000000000003000000" },
+GoldenVector { name: "git.patch_row_fragment.payload", hex: "0000000000000000010000000400000004000000080000006f6c642074657874080000006e65772074657874010000000000000003000000010000000000000003000000" },
+GoldenVector { name: "git.patch_fragment_cursor.payload", hex: "060000000a000000010006006e65772e7273030000000000000010000000000000008967452301efcdab" },
 GoldenVector { name: "git.patch_gap.payload", hex: "090000000a000000" },
 GoldenVector { name: "git.patch_base.payload", hex: "001400000202020202020202020202020202020202020202" },
 GoldenVector { name: "git.query_page.payload", hex: "200001000000010000000014000001010101010101010101010101010101010101010100000000000000010000000000000001000000a9000000a500000001000000000000000014000001010101010101010101010101010101010101010014000002020202020202020202020202020202020202020100000000140000020202020202020202020202020202020202020201000000000000003c0002000000000000003c00010041110061406578616d706c652e696e76616c6964010043110063406578616d706c652e696e76616c69640d0000006d65737361676500627974657300000000" },

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { YasResultError, YAS_STATUS_RESOURCE_EXHAUSTED } from "@yas-run/core";
+import {
+  YasRequestTooLargeError,
+  YasResultError,
+  YAS_STATUS_RESOURCE_EXHAUSTED,
+} from "@yas-run/core";
 import { isSyncLimitError } from "../ide/syncErrors";
 
 describe("IDE filesystem capacity errors", () => {
@@ -9,6 +13,10 @@ describe("IDE filesystem capacity errors", () => {
         new YasResultError(YAS_STATUS_RESOURCE_EXHAUSTED, new Uint8Array()),
       ),
     ).toBe(true);
+  });
+
+  it("does not retry a request that cannot fit the negotiated frame", () => {
+    expect(isSyncLimitError(new YasRequestTooLargeError())).toBe(false);
   });
 
   it("does not retry unrelated request failures", () => {

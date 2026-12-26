@@ -62,6 +62,7 @@ import {
   encodeFsQueryPage,
   encodeFsQueryPathRecord,
   encodeFsQueryReadRecord,
+  encodeFsQueryRecord,
   encodeFsQueryRecordBatch,
   encodeFsRead,
   encodeFsSearch,
@@ -202,6 +203,28 @@ describe("YAS FS v1", () => {
           YasProtocolError,
         );
     }
+  });
+
+  it("checks GREP file indices across batches when the page is complete", () => {
+    const match = encodeFsQueryRecord({
+      kind: "grep-match",
+      value: decodeFsQueryGrepMatchRecord(
+        bytes("fs.query.grep_match_record.payload"),
+      ),
+    });
+    const batch = { firstRecordIndex: 1, records: [match] };
+    expect(decodeFsQueryRecordBatch(encodeFsQueryRecordBatch(batch))).toEqual(
+      batch,
+    );
+    expect(() =>
+      encodeFsQueryPage({
+        flags: 0,
+        totalHint: 0n,
+        nextCursor: new Uint8Array(),
+        delivery: { kind: "inline", records: [match] },
+        extensions: [],
+      }),
+    ).toThrow("unknown file");
   });
 
   it("preserves raw path bytes and rejects traversal components", () => {

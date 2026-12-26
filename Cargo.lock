@@ -8295,6 +8295,7 @@ dependencies = [
  "gix",
  "imara-diff",
  "libc",
+ "memchr",
  "notify",
  "yas-fssync",
 ]

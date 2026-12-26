@@ -73,8 +73,8 @@ pub fn pty_lflag(_handle: &PtyHandle) -> (bool, bool) {
     (false, false)
 }
 
-pub fn pty_cwd(_handle: &PtyHandle) -> Option<String> {
-    None
+pub fn cwd_lookup(_handle: &PtyHandle) -> impl FnOnce() -> Option<String> + use<> {
+    || None
 }
 
 pub fn resize_pty_os(handle: &PtyHandle, rows: u16, cols: u16) {

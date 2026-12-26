@@ -1475,6 +1475,11 @@ Generation starts at one and increments on every successful RESTART. Journal,
 output, exit, and lifecycle records carry it whenever ambiguity across restarts
 would otherwise be possible.
 
+The native server uses the shell's OSC 7 report for `cwd` when available.
+During connection setup it waits at most one catalogue poll interval
+(100 ms) for kernel lookups of missing directories. A busy worker can
+therefore leave `cwd` absent until a later poll updates the watch.
+
 The native server projection caps `title` and presentation-only
 `command_display` at 65,536 UTF-8 bytes, `cwd` at 65,535 UTF-8 bytes, and
 `resource_tag` at 4,096 UTF-8 bytes. It truncates only at a UTF-8 boundary.
@@ -3030,9 +3035,11 @@ defaults; an empty prefix list watches every ref.
 QUERY is a generated tagged union, not an untyped bag. Its variants are
 RESOLVE, MERGE_BASE, LOG, TREE, BLOB, DIFF, PATCH, INDEX, DISCOVER, BLAME,
 REFLOG, and WORKTREES. Each variant has its own required packed prefix and
-typed output records. Bounded enumerations return one of the exact QueryCursor
-variants: LOG_FRONTIER object IDs, FS PATH, raw PLATFORM_PATH, PATCH path plus
-row position, or scalar POSITION. Empty cursor bytes mean START. Large blobs,
+typed output records. Bounded enumerations return a QueryCursor with
+LOG_FRONTIER object IDs, LOG_FOLLOW object IDs and a historical FS path,
+an opaque LOG_TOKEN, FS PATH, raw PLATFORM_PATH, PATCH path plus row position,
+PATCH_FRAGMENT with a byte offset and snapshot, or scalar POSITION.
+Empty cursor bytes mean START. Large blobs,
 patches, and record pages use Transfer. Object IDs carry
 their algorithm and exact byte length rather than zero padding or an all-zero
 sentinel. Object result records carry an explicit RESULT, TIP, or HIDE role:
@@ -3043,8 +3050,19 @@ multi-head merge base is not defined as an associative sequence of pairwise
 queries.
 
 LOG accepts either a revision specification or explicit ordered tips and hides,
-plus subtree path and FIRST_PARENT/TOPO/FULL_MESSAGE/FOLLOW/PATH_OIDS flags;
-its cursor is the remaining frontier. TREE, DIFF, and INDEX page by FS path.
+plus subtree path and FIRST_PARENT/TOPO/FULL_MESSAGE/FOLLOW/PATH_OIDS flags.
+LOG_FRONTIER carries the remaining tips. After following a rename, LOG_FOLLOW
+also carries the nonempty path to use at those tips. It requires FOLLOW and
+the original path in the request. A LOG client may offer the empty optional
+`LOG_TOKEN_EXTENSION` in QUERY extensions or WATCH_QUERY StateWatch extensions.
+This opts in to both LOG_FOLLOW and LOG_TOKEN cursors. Replaying either
+cursor also opts in. YAS returns `RESOURCE_EXHAUSTED` when a historical
+path is needed to continue and the client has not opted in.
+When the frontier does not fit, YAS can return a LOG_TOKEN cursor to
+clients that opted in.
+Replay it on the same open repository with the original LOG body. The page
+limit and credit can change. Evicted tokens return `STALE`.
+TREE, DIFF, and INDEX page by FS path.
 BLOB names object, optional path, offset, and maximum returned bytes. DIFF and
 PATCH use exact EMPTY/COMMIT/TREE/INDEX/WORKTREE/MERGE_BASE endpoints, optional
 path, rename threshold, and the canonical whitespace/untracked/ignored/raw flags.
@@ -3081,7 +3099,18 @@ similarity, binary/filtered classification, and old/new paths. Row records
 carry one-based old/new line numbers, raw side bytes, and bounded sorted
 non-overlapping byte spans; zero line means that side is absent. Gap records
 preserve hunk coordinates, base records preserve an effective merge base, and
-the page PATCH cursor preserves path plus delivered row position. Index records preserve stage, status,
+the page PATCH cursor preserves path plus delivered row position.
+PATCH_ROW_FRAGMENT splits a row across pages in old then new byte order.
+The client offers the empty optional `PATCH_FRAGMENT_EXTENSION` in QUERY
+extensions or WATCH_QUERY StateWatch extensions to accept this required
+record and its PATCH_FRAGMENT cursor. Replaying that cursor also opts in.
+If a row requires fragmentation and the client has not opted in, the
+query returns `RESOURCE_EXHAUSTED`.
+The client echoes the PATCH_FRAGMENT cursor unchanged, including the offset
+within that row and the opaque snapshot. The snapshot is zero for immutable
+endpoints. A continuation reconstructed against changed index or worktree
+contents returns CONFLICT.
+Index records preserve stage, status,
 conflicted/intent-to-add/skip-worktree flags, mode, size, modification time,
 and object ID. Discovery records contain both canonical worktree and git-dir
 raw paths and identify bare, linked, and submodule repositories. Blame records
@@ -3094,8 +3123,9 @@ WATCH_QUERY carries `max_records` with the same zero-default and hard-bound
 semantics as QUERY, so each initial or replacement page preserves the caller's
 requested page size. It turns a LOG or other ref-dependent query into watched
 state. Each reevaluation replaces one complete page at a revision and uses
-ordinary state credit. LOG pages use the same MORE flag and LOG_FRONTIER cursor as one-shot
-LOG, so acknowledgement/coalescing cannot lose pagination state. A QUERY_STATE
+ordinary state credit. A watched LOG page carries the same MORE flag and
+LOG_FRONTIER, LOG_FOLLOW or LOG_TOKEN cursor as a one-shot LOG page.
+Acknowledgement and coalescing preserve this pagination state. A QUERY_STATE
 `SNAPSHOT_RECORDS` event has exactly one ADD record and a
 `DELTA` event exactly one REPLACE record. The record body is
 `[query_status:u16][reserved:u16=0][detail:string_u32][page:bytes_u32]`.

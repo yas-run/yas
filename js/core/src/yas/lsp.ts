@@ -1,6 +1,7 @@
 /** YAS LSP family v1 codecs and browser client. */
 
 import * as g from "./generated.js";
+import { scheduleRequest } from "./requestQueue.js";
 import type { YasConnection } from "./session.js";
 import { decodeFsPath, encodeFsPath, type YasFsPath } from "./fs.js";
 import {
@@ -26,6 +27,7 @@ import {
   YAS_TRANSFER_RECEIVER_TO_SENDER,
   YAS_TRANSFER_SENDER_TO_RECEIVER,
   decodeTransferDescriptor,
+  drainQueryTransfer,
   encodeTransferDescriptor,
   requireTransferUploadStage,
   transfersFor,
@@ -2055,6 +2057,9 @@ export class YasLspCatalog {
   private snapshotRejectors = new Set<(error: Error) => void>();
   private removeInvalidation: (() => void) | null;
   private watchPromise: Promise<void> | null = null;
+  // Unlike the caller's promise, this settles only after a cancelled WATCH
+  // has received its Result and released any subscription it created.
+  private watchCleanup?: Promise<void>;
   private cancelPendingWatch: ((error: Error) => void) | null = null;
   private generation = 0;
   private disposed = false;
@@ -2130,9 +2135,33 @@ export class YasLspCatalog {
     this.assertOpen();
     if (this.subscription?.active) return;
     if (this.watchPromise) return this.watchPromise;
+    const operation = this.startWatch(options, this.generation);
+    this.watchCleanup = operation.catch(() => undefined);
+    let cancel!: (error: Error) => void;
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      cancel = reject;
+    });
+    this.cancelPendingWatch = cancel;
+    const pending = Promise.race([operation, cancelled]);
+    this.watchPromise = pending;
     this.clearState();
-    const generation = this.generation;
-    const operation = YasStateSubscription.watch(
+    try {
+      await pending;
+    } finally {
+      if (this.watchPromise === pending) this.watchPromise = null;
+      if (this.cancelPendingWatch === cancel) this.cancelPendingWatch = null;
+    }
+  }
+
+  private async startWatch(
+    options: YasWatchOptions & { datasets?: number },
+    generation: number,
+  ): Promise<void> {
+    // The server admits only one WATCH per workspace. A replacement must
+    // wait for its predecessor's UNWATCH even if the caller cancelled early.
+    if (this.watchCleanup) await this.watchCleanup;
+    if (this.disposed || generation !== this.generation) return;
+    const subscription = await YasStateSubscription.watch(
       this.connection,
       g.YAS_FAMILY_LSP,
       g.YAS_LSP_WATCH,
@@ -2140,7 +2169,10 @@ export class YasLspCatalog {
       g.YAS_LSP_STATE,
       g.YAS_LSP_STATE_ACK,
       options,
-      (batch) => this.apply(batch),
+      (batch) => {
+        // A cancelled watch can still deliver its snapshot before UNWATCH.
+        if (generation === this.generation) this.apply(batch);
+      },
       {
         knownRecordKinds: new Set([
           YAS_STATE_ADD,
@@ -2155,28 +2187,12 @@ export class YasLspCatalog {
           options.datasets ?? g.YAS_LSP_WATCH_DATASETS,
           statePayload,
         ),
-    ).then(async (subscription) => {
-      if (this.disposed || generation !== this.generation) {
-        await subscription.unwatch().catch(() => undefined);
-        throw new YasProtocolError(
-          "LSP catalogue changed while WATCH was pending",
-        );
-      }
-      this.subscription = subscription;
-    });
-    let cancel!: (error: Error) => void;
-    const cancelled = new Promise<never>((_resolve, reject) => {
-      cancel = reject;
-    });
-    this.cancelPendingWatch = cancel;
-    const pending = Promise.race([operation, cancelled]);
-    this.watchPromise = pending;
-    try {
-      await pending;
-    } finally {
-      if (this.watchPromise === pending) this.watchPromise = null;
-      if (this.cancelPendingWatch === cancel) this.cancelPendingWatch = null;
+    );
+    if (this.disposed || generation !== this.generation) {
+      await subscription.unwatch().catch(() => undefined);
+      return;
     }
+    this.subscription = subscription;
   }
 
   async unwatch(): Promise<void> {
@@ -2185,8 +2201,10 @@ export class YasLspCatalog {
     this.generation++;
     const subscription = this.subscription;
     this.subscription = null;
+    const cleanup = subscription?.unwatch();
+    if (cleanup) this.watchCleanup = cleanup.catch(() => undefined);
     this.clearState();
-    await subscription?.unwatch();
+    await cleanup;
   }
 
   async dispose(): Promise<void> {
@@ -2412,6 +2430,7 @@ export class YasLspCatalog {
 
   private cancelWatch(message: string): void {
     const cancel = this.cancelPendingWatch;
+    this.watchPromise = null;
     this.cancelPendingWatch = null;
     cancel?.(new YasProtocolError(message));
   }
@@ -2423,8 +2442,32 @@ export class YasLspCatalog {
   }
 }
 
+// OPEN and QUERY share the server's per-session admission limit. Wait for a
+// place before reserving receive credit instead of having the request refused.
+function scheduleLspRequest<T>(
+  connection: YasConnection,
+  lifetime: AbortSignal,
+  send: () => Promise<T>,
+): Promise<T> {
+  return scheduleRequest(
+    connection,
+    g.YAS_FAMILY_LSP,
+    () => {
+      const { limits } = connection.family(g.YAS_FAMILY_LSP, g.YAS_LSP_VERSION);
+      const limit = limits.find(
+        ({ tag }) => tag === g.YAS_LSP_LIMIT_MAX_CONCURRENT_QUERIES,
+      );
+      if (!limit) return g.YAS_LSP_MAX_CONCURRENT_QUERIES;
+      return new YasCursor(limit.value).u32("LSP query limit");
+    },
+    lifetime,
+    send,
+  );
+}
+
 export class YasLspClient {
   private readonly transfers;
+  private readonly lifetime = new AbortController();
   private readonly workspaces = new Map<bigint, YasLspWorkspace>();
   private removeClosedEvent: (() => void) | null;
   private removeInvalidation: (() => void) | null;
@@ -2454,24 +2497,42 @@ export class YasLspClient {
   async open(value: YasLspOpen): Promise<YasLspWorkspace> {
     this.assertOpen();
     const generation = this.generation;
-    const opened = await this.connection.requestDecoded(
-      g.YAS_FAMILY_LSP,
-      g.YAS_LSP_OPEN,
-      encodeLspOpen(value),
-      decodeLspOpenResult,
+    const workspace = await scheduleLspRequest(
+      this.connection,
+      this.lifetime.signal,
+      () => {
+        if (this.disposed || generation !== this.generation)
+          throw new YasProtocolError(
+            "LSP client changed while OPEN was queued",
+          );
+        return this.connection.requestDecoded(
+          g.YAS_FAMILY_LSP,
+          g.YAS_LSP_OPEN,
+          encodeLspOpen(value),
+          (payload) => {
+            // CLOSED can follow the OPEN Result before the await resumes.
+            const opened = new YasLspWorkspace(
+              this,
+              decodeLspOpenResult(payload),
+            );
+            if (!this.disposed && generation === this.generation)
+              this.workspaces.set(opened.handle, opened);
+            return opened;
+          },
+        );
+      },
     );
-    const workspace = new YasLspWorkspace(this, opened);
     if (this.disposed || generation !== this.generation) {
       await workspace.close().catch(() => undefined);
       throw new YasProtocolError("LSP client changed while OPEN was pending");
     }
-    this.workspaces.set(opened.workspaceHandle, workspace);
     return workspace;
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.lifetime.abort();
     this.generation++;
     this.removeClosedEvent?.();
     this.removeClosedEvent = null;
@@ -2519,6 +2580,7 @@ export class YasLspClient {
 
 export class YasLspWorkspace {
   readonly catalog: YasLspCatalog;
+  private readonly lifetime = new AbortController();
   private closed = false;
   private closeEvent: YasLspClosed | null = null;
   private readonly closeListeners = new Set<(event: YasLspClosed) => void>();
@@ -2568,9 +2630,11 @@ export class YasLspWorkspace {
   }
 
   onClosed(listener: (event: YasLspClosed) => void): () => void {
-    this.closeListeners.add(listener);
-    if (this.closeEvent)
+    if (this.closeEvent) {
       invokeLifecycleListener(listener, this.closeEvent, "LSP close");
+      return () => undefined;
+    }
+    this.closeListeners.add(listener);
     return () => this.closeListeners.delete(listener);
   }
 
@@ -2602,6 +2666,25 @@ export class YasLspWorkspace {
     } = {},
   ): Promise<YasLspQueryPage> {
     this.assertOpen();
+    return scheduleLspRequest(
+      this.client.connection,
+      this.lifetime.signal,
+      () => {
+        this.assertOpen();
+        return this.sendQuery(body, options);
+      },
+    );
+  }
+
+  private async sendQuery(
+    body: YasLspQueryBody,
+    options: {
+      maxRecords?: number;
+      cursor?: Uint8Array;
+      initialReceiveCredit?: bigint;
+      extensions?: readonly YasExtension[];
+    },
+  ): Promise<YasLspQueryPage> {
     const manager = this.client.transferManager();
     const lease = manager.reserveReceiveCredit(
       options.initialReceiveCredit ?? 1024n * 1024n,
@@ -2626,7 +2709,7 @@ export class YasLspWorkspace {
           if (page.delivery.kind === "inline") {
             lease.release();
             released = true;
-            const records = page.delivery.records.map(cloneQueryRecord);
+            const records = page.delivery.records;
             return {
               queryStatus: page.queryStatus,
               flags: page.flags,
@@ -2639,16 +2722,19 @@ export class YasLspWorkspace {
           const transfer = manager.acceptServerDescriptor(
             page.delivery.descriptor,
             lease,
+            g.YAS_LSP_MAX_QUERY_RECORDS,
           );
           accepted = true;
-          const records = collectLspQueryRecords(transfer);
+          const records = drainQueryTransfer(() =>
+            collectLspQueryRecords(transfer),
+          );
           return {
             queryStatus: page.queryStatus,
             flags: page.flags,
             detail: page.detail,
             nextCursor: new Uint8Array(page.nextCursor),
             totalHint: page.totalHint,
-            records: () => records,
+            records: () => records.then((value) => value.map(cloneQueryRecord)),
           };
         },
       );
@@ -2674,19 +2760,22 @@ export class YasLspWorkspace {
     value: Omit<YasLspBufferBegin, "workspaceHandle">,
   ): Promise<YasLspBufferUpload> {
     this.assertOpen();
-    const result = await this.client.connection.requestDecoded(
+    return this.client.connection.requestDecoded(
       g.YAS_FAMILY_LSP,
       g.YAS_LSP_BUFFER_BEGIN,
       encodeLspBufferBegin({ ...value, workspaceHandle: this.handle }),
-      decodeLspBufferBeginResult,
+      (body) => {
+        // A RESET can follow the Result in the same stream read.
+        const result = decodeLspBufferBeginResult(body);
+        return {
+          stagingHandle: result.stagingHandle,
+          transfer: this.client
+            .transferManager()
+            .acceptServerUploadDescriptor(result.descriptor),
+          extensions: result.extensions,
+        };
+      },
     );
-    return {
-      stagingHandle: result.stagingHandle,
-      transfer: this.client
-        .transferManager()
-        .acceptServerUploadDescriptor(result.descriptor),
-      extensions: result.extensions,
-    };
   }
 
   bufferCommit(value: YasLspBufferCommit): Promise<YasLspBufferIdentity> {
@@ -2728,6 +2817,7 @@ export class YasLspWorkspace {
   private finishClosed(event: YasLspClosed, disposeCatalog = true): void {
     if (this.closeEvent) return;
     this.closed = true;
+    this.lifetime.abort();
     this.closeEvent = event;
     this.client.releaseWorkspace(this.handle);
     if (disposeCatalog) void this.catalog.dispose().catch(() => undefined);

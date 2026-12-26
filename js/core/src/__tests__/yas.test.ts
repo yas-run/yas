@@ -1,4 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  GIT_ENDPOINT_EMPTY,
+  GIT_ENDPOINT_INDEX,
+  GIT_LOG_FULL_MESSAGE,
+  GIT_OID_NONE,
+  GIT_PATCH_TEXT,
+  GIT_STATUS_BUDGET,
+  GIT_STATUS_STALE,
+} from "../gitModel";
 import type {
   YasTransportEventMap,
   YasTransportMessage,
@@ -34,10 +43,47 @@ import {
   YAS_FAMILY_EXTENSION,
   YAS_FAMILY_FONT,
   YAS_FAMILY_FS,
+  YAS_FS_FETCH,
+  YAS_FS_FILE_CONTENT_KIND,
+  YAS_FS_INDEX,
+  YAS_FS_MAX_QUERY_RECORDS,
+  YAS_FS_QUERY_CONTENT_KIND,
+  YAS_FS_STAGE_WRITE,
+  YAS_FS_STAGED_WRITE_CONTENT_KIND,
   YAS_FAMILY_GIT,
+  YAS_GIT_BLOB_CONTENT_KIND,
+  YAS_GIT_CLOSE,
+  YAS_GIT_CLOSED,
+  YAS_GIT_LIMIT_MAX_CONCURRENT_QUERIES,
+  YAS_GIT_LIMIT_MAX_QUERY_BYTES,
+  YAS_GIT_LIMIT_MAX_QUERY_RECORDS,
+  YAS_GIT_LOG_TOKEN_EXTENSION,
+  YAS_GIT_MAX_QUERY_BYTES,
+  YAS_GIT_MAX_QUERY_RECORDS,
+  YAS_GIT_OPEN,
+  YAS_GIT_PATCH_CONTENT_KIND,
+  YAS_GIT_PATCH_FRAGMENT_EXTENSION,
+  YAS_GIT_QUERY_CONTENT_KIND,
+  YAS_GIT_QUERY_PAGE_MORE,
+  YAS_MESSAGE_START,
+  YAS_MESSAGE_END,
+  YAS_GIT_QUERY,
+  YAS_GIT_QUERY_STATE,
+  YAS_GIT_QUERY_STATE_ACK,
+  YAS_GIT_UNWATCH_QUERY,
+  YAS_GIT_WATCH,
+  YAS_GIT_WATCH_QUERY,
   YAS_FAMILY_KV,
   YAS_FAMILY_LIMIT_POLICIES,
   YAS_FAMILY_LSP,
+  YAS_LSP_BUFFER_BEGIN,
+  YAS_LSP_BUFFER_CONTENT_KIND,
+  YAS_LSP_CLOSED,
+  YAS_LSP_LIMIT_MAX_CONCURRENT_QUERIES,
+  YAS_LSP_MAX_QUERY_RECORDS,
+  YAS_LSP_OPEN,
+  YAS_LSP_QUERY,
+  YAS_LSP_QUERY_CONTENT_KIND,
   YAS_FAMILY_MEDIA,
   YAS_FAMILY_NET,
   YAS_FAMILY_PROCESS,
@@ -113,6 +159,7 @@ import {
   YAS_STATUS_OK,
   YAS_STATUS_CANCELLED,
   YAS_STATUS_INVALID,
+  YAS_STATUS_NOT_FOUND,
   YAS_STATUS_RESOURCE_EXHAUSTED,
   YAS_STATUS_STALE,
   YAS_STATUS_UNAVAILABLE,
@@ -156,7 +203,14 @@ import {
   YasCursor,
   YasEdgeWebSocketTransport,
   YasFontClient,
+  YasFsClient,
+  YasFsRoot,
+  YasGitClient,
+  YasGitRepository,
+  YasLspClient,
+  YasLspWorkspace,
   YasMediaClient,
+  YasNativeWorkspaceGit,
   YAS_FONT_HARD_LIMITS,
   YasProtocolError,
   YasRelayClient,
@@ -188,6 +242,7 @@ import {
   decodeStateAck,
   decodeUnwatch,
   decodeTransferByteData,
+  decodeTransferDescriptor,
   decodeTransferMessageData,
   decodeTransferCredit,
   decodeTransferClose,
@@ -275,6 +330,7 @@ import {
   decodeGitPatchBaseRecord,
   decodeGitPatchFileRecord,
   decodeGitPatchGapRecord,
+  decodeGitPatchRowFragmentRecord,
   decodeGitPatchRowRecord,
   decodeGitQuery,
   decodeGitQueryCursor,
@@ -409,6 +465,7 @@ import {
   encodeFsPublishResult,
   encodeFsQueryGrepFileRecord,
   encodeFsQueryGrepMatchRecord,
+  encodeFsContentResult,
   encodeFsQueryPage,
   encodeFsQueryPathRecord,
   encodeFsQueryReadRecord,
@@ -416,6 +473,7 @@ import {
   encodeFsRead,
   encodeFsSearch,
   encodeFsStageWrite,
+  encodeFsStageWriteResult,
   encodeFsUnwatch,
   encodeFsWatch,
   encodeGitClose,
@@ -438,10 +496,12 @@ import {
   encodeGitPatchBaseRecord,
   encodeGitPatchFileRecord,
   encodeGitPatchGapRecord,
+  encodeGitPatchRowFragmentRecord,
   encodeGitPatchRowRecord,
   encodeGitQuery,
   encodeGitQueryCursor,
   encodeGitQueryPage,
+  encodeGitQueryRecord,
   encodeGitQueryState,
   encodeGitReflogRecord,
   encodeGitTreeEntryRecord,
@@ -449,6 +509,7 @@ import {
   encodeGitUnwatchQuery,
   encodeGitWatch,
   encodeGitWatchQuery,
+  encodeGitWatchedQueryValue,
   encodeGitWorktreeRecord,
   encodeEventsDumpResult,
   encodeEventsRecordEvent,
@@ -478,6 +539,7 @@ import {
   encodeLspQuery,
   encodeLspQueryBody,
   encodeLspQueryPage,
+  encodeLspQueryRecord,
   encodeLspRemovedEntity,
   encodeLspServerRecord,
   encodeLspSignatureRecord,
@@ -487,6 +549,7 @@ import {
   encodeLspWatch,
   encodeLspWorkspaceSource,
   encodeExtensions,
+  decodeExtensions,
   fontLimitsExtensions,
   encodeResultPayload,
   encodeSurfaceOpenView,
@@ -701,13 +764,14 @@ function serverHello(
   descriptors = defaultFamilyDescriptors(),
   catalogRevision = 1n,
   receiveMaxDatagram = 0,
+  receiveMaxFrame = 1024 * 1024,
 ): Uint8Array {
   return new YasWriter()
     .u16(0)
     .u16(0)
     .bytes(new Uint8Array(16).fill(1))
     .bytes(new Uint8Array(16).fill(2))
-    .u32(1024 * 1024)
+    .u32(receiveMaxFrame)
     .u32(4 * 1024 * 1024)
     .u32(receiveMaxDatagram)
     .u64(16n * 1024n * 1024n)
@@ -977,6 +1041,7 @@ function pushStreamResult(
 async function connectedStream(
   families: YasConnectionOptions["families"],
   descriptors: readonly Uint8Array[],
+  receiveMaxFrame?: number,
 ) {
   const transport = new YasStreamMockTransport();
   const connection = new YasConnection(transport, {
@@ -988,7 +1053,11 @@ async function connectedStream(
     transport.sent[0]!,
     YAS_PREFACE.length,
   );
-  pushStreamResult(transport, helloRequest, serverHello(descriptors));
+  pushStreamResult(
+    transport,
+    helloRequest,
+    serverHello(descriptors, 1n, 0, receiveMaxFrame),
+  );
   await ready;
   return { transport, connection };
 }
@@ -2190,6 +2259,20 @@ describe("YAS v1", () => {
       fromHex(vector("git.query_cursor.payload")),
     );
     matches("git.query_cursor.payload", encodeGitQueryCursor(gitQueryCursor));
+    const gitLogFollowCursor = decodeGitQueryCursor(
+      fromHex(vector("git.log_follow_cursor.payload")),
+    );
+    matches(
+      "git.log_follow_cursor.payload",
+      encodeGitQueryCursor(gitLogFollowCursor),
+    );
+    const gitLogTokenCursor = decodeGitQueryCursor(
+      fromHex(vector("git.log_token_cursor.payload")),
+    );
+    matches(
+      "git.log_token_cursor.payload",
+      encodeGitQueryCursor(gitLogTokenCursor),
+    );
     const gitTreeEntry = decodeGitTreeEntryRecord(
       fromHex(vector("git.tree_entry.payload")),
     );
@@ -2211,6 +2294,20 @@ describe("YAS v1", () => {
       fromHex(vector("git.patch_row.payload")),
     );
     matches("git.patch_row.payload", encodeGitPatchRowRecord(gitPatchRow));
+    const gitPatchRowFragment = decodeGitPatchRowFragmentRecord(
+      fromHex(vector("git.patch_row_fragment.payload")),
+    );
+    matches(
+      "git.patch_row_fragment.payload",
+      encodeGitPatchRowFragmentRecord(gitPatchRowFragment),
+    );
+    const gitPatchFragmentCursor = decodeGitQueryCursor(
+      fromHex(vector("git.patch_fragment_cursor.payload")),
+    );
+    matches(
+      "git.patch_fragment_cursor.payload",
+      encodeGitQueryCursor(gitPatchFragmentCursor),
+    );
     const gitPatchGap = decodeGitPatchGapRecord(
       fromHex(vector("git.patch_gap.payload")),
     );
@@ -4607,6 +4704,2007 @@ describe("YAS v1", () => {
     transport.setStatus("disconnected");
 
     expect(abortObserved).toBe(true);
+  });
+
+  async function openGitStream(
+    receiveMaxFrame?: number,
+    limits = canonicalFamilyLimits(YAS_FAMILY_GIT),
+  ) {
+    const { transport, connection } = await connectedStream(
+      [
+        { family: YAS_FAMILY_TRANSFER, versions: [1] },
+        { family: YAS_FAMILY_GIT, versions: [1] },
+      ],
+      [
+        ...defaultFamilyDescriptors().slice(0, 2),
+        familyDescriptor(
+          YAS_FAMILY_GIT,
+          [
+            [1, YAS_CLASS_REQUEST, YAS_GIT_OPEN],
+            [1, YAS_CLASS_REQUEST, YAS_GIT_CLOSE],
+            [2, YAS_CLASS_EVENT, YAS_GIT_CLOSED],
+            [1, YAS_CLASS_REQUEST, YAS_GIT_QUERY],
+            [1, YAS_CLASS_REQUEST, YAS_GIT_WATCH],
+            [1, YAS_CLASS_REQUEST, YAS_GIT_WATCH_QUERY],
+            [1, YAS_CLASS_REQUEST, YAS_GIT_UNWATCH_QUERY],
+            [2, YAS_CLASS_EVENT, YAS_GIT_QUERY_STATE],
+            [1, YAS_CLASS_EVENT, YAS_GIT_QUERY_STATE_ACK],
+          ],
+          0,
+          limits,
+        ),
+      ],
+      receiveMaxFrame,
+    );
+    const git = new YasNativeWorkspaceGit(connection, {
+      terminalHandle: () => undefined,
+    });
+    const opening = git.openRepo("/repo");
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      fromHex(vector("git.open_result.payload")),
+      YAS_STATUS_OK,
+      true,
+    );
+    const repo = await opening;
+    return { transport, connection, git, repo };
+  }
+
+  it("observes Git CLOSED immediately following the OPEN Result", async () => {
+    const { transport, connection, git, repo } = await openGitStream();
+    const client = new YasGitClient(connection);
+    const opening = client.open(
+      decodeGitOpen(fromHex(vector("git.open.payload"))),
+    );
+    const opened = {
+      ...decodeGitOpenResult(fromHex(vector("git.open_result.payload"))),
+      repositoryHandle: repo.repositoryHandle + 1n,
+    };
+    const closed = {
+      ...decodeGitClosed(fromHex(vector("git.closed.payload"))),
+      repositoryHandle: opened.repositoryHandle,
+    };
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      encodeGitOpenResult(opened),
+      YAS_STATUS_OK,
+      true,
+    );
+    transport.push(
+      frameForByteStream(
+        encodeYasFrame({
+          family: YAS_FAMILY_GIT,
+          class: YAS_CLASS_EVENT,
+          kind: YAS_GIT_CLOSED,
+          payload: encodeGitClosed(closed),
+          sensitive: true,
+        }),
+      ),
+    );
+    const repository = await opening;
+    const listener = vi.fn();
+    repository.onClosed(listener);
+    expect(listener).toHaveBeenCalledExactlyOnceWith(closed);
+    client.dispose();
+    connection.close();
+    git.dispose();
+  });
+
+  function queryTransfer(
+    family: number,
+    kind: number,
+    credit: bigint,
+    mode: number = YAS_TRANSFER_MODE_MESSAGE,
+  ): YasTransferDescriptor {
+    return {
+      ...decodeTransferDescriptor(
+        new YasCursor(
+          transferDescriptor(
+            2,
+            YAS_TRANSFER_SENDER_TO_RECEIVER,
+            0n,
+            credit,
+            family,
+            kind,
+            true,
+          ),
+        ),
+      ),
+      mode,
+      maxItemBytes: mode === YAS_TRANSFER_MODE_MESSAGE ? credit : 0n,
+    };
+  }
+
+  function transferEvent(kind: number, payload: Uint8Array): Uint8Array {
+    return frameForByteStream(
+      encodeYasFrame({
+        family: YAS_FAMILY_TRANSFER,
+        class: YAS_CLASS_EVENT,
+        kind,
+        payload,
+        sensitive: true,
+      }),
+    );
+  }
+
+  function endTransfer(length: number): Uint8Array {
+    return transferEvent(
+      YAS_TRANSFER_CLOSE,
+      encodeTransferClose({
+        transferId: 2,
+        finalDataBytes: BigInt(length),
+        status: YAS_STATUS_OK,
+        detail: new Uint8Array(),
+      }),
+    );
+  }
+
+  it.each([undefined, 1, 1000])(
+    "reserves one State frame for a watched log with limit %s",
+    async (limit) => {
+      const { transport, connection, git, repo } = await openGitStream();
+      const subscription = repo.watchLog("HEAD", { limit }, vi.fn());
+      const request = lastStreamRequest(transport);
+      expect(request.kind).toBe(YAS_GIT_WATCH_QUERY);
+      const watch = decodeGitWatchQuery(request.payload);
+      expect(watch.maxRecords).toBe(limit ?? 0);
+      const state = new YasCursor(watch.encodedStateWatch);
+      state.take(4, "flags and reserved");
+      expect(state.u64("initial credit")).toBe(1024n * 1024n);
+      expect(decodeExtensions(state)).toContainEqual({
+        tag: YAS_GIT_LOG_TOKEN_EXTENSION,
+        required: false,
+        value: new Uint8Array(),
+      });
+      subscription.close();
+      connection.close();
+      git.dispose();
+    },
+  );
+
+  it.each([0, GIT_PATCH_TEXT])(
+    "offers fragments only for structured Git patch queries and watches (flags %i)",
+    async (flags) => {
+      const { transport, connection, git } = await openGitStream();
+      const client = new YasGitClient(connection);
+      const repository = new YasGitRepository(
+        client,
+        decodeGitOpenResult(fromHex(vector("git.open_result.payload"))),
+      );
+      const { body } = decodeGitQuery(
+        fromHex(vector("git.patch_query.payload")),
+      );
+      if (body.kind !== "patch") throw new Error("expected a patch");
+      const expected = flags
+        ? []
+        : [
+            {
+              tag: YAS_GIT_PATCH_FRAGMENT_EXTENSION,
+              required: false,
+              value: new Uint8Array(),
+            },
+          ];
+      const query = repository.query({ ...body, flags });
+      const request = lastStreamRequest(transport);
+      expect(decodeGitQuery(request.payload).extensions).toEqual(expected);
+      pushStreamResult(
+        transport,
+        request,
+        new Uint8Array(),
+        YAS_STATUS_CANCELLED,
+        true,
+      );
+      await expect(query).rejects.toMatchObject({
+        status: YAS_STATUS_CANCELLED,
+      });
+
+      const watch = repository.watchQuery({ ...body, flags }, vi.fn());
+      const watching = lastStreamRequest(transport);
+      const state = new YasCursor(
+        decodeGitWatchQuery(watching.payload).encodedStateWatch,
+      );
+      state.take(12, "flags, reserved and credit");
+      expect(decodeExtensions(state)).toEqual(expected);
+      pushStreamResult(
+        transport,
+        watching,
+        new Uint8Array(),
+        YAS_STATUS_CANCELLED,
+        true,
+      );
+      await expect(watch).rejects.toMatchObject({
+        status: YAS_STATUS_CANCELLED,
+      });
+      client.dispose();
+      connection.close();
+      git.dispose();
+    },
+  );
+
+  it("offers Git log tokens, replays a wide page and surfaces eviction", async () => {
+    const { transport, connection, git, repo } = await openGitStream();
+    const first = repo.log({ limit: 1 });
+    const request = lastStreamRequest(transport);
+    const body = decodeGitQuery(request.payload);
+    expect(body.extensions).toEqual([
+      {
+        tag: YAS_GIT_LOG_TOKEN_EXTENSION,
+        required: false,
+        value: new Uint8Array(),
+      },
+    ]);
+    const token = { kind: "log-token", token: 32n } as const;
+    pushStreamResult(
+      transport,
+      request,
+      encodeGitQueryPage({
+        flags: YAS_GIT_QUERY_PAGE_MORE,
+        nextCursor: token,
+        totalHint: 0n,
+        delivery: { kind: "inline", records: [] },
+        extensions: [],
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    const page = await first;
+    expect(page.frontier).toEqual([]);
+    expect(page.nextCursor).toMatchObject(token);
+    const next = repo.log({ limit: 2 }, { cursor: page.nextCursor });
+    const resumed = lastStreamRequest(transport);
+    expect(decodeGitQuery(resumed.payload)).toMatchObject({
+      body: body.body,
+      cursor: token,
+      maxRecords: 2,
+    });
+    pushStreamResult(
+      transport,
+      resumed,
+      new Uint8Array(),
+      YAS_STATUS_STALE,
+      true,
+    );
+    await expect(next).rejects.toMatchObject({ status: GIT_STATUS_STALE });
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    connection.close();
+    git.dispose();
+  });
+
+  it("reports an oversized Git log watch without retrying it", async () => {
+    const { transport, connection, git, repo } = await openGitStream(256);
+    const sent = transport.sent.length;
+    const failures = vi.fn();
+    const update = vi.fn();
+    connection.onRequestFailure(failures);
+    vi.useFakeTimers();
+    try {
+      repo.watchLog("a".repeat(256), {}, update);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(update).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ status: GIT_STATUS_BUDGET }),
+      );
+      expect(failures).toHaveBeenCalledOnce();
+      expect(transport.sent).toHaveLength(sent);
+      expect(connection.ready).toBe(true);
+      connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    } finally {
+      vi.useRealTimers();
+      connection.close();
+      git.dispose();
+    }
+  });
+
+  it.each(["cancel", "result"])(
+    "reclaims a pending Git log watch when %s wins the race",
+    async (winner) => {
+      const { transport, connection, git, repo } = await openGitStream();
+      const update = vi.fn();
+      const subscription = repo.watchLog("HEAD", {}, update);
+      const watch = lastStreamRequest(transport);
+      subscription.close();
+      const cancel = lastStreamRequest(transport);
+      expect(cancel).toMatchObject({
+        family: YAS_FAMILY_CORE,
+        kind: YAS_CORE_CANCEL,
+      });
+      expect(decodeCancel(cancel.payload)).toBe(watch.requestId);
+      if (winner === "cancel") {
+        pushStreamResult(transport, cancel, new Uint8Array());
+        pushStreamResult(
+          transport,
+          watch,
+          new Uint8Array(),
+          YAS_STATUS_CANCELLED,
+          true,
+        );
+      } else {
+        const result = new YasWriter().u32(71).u32(0).u64(1n).u32(0).finish();
+        pushStreamResult(transport, watch, result, YAS_STATUS_OK, true);
+        pushStreamResult(
+          transport,
+          cancel,
+          new Uint8Array(),
+          YAS_STATUS_NOT_FOUND,
+        );
+        await vi.waitFor(() =>
+          expect(lastStreamRequest(transport).kind).toBe(YAS_GIT_UNWATCH_QUERY),
+        );
+        const unwatch = lastStreamRequest(transport);
+        expect(decodeGitUnwatchQuery(unwatch.payload)).toBe(71);
+        pushStreamResult(
+          transport,
+          unwatch,
+          new Uint8Array(),
+          YAS_STATUS_OK,
+          true,
+        );
+      }
+      await vi.waitFor(() =>
+        connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release(),
+      );
+      expect(connection.ready).toBe(true);
+      expect(update).not.toHaveBeenCalled();
+      connection.close();
+      git.dispose();
+    },
+  );
+
+  it("opens concurrent commits when only one full log window remains", async () => {
+    const { transport, connection, git, repo } = await openGitStream();
+    const held = connection.receiveBudget.reserveExact(12n * 1024n * 1024n);
+    const load = () => repo.log({ limit: 1, flags: GIT_LOG_FULL_MESSAGE });
+    const first = load();
+    const firstQuery = lastStreamRequest(transport);
+    const second = load();
+    const secondQuery = lastStreamRequest(transport);
+    const commit = decodeGitCommitRecord(fromHex(vector("git.commit.payload")));
+    const inline = encodeGitQueryPage({
+      flags: 0,
+      totalHint: 1n,
+      nextCursor: { kind: "start" },
+      delivery: { kind: "inline", records: [commit] },
+      extensions: [],
+    });
+    pushStreamResult(transport, secondQuery, inline, YAS_STATUS_OK, true);
+    pushStreamResult(transport, firstQuery, inline, YAS_STATUS_OK, true);
+    for (const page of await Promise.all([first, second]))
+      expect(page.records).toMatchObject([{ kind: "commit" }]);
+    expect(decodeGitQuery(firstQuery.payload).initialReceiveCredit).toBe(
+      BigInt(YAS_GIT_MAX_QUERY_BYTES),
+    );
+    expect(decodeGitQuery(secondQuery.payload).initialReceiveCredit).toBe(0n);
+    held.release();
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    connection.close();
+    git.dispose();
+  });
+
+  function beginGitWatch(connection: YasConnection) {
+    const client = new YasGitClient(connection);
+    const repository = new YasGitRepository(
+      client,
+      decodeGitOpenResult(fromHex(vector("git.open_result.payload"))),
+    );
+    const controller = new AbortController();
+    const update = vi.fn();
+    const { body } = decodeGitWatchQuery(
+      fromHex(vector("git.watch_query.payload")),
+    );
+    const watch = repository.watchQuery(body, update, {
+      signal: controller.signal,
+    });
+    return { client, repository, controller, watch, update };
+  }
+
+  function acceptGitWatch(
+    transport: YasStreamMockTransport,
+    request = lastStreamRequest(transport),
+  ) {
+    const snapshot = decodeGitQueryState(
+      fromHex(vector("git.query_state.payload")),
+    );
+    const result = new YasWriter()
+      .u32(snapshot.querySubscriptionId)
+      .u32(0)
+      .u64(1n)
+      .u32(0)
+      .finish();
+    pushStreamResult(transport, request, result, YAS_STATUS_OK, true);
+    return snapshot;
+  }
+
+  function pushGitWatchSnapshot(
+    transport: YasStreamMockTransport,
+    { querySubscriptionId, event }: ReturnType<typeof acceptGitWatch>,
+    records = event.batch.records,
+  ) {
+    for (const phase of [
+      YAS_STATE_SNAPSHOT_BEGIN,
+      YAS_STATE_SNAPSHOT_RECORDS,
+      YAS_STATE_SNAPSHOT_END,
+    ]) {
+      const batch = {
+        ...event.batch,
+        phase,
+        fromRevision: phase === YAS_STATE_SNAPSHOT_BEGIN ? 0n : 1n,
+        records: phase === YAS_STATE_SNAPSHOT_RECORDS ? records : [],
+      };
+      transport.push(
+        frameForByteStream(
+          encodeYasFrame({
+            family: YAS_FAMILY_GIT,
+            kind: YAS_GIT_QUERY_STATE,
+            class: YAS_CLASS_EVENT,
+            sensitive: true,
+            payload: encodeGitQueryState({
+              querySubscriptionId,
+              event: { ...event, batch },
+            }),
+          }),
+        ),
+      );
+    }
+  }
+
+  it("streams a watched log subject larger than a State event", async () => {
+    const { transport, connection, repo, git } = await openGitStream();
+    const update = vi.fn();
+    const subscription = repo.watchLog("HEAD", { limit: 1 }, update);
+    pushGitWatchSnapshot(transport, acceptGitWatch(transport), [
+      {
+        kind: YAS_STATE_ADD,
+        flags: 0,
+        body: encodeGitWatchedQueryValue({
+          status: YAS_STATUS_RESOURCE_EXHAUSTED,
+          detail: "Git watched query page exceeds the State publication limit",
+        }),
+      },
+    ]);
+    await vi.waitFor(() =>
+      expect(lastStreamRequest(transport).kind).toBe(YAS_GIT_QUERY),
+    );
+    const request = lastStreamRequest(transport);
+    const { initialReceiveCredit } = decodeGitQuery(request.payload);
+    expect(initialReceiveCredit).toBe(BigInt(YAS_GIT_MAX_QUERY_BYTES));
+    const descriptor = queryTransfer(
+      YAS_FAMILY_GIT,
+      YAS_GIT_QUERY_CONTENT_KIND,
+      initialReceiveCredit,
+    );
+    pushStreamResult(
+      transport,
+      request,
+      encodeGitQueryPage({
+        flags: 0,
+        totalHint: 1n,
+        nextCursor: { kind: "start" },
+        delivery: { kind: "transfer", descriptor },
+        extensions: [],
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    const subject = "a".repeat(1024 * 1024 + 1);
+    const bytes = encodeGitQueryRecord({
+      ...decodeGitCommitRecord(fromHex(vector("git.commit.payload"))),
+      message: new TextEncoder().encode(subject),
+    });
+    const chunk = descriptor.maxChunkBytes;
+    for (let offset = 0; offset < bytes.length; offset += chunk) {
+      transport.push(
+        transferEvent(
+          YAS_TRANSFER_MESSAGE_DATA,
+          encodeTransferMessageData({
+            transferId: descriptor.transferId,
+            sequence: 0n,
+            fragmentOffset: BigInt(offset),
+            flags:
+              (offset === 0 ? YAS_MESSAGE_START : 0) |
+              (offset + chunk >= bytes.length ? YAS_MESSAGE_END : 0),
+            data: bytes.subarray(offset, offset + chunk),
+          }),
+        ),
+      );
+    }
+    transport.push(endTransfer(bytes.length));
+    await vi.waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0][0].records[0].message).toBe(subject);
+    connection.receiveBudget.reserveExact(15n * 1024n * 1024n).release();
+    subscription.close();
+    connection.close();
+    git.dispose();
+  });
+
+  it("unwatches a successful low-level Git watch after startup was aborted", async () => {
+    const { transport, connection, git } = await openGitStream();
+    const { client, controller, watch } = beginGitWatch(connection);
+    const request = lastStreamRequest(transport);
+    controller.abort();
+    const cancel = lastStreamRequest(transport);
+    expect(decodeCancel(cancel.payload)).toBe(request.requestId);
+    const { querySubscriptionId } = acceptGitWatch(transport, request);
+    pushStreamResult(transport, cancel, new Uint8Array(), YAS_STATUS_NOT_FOUND);
+    await expect(watch).rejects.toMatchObject({ status: YAS_STATUS_CANCELLED });
+    const unwatch = lastStreamRequest(transport);
+    expect(unwatch.kind).toBe(YAS_GIT_UNWATCH_QUERY);
+    expect(decodeGitUnwatchQuery(unwatch.payload)).toBe(querySubscriptionId);
+    pushStreamResult(transport, unwatch, new Uint8Array(), YAS_STATUS_OK, true);
+    await vi.waitFor(() =>
+      connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release(),
+    );
+    client.dispose();
+    connection.close();
+    git.dispose();
+  });
+
+  it.each(["during", "after"])(
+    "handles an abort %s Git watch startup when the snapshot follows its Result",
+    async (when) => {
+      const { transport, connection, git } = await openGitStream();
+      const { client, controller, update, watch } = beginGitWatch(connection);
+      const snapshot = acceptGitWatch(transport);
+      if (when === "after") await watch;
+      controller.abort();
+      pushGitWatchSnapshot(transport, snapshot);
+      if (when === "during") {
+        await expect(watch).rejects.toMatchObject({
+          status: YAS_STATUS_CANCELLED,
+        });
+        expect(lastStreamRequest(transport).kind).toBe(YAS_GIT_UNWATCH_QUERY);
+        expect(update).not.toHaveBeenCalled();
+      } else {
+        expect(update).toHaveBeenCalledOnce();
+      }
+      expect(connection.ready).toBe(true);
+      connection.close();
+      client.dispose();
+      git.dispose();
+    },
+  );
+
+  it("cancels a pending Git catalogue without waiting for another watch to close", async () => {
+    const { transport, connection, git } = await openGitStream();
+    const { client, repository, watch } = beginGitWatch(connection);
+    acceptGitWatch(transport);
+    await watch;
+    const catalogue = repository.list();
+    const request = lastStreamRequest(transport);
+    const closing = repository.close();
+    const unwatch = decodeOnlyStreamFrame(transport.sent.at(-2)!);
+    const cancel = lastStreamRequest(transport);
+    expect(unwatch.kind).toBe(YAS_GIT_UNWATCH_QUERY);
+    expect(cancel.kind).toBe(YAS_CORE_CANCEL);
+    expect(decodeCancel(cancel.payload)).toBe(request.requestId);
+    await expect(catalogue).rejects.toThrow(/closed/);
+    pushStreamResult(transport, cancel, new Uint8Array());
+    pushStreamResult(
+      transport,
+      request,
+      new Uint8Array(),
+      YAS_STATUS_CANCELLED,
+      true,
+    );
+    pushStreamResult(transport, unwatch, new Uint8Array(), YAS_STATUS_OK, true);
+    await vi.waitFor(() =>
+      expect(lastStreamRequest(transport).kind).toBe(YAS_GIT_CLOSE),
+    );
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      new Uint8Array(),
+      YAS_STATUS_OK,
+      true,
+    );
+    await closing;
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    connection.close();
+    client.dispose();
+    git.dispose();
+  });
+
+  function openSingleSlotGitStream() {
+    const limits = canonicalFamilyLimits(YAS_FAMILY_GIT);
+    const slots = limits.find(
+      (l) => l.tag === YAS_GIT_LIMIT_MAX_CONCURRENT_QUERIES,
+    )!;
+    slots.value = new YasWriter().u32(1).finish();
+    return openGitStream(undefined, limits);
+  }
+
+  it("drops queued Git requests as soon as their owners close", async () => {
+    const { transport, connection, repo, git } =
+      await openSingleSlotGitStream();
+    const active = repo.log();
+    const request = lastStreamRequest(transport);
+    const sent = transport.sent.length;
+    const other = new YasGitClient(connection);
+    const repository = new YasGitRepository(
+      other,
+      decodeGitOpenResult(fromHex(vector("git.open_result.payload"))),
+    );
+    const worktrees = repository.query({ kind: "worktrees" });
+    const discovery = other.discover({
+      kind: "platform-path",
+      path: new TextEncoder().encode("/repo"),
+    });
+    const queued = Promise.allSettled([worktrees, discovery]);
+    repository.invalidate();
+    other.dispose();
+    const settled = await Promise.race([
+      queued,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 0)),
+    ]);
+    expect(transport.sent).toHaveLength(sent);
+    pushStreamResult(
+      transport,
+      request,
+      new Uint8Array(),
+      YAS_STATUS_NOT_FOUND,
+      true,
+    );
+    await expect(active).rejects.toMatchObject({ cancelled: false });
+    connection.close();
+    git.dispose();
+    const cancelled = {
+      status: "rejected",
+      reason: { status: YAS_STATUS_CANCELLED },
+    };
+    expect(settled).toMatchObject([cancelled, cancelled]);
+  });
+
+  it.each(["query", "discovery", "watch", "catalogue", "open"] as const)(
+    "cancels a pending Git %s when its owner closes",
+    async (kind) => {
+      const { transport, connection, git } = await openGitStream();
+      const client = new YasGitClient(connection);
+      const repository = new YasGitRepository(
+        client,
+        decodeGitOpenResult(fromHex(vector("git.open_result.payload"))),
+      );
+      const controller = new AbortController();
+      const options = { signal: controller.signal };
+      const source = {
+        kind: "platform-path" as const,
+        path: new TextEncoder().encode("/repo"),
+      };
+      const operations = {
+        query: () => repository.query({ kind: "worktrees" }, options),
+        discovery: () => client.discover(source, options),
+        watch: () =>
+          repository.watchQuery({ kind: "worktrees" }, vi.fn(), options),
+        catalogue: () => repository.catalog.watch(),
+        open: () => client.open({ source, extensions: [] }),
+      };
+      const settled = Promise.allSettled([operations[kind]()]);
+      const request = lastStreamRequest(transport);
+      if (kind === "discovery" || kind === "open") client.dispose();
+      else repository.invalidate();
+      const cancel = lastStreamRequest(transport);
+      expect(cancel).toMatchObject({
+        family: YAS_FAMILY_CORE,
+        kind: YAS_CORE_CANCEL,
+      });
+      expect(decodeCancel(cancel.payload)).toBe(request.requestId);
+      // The caller can independently abandon the same request.
+      controller.abort();
+      expect(lastStreamRequest(transport)).toEqual(cancel);
+      pushStreamResult(transport, cancel, new Uint8Array());
+      pushStreamResult(
+        transport,
+        request,
+        new Uint8Array(),
+        YAS_STATUS_CANCELLED,
+        true,
+      );
+      expect(await settled).toMatchObject([{ status: "rejected" }]);
+      // Closing a repository rejects the watch before its Result arrives.
+      await vi.waitFor(() =>
+        connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release(),
+      );
+      client.dispose();
+      connection.close();
+      git.dispose();
+    },
+  );
+
+  it("shares Git query slots across clients and skips cancelled waiters", async () => {
+    const { transport, connection, repo, git } =
+      await openSingleSlotGitStream();
+    const other = new YasGitClient(connection);
+    const page = encodeGitQueryPage({
+      flags: 0,
+      totalHint: 0n,
+      nextCursor: { kind: "start" },
+      delivery: { kind: "inline", records: [] },
+      extensions: [],
+    });
+    const first = repo.log({ limit: 1, flags: GIT_LOG_FULL_MESSAGE });
+    const request = lastStreamRequest(transport);
+    const sent = transport.sent.length;
+    const controller = new AbortController();
+    const cancelled = repo.log({}, { signal: controller.signal });
+    const discovery = other.discover({
+      kind: "platform-path",
+      path: new TextEncoder().encode("/repo"),
+    });
+    const last = repo.log();
+    controller.abort();
+    await expect(cancelled).rejects.toMatchObject({ cancelled: true });
+    expect(transport.sent).toHaveLength(sent);
+    // Waiting requests must not hold any part of the receive window.
+    connection.receiveBudget.reserveExact(12n * 1024n * 1024n).release();
+
+    pushStreamResult(transport, request, page, YAS_STATUS_OK, true);
+    await first;
+    expect(transport.sent).toHaveLength(sent + 1);
+    const second = lastStreamRequest(transport);
+    expect(decodeGitQuery(second.payload).body.kind).toBe("discover");
+    pushStreamResult(
+      transport,
+      second,
+      new Uint8Array(),
+      YAS_STATUS_NOT_FOUND,
+      true,
+    );
+    await expect(discovery).rejects.toMatchObject({
+      status: YAS_STATUS_NOT_FOUND,
+    });
+    expect(transport.sent).toHaveLength(sent + 2);
+    const third = lastStreamRequest(transport);
+    expect(decodeGitQuery(third.payload).body.kind).toBe("log");
+    pushStreamResult(transport, third, page, YAS_STATUS_OK, true);
+    await last;
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    other.dispose();
+    connection.close();
+    git.dispose();
+  });
+
+  it("respects smaller Git page limits without shrinking State credit", async () => {
+    const limits = canonicalFamilyLimits(YAS_FAMILY_GIT);
+    const bytes = 128 * 1024;
+    for (const limit of limits) {
+      if (limit.tag === YAS_GIT_LIMIT_MAX_QUERY_RECORDS)
+        limit.value = new YasWriter().u32(512).finish();
+      if (limit.tag === YAS_GIT_LIMIT_MAX_QUERY_BYTES)
+        limit.value = new YasWriter().u32(bytes).finish();
+    }
+    const { transport, connection, repo, git } = await openGitStream(
+      undefined,
+      limits,
+    );
+    const patch = repo.patch(
+      { kind: GIT_ENDPOINT_EMPTY, oid: GIT_OID_NONE },
+      { kind: GIT_ENDPOINT_INDEX, oid: GIT_OID_NONE },
+    );
+    const request = lastStreamRequest(transport);
+    pushStreamResult(
+      transport,
+      request,
+      encodeGitQueryPage({
+        flags: 0,
+        totalHint: 0n,
+        nextCursor: { kind: "start" },
+        delivery: { kind: "inline", records: [] },
+        extensions: [],
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    await patch;
+    expect(decodeGitQuery(request.payload)).toMatchObject({
+      maxRecords: 512,
+      initialReceiveCredit: BigInt(bytes),
+    });
+    const subscription = repo.watchLog("HEAD", { limit: 1000 }, vi.fn());
+    const watch = decodeGitWatchQuery(lastStreamRequest(transport).payload);
+    expect(watch.maxRecords).toBe(512);
+    const state = new YasCursor(watch.encodedStateWatch);
+    state.take(4, "flags and reserved");
+    expect(state.u64("initial credit")).toBe(1024n * 1024n);
+    subscription.close();
+    connection.close();
+    git.dispose();
+  });
+
+  it("keeps the session alive when a patch cursor exceeds the peer frame limit", async () => {
+    const { transport, connection, git, repo } = await openGitStream(256);
+    const patch = repo.patch(
+      { kind: GIT_ENDPOINT_EMPTY, oid: GIT_OID_NONE },
+      { kind: GIT_ENDPOINT_INDEX, oid: GIT_OID_NONE },
+    );
+    const first = lastStreamRequest(transport);
+    const path = { components: [new Uint8Array(240).fill(97)] };
+    const file = decodeGitPatchFileRecord(
+      fromHex(vector("git.patch_file.payload")),
+    );
+    const row = decodeGitPatchRowRecord(
+      fromHex(vector("git.patch_row.payload")),
+    );
+    pushStreamResult(
+      transport,
+      first,
+      encodeGitQueryPage({
+        flags: YAS_GIT_QUERY_PAGE_MORE,
+        totalHint: 0n,
+        nextCursor: { kind: "patch", path, position: 1n },
+        delivery: {
+          kind: "inline",
+          records: [{ ...file, newPath: path }, row],
+        },
+        extensions: [],
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    await expect(patch).rejects.toMatchObject({ status: GIT_STATUS_BUDGET });
+    expect(lastStreamRequest(transport).requestId).toBe(first.requestId);
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+
+    const log = repo.log({ limit: 1 });
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      encodeGitQueryPage({
+        flags: 0,
+        totalHint: 0n,
+        nextCursor: { kind: "start" },
+        delivery: { kind: "inline", records: [] },
+        extensions: [],
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    expect((await log).records).toEqual([]);
+    connection.close();
+    git.dispose();
+  });
+
+  it("uses inline patch pages while other views hold all Transfer credit", async () => {
+    const { transport, connection, git, repo } = await openGitStream();
+    const held = connection.receiveBudget.reserveExact(16n * 1024n * 1024n);
+    const requestPatch = () =>
+      repo.patch(
+        { kind: GIT_ENDPOINT_EMPTY, oid: GIT_OID_NONE },
+        { kind: GIT_ENDPOINT_INDEX, oid: GIT_OID_NONE },
+      );
+    const patch = requestPatch();
+    const query = lastStreamRequest(transport);
+    expect(query.kind).toBe(YAS_GIT_QUERY);
+    expect(decodeGitQuery(query.payload).initialReceiveCredit).toBe(0n);
+    pushStreamResult(
+      transport,
+      query,
+      encodeGitQueryPage({
+        flags: 0,
+        totalHint: 0n,
+        nextCursor: { kind: "start" },
+        delivery: {
+          kind: "inline",
+          records: [
+            decodeGitPatchFileRecord(fromHex(vector("git.patch_file.payload"))),
+            decodeGitPatchRowRecord(fromHex(vector("git.patch_row.payload"))),
+          ],
+        },
+        extensions: [],
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    expect((await patch).records).toHaveLength(2);
+    // Older servers can select a Transfer anyway. A receiver with no
+    // credit must fail just that patch rather than wait for the first byte.
+    const unavailable = requestPatch();
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      encodeGitQueryPage({
+        flags: 0,
+        totalHint: 0n,
+        nextCursor: { kind: "start" },
+        delivery: {
+          kind: "transfer",
+          descriptor: {
+            ...queryTransfer(
+              YAS_FAMILY_GIT,
+              YAS_GIT_QUERY_CONTENT_KIND,
+              BigInt(YAS_GIT_MAX_QUERY_BYTES),
+            ),
+            senderSendCredit: 0n,
+          },
+        },
+        extensions: [],
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    await expect(unavailable).rejects.toMatchObject({
+      status: GIT_STATUS_BUDGET,
+    });
+    expect(connection.ready).toBe(true);
+    expect(() => connection.receiveBudget.reserveExact(1n)).toThrow();
+    held.release();
+    connection.close();
+    git.dispose();
+  });
+
+  it("reads Git metadata and file listings while other views hold all Transfer credit", async () => {
+    const { transport, connection, git } = await openGitStream();
+    const held = connection.receiveBudget.reserveExact(16n * 1024n * 1024n);
+    const client = new YasGitClient(connection);
+    const repository = new YasGitRepository(
+      client,
+      decodeGitOpenResult(fromHex(vector("git.open_result.payload"))),
+    );
+    for (const [queryName, recordName, decode] of [
+      ["git.query.payload", "git.diff_record.payload", decodeGitDiffRecord],
+      [
+        "git.tree_query.payload",
+        "git.tree_entry.payload",
+        decodeGitTreeEntryRecord,
+      ],
+      [
+        "git.index_query.payload",
+        "git.index_record.payload",
+        decodeGitIndexEntryRecord,
+      ],
+      [
+        "git.resolve_query.payload",
+        "git.object_record.payload",
+        decodeGitObjectRecord,
+      ],
+    ] as const) {
+      const { body } = decodeGitQuery(fromHex(vector(queryName)));
+      const page = repository.query(body);
+      const request = lastStreamRequest(transport);
+      expect(decodeGitQuery(request.payload)).toMatchObject({
+        body,
+        initialReceiveCredit: 0n,
+      });
+      const record = decode(fromHex(vector(recordName)));
+      pushStreamResult(
+        transport,
+        request,
+        encodeGitQueryPage({
+          flags: 0,
+          totalHint: 1n,
+          nextCursor: { kind: "start" },
+          delivery: { kind: "inline", records: [record] },
+          extensions: [],
+        }),
+        YAS_STATUS_OK,
+        true,
+      );
+      expect(await (await page).records()).toEqual([record]);
+    }
+    await expect(
+      repository.query(
+        decodeGitQuery(fromHex(vector("git.blob_query.payload"))).body,
+      ),
+    ).rejects.toMatchObject({ status: YAS_STATUS_RESOURCE_EXHAUSTED });
+    held.release();
+    client.dispose();
+    connection.close();
+    git.dispose();
+  });
+
+  it("releases the Git window if an unfinished MESSAGE consumes all remaining credit", async () => {
+    const { transport, connection, git, repo } = await openGitStream();
+    const credit = 64n * 1024n;
+    const held = connection.receiveBudget.reserveExact(
+      16n * 1024n * 1024n - credit,
+    );
+    const log = repo.log({ limit: 1, flags: GIT_LOG_FULL_MESSAGE });
+    const query = lastStreamRequest(transport);
+    expect(decodeGitQuery(query.payload).initialReceiveCredit).toBe(credit);
+    // Older servers can start a commit larger than the available window.
+    pushStreamResult(
+      transport,
+      query,
+      encodeGitQueryPage({
+        flags: 0,
+        totalHint: 1n,
+        nextCursor: { kind: "start" },
+        delivery: {
+          kind: "transfer",
+          descriptor: {
+            ...queryTransfer(
+              YAS_FAMILY_GIT,
+              YAS_GIT_QUERY_CONTENT_KIND,
+              credit,
+            ),
+            maxItemBytes: BigInt(YAS_GIT_MAX_QUERY_BYTES),
+          },
+        },
+        extensions: [],
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    transport.push(
+      transferEvent(
+        YAS_TRANSFER_MESSAGE_DATA,
+        encodeTransferMessageData({
+          transferId: 2,
+          sequence: 0n,
+          fragmentOffset: 0n,
+          flags: YAS_MESSAGE_START,
+          data: new Uint8Array(Number(credit)),
+        }),
+      ),
+    );
+    expect(decodeOnlyStreamFrame(transport.sent.at(-1)!)).toMatchObject({
+      family: YAS_FAMILY_TRANSFER,
+      kind: YAS_TRANSFER_RESET,
+    });
+    await expect(log).rejects.toMatchObject({ status: GIT_STATUS_BUDGET });
+    expect(connection.ready).toBe(true);
+    held.release();
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    connection.close();
+    git.dispose();
+  });
+
+  it("marks RESET sensitive when a Git page arrives after cancellation", async () => {
+    const { transport, connection, git } = await openGitStream();
+    const manager = transfersFor(connection);
+    const transfer = manager.acceptServerDescriptor(
+      queryTransfer(YAS_FAMILY_GIT, YAS_GIT_QUERY_CONTENT_KIND, 2n),
+      manager.reserveReceiveCredit(2n),
+    );
+    transfer.reset();
+    const sent = transport.sent.length;
+    transport.push(endTransfer(0));
+    expect(transport.sent).toHaveLength(sent + 1);
+    expect(decodeOnlyStreamFrame(transport.sent.at(-1)!)).toMatchObject({
+      family: YAS_FAMILY_TRANSFER,
+      kind: YAS_TRANSFER_RESET,
+      sensitive: true,
+    });
+    connection.close();
+    git.dispose();
+  });
+
+  it("lets a queued MESSAGE return credit for a partial one", async () => {
+    const { connection } = await connected();
+    const manager = transfersFor(connection);
+    const transfer = manager.acceptServerDescriptor(
+      queryTransfer(YAS_FAMILY_GIT, YAS_GIT_QUERY_CONTENT_KIND, 2n),
+      manager.reserveReceiveCredit(2n),
+    );
+    transfer.onMessageData(
+      0n,
+      0n,
+      YAS_MESSAGE_START | YAS_MESSAGE_END,
+      Uint8Array.of(1),
+    );
+    transfer.onMessageData(1n, 0n, YAS_MESSAGE_START, Uint8Array.of(2));
+    expect(await transfer.readMessage()).toEqual(Uint8Array.of(1));
+    transfer.onMessageData(1n, 1n, YAS_MESSAGE_END, Uint8Array.of(3));
+    transfer.onClose(3n, YAS_STATUS_OK, new Uint8Array());
+    expect(await transfer.readMessage()).toEqual(Uint8Array.of(2, 3));
+    await transfer.closed;
+    connection.close();
+  });
+
+  it.each([undefined, 4099n])(
+    "collects fragmented BYTE data across credit grants with length %s",
+    async (expectedLength) => {
+      const { connection } = await connected();
+      const manager = transfersFor(connection);
+      const transfer = manager.acceptServerDescriptor(
+        queryTransfer(
+          YAS_FAMILY_GIT,
+          YAS_GIT_BLOB_CONTENT_KIND,
+          2n,
+          YAS_TRANSFER_MODE_BYTE,
+        ),
+        manager.reserveReceiveCredit(2n),
+      );
+      const result = transfer.collect(expectedLength);
+      const byte = new Uint8Array(1);
+      for (let i = 0; i < 4099; i++) {
+        byte[0] = i;
+        transfer.onByteData(BigInt(i), byte);
+        await Promise.resolve();
+      }
+      transfer.onClose(4099n, YAS_STATUS_OK, new Uint8Array());
+      const output = await result;
+      expect(output.length).toBe(4099);
+      expect(output.buffer.byteLength).toBe(output.length);
+      expect(output.every((value, i) => value === i % 256)).toBe(true);
+      await transfer.closed;
+      connection.close();
+    },
+  );
+
+  it("assembles interleaved short fragments into exact, independent messages", async () => {
+    const { connection } = await connected();
+    const manager = transfersFor(connection);
+    const length = 8195;
+    const credit = BigInt(length + 1);
+    const transfer = manager.acceptServerDescriptor(
+      {
+        ...queryTransfer(YAS_FAMILY_GIT, YAS_GIT_QUERY_CONTENT_KIND, credit),
+        maxOpenMessages: 2,
+      },
+      manager.reserveReceiveCredit(credit),
+    );
+    const byte = new Uint8Array(1);
+    for (let i = 0; i < length; i++) {
+      byte[0] = i;
+      transfer.onMessageData(
+        0n,
+        BigInt(i),
+        i === 0 ? YAS_MESSAGE_START : i === length - 1 ? YAS_MESSAGE_END : 0,
+        byte,
+      );
+      if (i === 17)
+        transfer.onMessageData(
+          1n,
+          0n,
+          YAS_MESSAGE_START | YAS_MESSAGE_END,
+          byte,
+        );
+    }
+    transfer.onClose(credit, YAS_STATUS_OK, new Uint8Array());
+    const first = await transfer.readMessage();
+    expect(first?.length).toBe(length);
+    expect(first?.every((value, i) => value === i % 256)).toBe(true);
+    expect(await transfer.readMessage()).toEqual(Uint8Array.of(17));
+    await transfer.closed;
+    connection.close();
+  });
+
+  it("counts out-of-order completions toward the buffered MESSAGE limit", async () => {
+    const { connection } = await connected();
+    const manager = transfersFor(connection);
+    const transfer = manager.acceptServerDescriptor(
+      {
+        ...queryTransfer(YAS_FAMILY_GIT, YAS_GIT_QUERY_CONTENT_KIND, 16n),
+        maxOpenMessages: 2,
+      },
+      manager.reserveReceiveCredit(16n),
+      2,
+    );
+    const complete = (sequence: bigint) =>
+      transfer.onMessageData(
+        sequence,
+        0n,
+        YAS_MESSAGE_START | YAS_MESSAGE_END,
+        Uint8Array.of(42),
+      );
+    complete(0n);
+    transfer.onMessageData(1n, 0n, YAS_MESSAGE_START, Uint8Array.of(1));
+    complete(2n);
+    expect(() => complete(3n)).toThrow(/too many buffered Transfer items/);
+    await transfer.closed;
+    expect(manager.get(transfer.id)).toBeUndefined();
+    connection.close();
+  });
+
+  it.each([YAS_TRANSFER_MODE_BYTE, YAS_TRANSFER_MODE_MESSAGE])(
+    "does not send DATA when CLOSE races a credit grant (mode %i)",
+    async (mode) => {
+      const { connection, transport } = await connected();
+      const transfer = transfersFor(connection).acceptServerUploadDescriptor({
+        ...queryTransfer(YAS_FAMILY_RELAY, 0, 1n, mode),
+        direction: YAS_TRANSFER_RECEIVER_TO_SENDER,
+        senderSendCredit: 0n,
+      });
+      const data = Uint8Array.of(42);
+      const sending =
+        mode === YAS_TRANSFER_MODE_BYTE
+          ? transfer.write(data)
+          : transfer.sendMessage(data);
+      await Promise.resolve();
+      transfer.onCredit(1n);
+      transfer.closeWrite();
+      const sent = transport.sent.length;
+      await expect(sending).rejects.toThrow(/closed/);
+      expect(transport.sent).toHaveLength(sent);
+      await transfer.closed;
+      connection.close();
+    },
+  );
+
+  it("resets a MESSAGE interrupted by closeWrite after START", async () => {
+    const { connection, transport } = await connected();
+    const transfer = transfersFor(connection).acceptServerUploadDescriptor({
+      ...queryTransfer(YAS_FAMILY_RELAY, 0, 2n),
+      direction: YAS_TRANSFER_RECEIVER_TO_SENDER,
+      senderSendCredit: 0n,
+      receiverSendCredit: 1n,
+    });
+    const sending = transfer.sendMessage(Uint8Array.of(1, 2));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(decodeYasFrame(transport.sent.at(-1)!).kind).toBe(
+      YAS_TRANSFER_MESSAGE_DATA,
+    );
+    transfer.closeWrite();
+    await expect(sending).rejects.toThrow();
+    const frame = decodeYasFrame(transport.sent.at(-1)!);
+    expect(frame.kind).toBe(YAS_TRANSFER_RESET);
+    expect(decodeTransferReset(frame.payload)).toMatchObject({
+      transferId: transfer.id,
+      status: YAS_STATUS_CANCELLED,
+    });
+    await transfer.closed;
+    connection.close();
+  });
+
+  it("accepts a full Git page in a single stream read before the consumer runs", async () => {
+    const { transport, connection, git, repo } = await openGitStream();
+    const patch = repo.patch(
+      { kind: GIT_ENDPOINT_EMPTY, oid: GIT_OID_NONE },
+      { kind: GIT_ENDPOINT_INDEX, oid: GIT_OID_NONE },
+    );
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      encodeGitQueryPage({
+        flags: 0,
+        totalHint: 0n,
+        nextCursor: { kind: "start" },
+        delivery: {
+          kind: "transfer",
+          descriptor: queryTransfer(
+            YAS_FAMILY_GIT,
+            YAS_GIT_QUERY_CONTENT_KIND,
+            128n * 1024n,
+          ),
+        },
+        extensions: [],
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    const file = encodeGitQueryRecord(
+      decodeGitPatchFileRecord(fromHex(vector("git.patch_file.payload"))),
+    );
+    pushQueryMessages(transport, YAS_GIT_MAX_QUERY_RECORDS, (i) =>
+      i === 0
+        ? file
+        : encodeGitQueryRecord({ kind: "patch-gap", oldLine: i, newLine: i }),
+    );
+    expect((await patch).records).toHaveLength(YAS_GIT_MAX_QUERY_RECORDS);
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    connection.close();
+    git.dispose();
+  });
+
+  function pushQueryMessages(
+    transport: YasStreamMockTransport,
+    count: number,
+    message: (i: number) => Uint8Array,
+  ) {
+    let length = 0;
+    const events = Array.from({ length: count }, (_, i) => {
+      const data = message(i);
+      length += data.length;
+      return transferEvent(
+        YAS_TRANSFER_MESSAGE_DATA,
+        encodeTransferMessageData({
+          transferId: 2,
+          sequence: BigInt(i),
+          fragmentOffset: 0n,
+          flags: YAS_MESSAGE_START | YAS_MESSAGE_END,
+          data,
+        }),
+      );
+    });
+    events.push(endTransfer(length));
+    transport.push(concat(events));
+  }
+
+  async function openQueryStream(
+    family: number,
+    operation: number,
+    contentKind: number,
+  ) {
+    const stream = await connectedStream(
+      [
+        { family: YAS_FAMILY_TRANSFER, versions: [1] },
+        { family, versions: [1] },
+      ],
+      [
+        ...defaultFamilyDescriptors().slice(0, 2),
+        familyDescriptor(family, [[1, YAS_CLASS_REQUEST, operation]]),
+      ],
+    );
+    const page = {
+      flags: 0,
+      totalHint: 0n,
+      nextCursor: new Uint8Array(),
+      delivery: {
+        kind: "transfer" as const,
+        descriptor: queryTransfer(family, contentKind, 1024n * 1024n),
+      },
+      extensions: [],
+    };
+    return { ...stream, page };
+  }
+
+  async function gitQueryStream(kind: "blob" | "patch") {
+    const { transport, connection, page } = await openQueryStream(
+      YAS_FAMILY_GIT,
+      YAS_GIT_QUERY,
+      YAS_GIT_QUERY_CONTENT_KIND,
+    );
+    const repo = new YasGitRepository(
+      new YasGitClient(connection),
+      decodeGitOpenResult(fromHex(vector("git.open_result.payload"))),
+    );
+    const query = repo.query(
+      decodeGitQuery(fromHex(vector(`git.${kind}_query.payload`))).body,
+    );
+    return {
+      transport,
+      connection,
+      repo,
+      query,
+      page: { ...page, nextCursor: { kind: "start" as const } },
+    };
+  }
+
+  it("releases Git page credit before records() and isolates concurrent readers", async () => {
+    const { transport, connection, query, page } =
+      await gitQueryStream("patch");
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      encodeGitQueryPage(page),
+      YAS_STATUS_OK,
+      true,
+    );
+    const result = await query;
+    const row = decodeGitPatchRowRecord(
+      fromHex(vector("git.patch_row.payload")),
+    );
+    pushQueryMessages(transport, 2, () => encodeGitQueryRecord(row));
+    await vi.waitFor(() =>
+      connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release(),
+    );
+    const [a, b] = await Promise.all([result.records(), result.records()]);
+    expect(a).toEqual([row, row]);
+    if (a[0]?.kind !== "patch-row") throw new Error("expected row");
+    a[0].newText.fill(0);
+    expect(b).toEqual([row, row]);
+    connection.close();
+  });
+
+  it("drains a Git blob even if the caller only inspects its metadata", async () => {
+    const { transport, connection, query, page, repo } =
+      await gitQueryStream("blob");
+    const blob = decodeGitContentRecord(
+      fromHex(vector("git.blob_content.payload")),
+      "blob",
+    );
+    const descriptor = queryTransfer(
+      YAS_FAMILY_GIT,
+      YAS_GIT_BLOB_CONTENT_KIND,
+      1024n * 1024n,
+      YAS_TRANSFER_MODE_BYTE,
+    );
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      encodeGitQueryPage({
+        ...page,
+        delivery: {
+          kind: "inline",
+          records: [
+            {
+              ...blob,
+              byteLength: 10n,
+              offset: 2n,
+              nextOffset: 5n,
+              delivery: { kind: "transfer", descriptor },
+            },
+          ],
+        },
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    const [record] = await (await query).records();
+    if (record?.kind !== "blob") throw new Error("expected blob");
+    const data = Uint8Array.of(42, 43, 44);
+    transport.push(
+      concat([
+        transferEvent(
+          YAS_TRANSFER_BYTE_DATA,
+          encodeTransferByteData({ transferId: 2, offset: 0n, data }),
+        ),
+        endTransfer(data.length),
+      ]),
+    );
+    await vi.waitFor(() =>
+      connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release(),
+    );
+    (await repo.content(record)).fill(0);
+    expect(await repo.content(record)).toEqual(data);
+    connection.close();
+  });
+
+  it("isolates paths, text and spans across reads of inline patch records", async () => {
+    const { transport, connection, query } = await gitQueryStream("patch");
+    const row = decodeGitPatchRowRecord(
+      fromHex(vector("git.patch_row.payload")),
+    );
+    const records = [
+      decodeGitPatchFileRecord(fromHex(vector("git.patch_file.payload"))),
+      row,
+      { kind: "patch-gap" as const, oldLine: 3, newLine: 4 },
+      { kind: "patch-row-fragment" as const, row, offset: 0n, more: true },
+    ];
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      encodeGitQueryPage({
+        flags: 0,
+        totalHint: 0n,
+        nextCursor: { kind: "start" },
+        delivery: { kind: "inline", records },
+        extensions: [],
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    const page = await query;
+    for (const record of await page.records()) {
+      if (record.kind === "patch-file") {
+        record.oldPath!.components[0]!.fill(0);
+        record.newPath!.components[0]!.fill(0);
+        continue;
+      }
+      if (record.kind === "patch-gap") {
+        record.newLine = 99;
+        continue;
+      }
+      const copy = record.kind === "patch-row-fragment" ? record.row : record;
+      if (copy.kind !== "patch-row") throw new Error("expected a patch row");
+      copy.oldText.fill(0);
+      copy.newText.fill(0);
+      copy.oldSpans[0]!.length = 1;
+      copy.newSpans[0]!.length = 1;
+    }
+    expect(await page.records()).toEqual(records);
+    connection.close();
+  });
+
+  function fsRoot(connection: YasConnection) {
+    return new YasFsRoot(new YasFsClient(connection), {
+      rootHandle: 1n,
+      rootRevision: 1n,
+      pathModel: 0,
+      caseBehavior: 0,
+      canonicalPath: new Uint8Array([47]),
+      extensions: [],
+    });
+  }
+
+  it.each(["FS", "LSP"])(
+    "observes RESET immediately following a %s upload Result",
+    async (name) => {
+      const fs = name === "FS";
+      const family = fs ? YAS_FAMILY_FS : YAS_FAMILY_LSP;
+      const contentKind = fs
+        ? YAS_FS_STAGED_WRITE_CONTENT_KIND
+        : YAS_LSP_BUFFER_CONTENT_KIND;
+      const { connection, transport } = await openQueryStream(
+        family,
+        fs ? YAS_FS_STAGE_WRITE : YAS_LSP_BUFFER_BEGIN,
+        contentKind,
+      );
+      const pending = fs
+        ? fsRoot(connection).stageWrite(
+            decodeFsStageWrite(fromHex(vector("fs.stage_write.payload"))),
+          )
+        : new YasLspWorkspace(
+            new YasLspClient(connection),
+            decodeLspOpenResult(fromHex(vector("lsp.open_result.payload"))),
+          ).bufferBegin(
+            decodeLspBufferBegin(fromHex(vector("lsp.buffer_begin.payload"))),
+          );
+      const result = decodeLspBufferBeginResult(
+        fromHex(vector("lsp.buffer_begin_result.payload")),
+      );
+      const encode = fs ? encodeFsStageWriteResult : encodeLspBufferBeginResult;
+      pushStreamResult(
+        transport,
+        lastStreamRequest(transport),
+        encode({
+          ...result,
+          descriptor: {
+            ...result.descriptor,
+            transferId: 2,
+            contentFamily: family,
+            contentKind,
+            receiverSendCredit: 3n,
+          },
+        }),
+        YAS_STATUS_OK,
+        true,
+      );
+      // The stage can expire or be closed before the caller resumes.
+      transport.push(
+        transferEvent(
+          YAS_TRANSFER_RESET,
+          encodeTransferReset({
+            transferId: 2,
+            status: YAS_STATUS_CANCELLED,
+            detail: new Uint8Array(),
+          }),
+        ),
+      );
+      const { transfer } = await pending;
+      expect(transfersFor(connection).get(2)).toBeUndefined();
+      await expect(transfer.write(Uint8Array.of(42))).rejects.toThrow();
+      connection.close();
+    },
+  );
+
+  it("releases an FS Transfer when the advertised file length cannot be collected", async () => {
+    const { transport, connection } = await openQueryStream(
+      YAS_FAMILY_FS,
+      YAS_FS_FETCH,
+      YAS_FS_FILE_CONTENT_KIND,
+    );
+    const fetch = fsRoot(connection).fetch({ components: [Uint8Array.of(97)] });
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      encodeFsContentResult({
+        byteLength: 1n << 54n,
+        contentHash: new Uint8Array(32),
+        delivery: "transfer",
+        descriptor: queryTransfer(
+          YAS_FAMILY_FS,
+          YAS_FS_FILE_CONTENT_KIND,
+          1024n * 1024n,
+          YAS_TRANSFER_MODE_BYTE,
+        ),
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    await expect((await fetch).bytes()).rejects.toThrow(/too large/);
+    expect(transfersFor(connection).get(2)).toBeUndefined();
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    connection.close();
+  });
+
+  it("drops buffered Git messages on a decode error after a failed CLOSE", async () => {
+    const { transport, connection, query, page } =
+      await gitQueryStream("patch");
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      encodeGitQueryPage(page),
+      YAS_STATUS_OK,
+      true,
+    );
+    const transfer = transfersFor(connection).get(2)!;
+    for (const sequence of [0n, 1n])
+      transfer.onMessageData(
+        sequence,
+        0n,
+        YAS_MESSAGE_START | YAS_MESSAGE_END,
+        Uint8Array.of(1),
+      );
+    transfer.onClose(2n, YAS_STATUS_CANCELLED, new Uint8Array());
+    await expect((await query).records()).rejects.toThrow(
+      /Git query record length/,
+    );
+    expect(transfersFor(connection).get(2)).toBeUndefined();
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    connection.close();
+  });
+
+  it("drains coalesced FS file content without sending credit after CLOSE", async () => {
+    const { transport, connection } = await openQueryStream(
+      YAS_FAMILY_FS,
+      YAS_FS_FETCH,
+      YAS_FS_FILE_CONTENT_KIND,
+    );
+    const fetch = fsRoot(connection).fetch({ components: [Uint8Array.of(97)] });
+    const data = Uint8Array.of(11, 12, 13);
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      encodeFsContentResult({
+        byteLength: BigInt(data.length),
+        contentHash: new Uint8Array(32),
+        delivery: "transfer",
+        descriptor: queryTransfer(
+          YAS_FAMILY_FS,
+          YAS_FS_FILE_CONTENT_KIND,
+          1024n * 1024n,
+          YAS_TRANSFER_MODE_BYTE,
+        ),
+      }),
+      YAS_STATUS_OK,
+      true,
+    );
+    const sent = transport.sent.length;
+    transport.push(
+      concat([
+        transferEvent(
+          YAS_TRANSFER_BYTE_DATA,
+          encodeTransferByteData({ transferId: 2, offset: 0n, data }),
+        ),
+        endTransfer(data.length),
+      ]),
+    );
+    const content = await fetch;
+    expect(transport.sent.length).toBe(sent);
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    (await content.bytes()).fill(0);
+    expect(await content.bytes()).toEqual(data);
+    connection.close();
+  });
+
+  it("accepts a full FS index as coalesced single-record batches", async () => {
+    const { transport, connection, page } = await openQueryStream(
+      YAS_FAMILY_FS,
+      YAS_FS_INDEX,
+      YAS_FS_QUERY_CONTENT_KIND,
+    );
+    const root = fsRoot(connection);
+    const count = YAS_FS_MAX_QUERY_RECORDS;
+    const query = root.index({
+      flags: 0,
+      maxResults: count,
+      cursor: new Uint8Array(),
+    });
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      encodeFsQueryPage(page),
+      YAS_STATUS_OK,
+      true,
+    );
+    const { records } = decodeFsQueryRecordBatch(
+      fromHex(vector("fs.query.batch.payload")),
+    );
+    const sent = transport.sent.length;
+    pushQueryMessages(transport, count, (firstRecordIndex) =>
+      encodeFsQueryRecordBatch({ firstRecordIndex, records }),
+    );
+    expect(await (await query).records()).toHaveLength(count);
+    expect(transport.sent.length).toBe(sent);
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    connection.close();
+  });
+
+  async function openSingleSlotLspStream() {
+    const limits = canonicalFamilyLimits(YAS_FAMILY_LSP);
+    limits.find((l) => l.tag === YAS_LSP_LIMIT_MAX_CONCURRENT_QUERIES)!.value =
+      new YasWriter().u32(1).finish();
+    const { transport, connection } = await connectedStream(
+      [
+        { family: YAS_FAMILY_TRANSFER, versions: [1] },
+        { family: YAS_FAMILY_LSP, versions: [1] },
+      ],
+      [
+        ...defaultFamilyDescriptors().slice(0, 2),
+        familyDescriptor(
+          YAS_FAMILY_LSP,
+          [
+            [1, YAS_CLASS_REQUEST, YAS_LSP_OPEN],
+            [2, YAS_CLASS_EVENT, YAS_LSP_CLOSED],
+            [1, YAS_CLASS_REQUEST, YAS_LSP_QUERY],
+          ],
+          0,
+          limits,
+        ),
+      ],
+    );
+    const client = new YasLspClient(connection);
+    const other = new YasLspClient(connection);
+    const workspace = new YasLspWorkspace(
+      client,
+      decodeLspOpenResult(fromHex(vector("lsp.open_result.payload"))),
+    );
+    const body = decodeLspQuery(fromHex(vector("lsp.query.payload"))).body;
+    const query = () => workspace.query(body);
+    const open = (owner = other) =>
+      owner.open(decodeLspOpen(fromHex(vector("lsp.open.payload"))));
+    return { transport, connection, client, other, workspace, query, open };
+  }
+
+  it("observes LSP CLOSED immediately following the OPEN Result", async () => {
+    const { transport, connection, client, other, open } =
+      await openSingleSlotLspStream();
+    const opening = open();
+    const result = fromHex(vector("lsp.open_result.payload"));
+    const closed = {
+      ...decodeLspClosed(fromHex(vector("lsp.closed.payload"))),
+      workspaceHandle: decodeLspOpenResult(result).workspaceHandle,
+    };
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      result,
+      YAS_STATUS_OK,
+      true,
+    );
+    transport.push(
+      frameForByteStream(
+        encodeYasFrame({
+          family: YAS_FAMILY_LSP,
+          class: YAS_CLASS_EVENT,
+          kind: YAS_LSP_CLOSED,
+          payload: encodeLspClosed(closed),
+          sensitive: true,
+        }),
+      ),
+    );
+    const workspace = await opening;
+    const listener = vi.fn();
+    workspace.onClosed(listener);
+    expect(listener).toHaveBeenCalledExactlyOnceWith(closed);
+    client.dispose();
+    other.dispose();
+    connection.close();
+  });
+
+  it("shares LSP slots across OPEN and QUERY before reserving credit", async () => {
+    const { transport, connection, client, other, query, open } =
+      await openSingleSlotLspStream();
+    const first = query();
+    const request = lastStreamRequest(transport);
+    const sent = transport.sent.length;
+    const opening = open();
+    const last = query();
+    expect(transport.sent).toHaveLength(sent);
+    connection.receiveBudget.reserveExact(15n * 1024n * 1024n).release();
+
+    pushStreamResult(
+      transport,
+      request,
+      new Uint8Array(),
+      YAS_STATUS_NOT_FOUND,
+      true,
+    );
+    await expect(first).rejects.toMatchObject({ status: YAS_STATUS_NOT_FOUND });
+    expect(transport.sent).toHaveLength(sent + 1);
+    const second = lastStreamRequest(transport);
+    expect(second.kind).toBe(YAS_LSP_OPEN);
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    pushStreamResult(
+      transport,
+      second,
+      fromHex(vector("lsp.open_result.payload")),
+      YAS_STATUS_OK,
+      true,
+    );
+    await opening;
+    expect(transport.sent).toHaveLength(sent + 2);
+    const third = lastStreamRequest(transport);
+    expect(third.kind).toBe(YAS_LSP_QUERY);
+    pushStreamResult(
+      transport,
+      third,
+      fromHex(vector("lsp.query_page.payload")),
+      YAS_STATUS_OK,
+      true,
+    );
+    expect(await (await last).records()).toHaveLength(1);
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    connection.close();
+    client.dispose();
+    other.dispose();
+  });
+
+  it("rejects queued LSP requests when their owners close before admission", async () => {
+    const { transport, connection, client, other, workspace, query, open } =
+      await openSingleSlotLspStream();
+    const active = open(client);
+    const request = lastStreamRequest(transport);
+    const sent = transport.sent.length;
+    const queued = Promise.allSettled([query(), open()]);
+    workspace.invalidate();
+    other.dispose();
+    const settled = await Promise.race([
+      queued,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 0)),
+    ]);
+    expect(transport.sent).toHaveLength(sent);
+    pushStreamResult(
+      transport,
+      request,
+      new Uint8Array(),
+      YAS_STATUS_NOT_FOUND,
+      true,
+    );
+    await expect(active).rejects.toMatchObject({
+      status: YAS_STATUS_NOT_FOUND,
+    });
+    connection.close();
+    client.dispose();
+    const cancelled = {
+      status: "rejected",
+      reason: { status: YAS_STATUS_CANCELLED },
+    };
+    expect(settled).toMatchObject([cancelled, cancelled]);
+  });
+
+  it("accepts a full LSP page as coalesced single-symbol messages", async () => {
+    const { transport, connection, page } = await openQueryStream(
+      YAS_FAMILY_LSP,
+      YAS_LSP_QUERY,
+      YAS_LSP_QUERY_CONTENT_KIND,
+    );
+    const workspace = new YasLspWorkspace(
+      new YasLspClient(connection),
+      decodeLspOpenResult(fromHex(vector("lsp.open_result.payload"))),
+    );
+    const count = YAS_LSP_MAX_QUERY_RECORDS;
+    const query = workspace.query(
+      { kind: "workspace-symbols", query: "x" },
+      { maxRecords: count },
+    );
+    pushStreamResult(
+      transport,
+      lastStreamRequest(transport),
+      encodeLspQueryPage({ ...page, queryStatus: YAS_STATUS_OK, detail: "" }),
+      YAS_STATUS_OK,
+      true,
+    );
+    const symbol = encodeLspQueryRecord(
+      decodeLspSymbolRecord(fromHex(vector("lsp.symbol.payload"))),
+    );
+    const sent = transport.sent.length;
+    pushQueryMessages(transport, count, () => symbol);
+    const result = await query;
+    const records = await result.records();
+    expect(records).toHaveLength(count);
+    const first = records[0];
+    if (first?.kind !== "symbol") throw new Error("expected symbol");
+    first.range.start.line++;
+    expect((await result.records())[0]).toEqual(
+      decodeLspSymbolRecord(fromHex(vector("lsp.symbol.payload"))),
+    );
+    expect(transport.sent.length).toBe(sent);
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    connection.close();
+  });
+
+  it.each([40 * 1024, 32])(
+    "accepts coalesced Git text content in %i-byte chunks before the consumer runs",
+    async (chunkSize) => {
+      const { transport, connection, git, repo } = await openGitStream();
+      const patch = repo.patch(
+        { kind: GIT_ENDPOINT_EMPTY, oid: GIT_OID_NONE },
+        { kind: GIT_ENDPOINT_INDEX, oid: GIT_OID_NONE },
+        { flags: GIT_PATCH_TEXT },
+      );
+      const data = Uint8Array.from({ length: 40 * 1024 }, (_, i) => i % 251);
+      const length = BigInt(data.length);
+      pushStreamResult(
+        transport,
+        lastStreamRequest(transport),
+        encodeGitQueryPage({
+          flags: 0,
+          totalHint: 0n,
+          nextCursor: { kind: "start" },
+          delivery: {
+            kind: "inline",
+            records: [
+              {
+                kind: "patch",
+                object: { algorithm: 1, bytes: new Uint8Array(32).fill(1) },
+                byteLength: length,
+                offset: 0n,
+                nextOffset: length,
+                delivery: {
+                  kind: "transfer",
+                  descriptor: {
+                    ...queryTransfer(
+                      YAS_FAMILY_GIT,
+                      YAS_GIT_PATCH_CONTENT_KIND,
+                      131072n,
+                      YAS_TRANSFER_MODE_BYTE,
+                    ),
+                    maxChunkBytes: chunkSize,
+                  },
+                },
+              },
+            ],
+          },
+          extensions: [],
+        }),
+        YAS_STATUS_OK,
+        true,
+      );
+      const sent = transport.sent.length;
+      const events = [];
+      for (let offset = 0; offset < data.length; offset += chunkSize) {
+        events.push(
+          transferEvent(
+            YAS_TRANSFER_BYTE_DATA,
+            encodeTransferByteData({
+              transferId: 2,
+              offset: BigInt(offset),
+              data: data.subarray(offset, offset + chunkSize),
+            }),
+          ),
+        );
+      }
+      transport.push(concat([...events, endTransfer(data.length)]));
+      expect(transport.sent.length).toBe(sent);
+      expect((await patch).text).toEqual(data);
+      connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+      connection.close();
+      git.dispose();
+    },
+  );
+
+  it("cancels a Git patch and reclaims credit without AbortSignal.any", async ({
+    onTestFinished,
+  }) => {
+    vi.stubGlobal("AbortSignal", { ...AbortSignal, any: undefined });
+    onTestFinished(() => vi.unstubAllGlobals());
+    const { transport, connection, git, repo } = await openGitStream();
+    const controller = new AbortController();
+    const patch = repo.patch(
+      { kind: GIT_ENDPOINT_EMPTY, oid: GIT_OID_NONE },
+      { kind: GIT_ENDPOINT_INDEX, oid: GIT_OID_NONE },
+      { signal: controller.signal },
+    );
+    const query = lastStreamRequest(transport);
+    expect(query.kind).toBe(YAS_GIT_QUERY);
+    controller.abort();
+    await expect(patch).rejects.toMatchObject({ cancelled: true });
+    const cancel = lastStreamRequest(transport);
+    expect(cancel).toMatchObject({
+      family: YAS_FAMILY_CORE,
+      kind: YAS_CORE_CANCEL,
+    });
+    expect(decodeCancel(cancel.payload)).toBe(query.requestId);
+    const released = new Promise<void>((resolve) => {
+      const unsubscribe = connection.receiveBudget.onCapacityAvailable(() => {
+        unsubscribe();
+        resolve();
+      });
+    });
+    pushStreamResult(transport, cancel, new Uint8Array());
+    pushStreamResult(
+      transport,
+      query,
+      new Uint8Array(),
+      YAS_STATUS_CANCELLED,
+      true,
+    );
+    await released;
+    connection.receiveBudget.reserveExact(16n * 1024n * 1024n).release();
+    expect(connection.ready).toBe(true);
+    connection.close();
+    git.dispose();
+  });
+
+  it("does not cancel a decoded Result before its promise settles", async () => {
+    const { transport, connection } = await connected();
+    const controller = new AbortController();
+    const request = connection.requestDecoded(
+      YAS_FAMILY_CORE,
+      YAS_CORE_PING,
+      encodePing(1n),
+      decodePingResult,
+      false,
+      controller.signal,
+    );
+    const ping = lastRequest(transport);
+    pushResult(transport, ping, fromHex(vector("core.ping_result.payload")));
+    controller.abort();
+    expect(lastRequest(transport)).toEqual(ping);
+    await request;
+    connection.close();
   });
 
   it("reports every rejected Request to failure listeners", async () => {

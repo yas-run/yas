@@ -9,8 +9,8 @@
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::model::{
@@ -63,8 +63,13 @@ impl Cancel {
 }
 
 /// Environment-tunable budgets (docs/git.md limits table).
+#[derive(Clone)]
 pub struct Budgets {
     pub blob_max: u64,
+    /// Largest side a structured patch reads. It is well above `blob_max`
+    /// because these patches page, but a commit can still name an object
+    /// larger than the memory available to the server.
+    pub patch_blob_max: u64,
     pub log_default: usize,
     pub log_max: usize,
     pub entries_max: usize,
@@ -74,6 +79,9 @@ pub struct Budgets {
     /// partial view. A big worktree holds far more entries than final status
     /// records, so this is generous and independent of `entries_max`.
     pub untracked_scan_max: usize,
+    /// The same bound for structured patches, which fail when they reach it
+    /// because a cursor cannot resume a partial walk.
+    pub patch_scan_max: usize,
     /// Unmatched add/delete candidate pairs the similarity rename pass
     /// will consider before falling back to the exact-oid join and
     /// reporting `RENAME_LIMIT`. git's own guard, under its own name
@@ -100,12 +108,14 @@ impl Default for Budgets {
     fn default() -> Self {
         Budgets {
             blob_max: env_u64("YAS_GIT_BLOB_MAX", 16 * 1024 * 1024),
+            patch_blob_max: env_u64("YAS_GIT_PATCH_BLOB_MAX", 128 * 1024 * 1024),
             log_default: 256,
             log_max: env_u64("YAS_GIT_LOG_MAX", 4096) as usize,
             entries_max: env_u64("YAS_GIT_ENTRIES_MAX", 10_000) as usize,
             walk_max: env_u64("YAS_GIT_WALK_MAX", 100_000) as usize,
             bytes_max: env_u64("YAS_GIT_BYTES_MAX", 8 * 1024 * 1024) as usize,
             untracked_scan_max: env_u64("YAS_GIT_UNTRACKED_SCAN_MAX", 1_000_000) as usize,
+            patch_scan_max: env_u64("YAS_GIT_PATCH_SCAN_MAX", 10_000_000) as usize,
             rename_limit: env_u64("YAS_GIT_RENAME_LIMIT", 1_000) as usize,
             blame_lines_max: env_u64("YAS_GIT_BLAME_LINES_MAX", 50_000).max(1) as u32,
             max_log_subs: env_u64("YAS_GIT_MAX_LOG_SUBS", 64) as usize,
@@ -146,11 +156,14 @@ pub(crate) struct RepoInfo {
 /// A discovered repository, cheaply sharable across threads. Each request
 /// handler materializes its own thread-local `gix::Repository`.
 pub struct RepoHandle {
-    shared: Arc<gix::ThreadSafeRepository>,
+    shared: Arc<RwLock<gix::ThreadSafeRepository>>,
     pub budgets: Arc<Budgets>,
     /// Merge bases memoized by oid pair, shared across every handler and
     /// the state engine (docs/design/git.md: memoize by oid pair).
     pub(crate) merge_memo: Arc<crate::requests::MergeMemo>,
+    /// In-progress structured patches, oldest first. Clones servicing later
+    /// pages share them, independent opens (including other sessions) do not.
+    patches: Arc<std::sync::Mutex<Vec<diffs::PatchContinuation>>>,
     /// Object-cache size hint, computed once from the index.
     cache_hint: Arc<std::sync::OnceLock<usize>>,
     /// Canonical git directory — the cross-open sharing key: opens of one
@@ -164,6 +177,7 @@ impl Clone for RepoHandle {
             shared: self.shared.clone(),
             budgets: self.budgets.clone(),
             merge_memo: self.merge_memo.clone(),
+            patches: self.patches.clone(),
             cache_hint: self.cache_hint.clone(),
             gitdir: self.gitdir.clone(),
         }
@@ -171,16 +185,25 @@ impl Clone for RepoHandle {
 }
 
 impl RepoHandle {
-    pub(crate) fn local(&self) -> gix::Repository {
-        self.sized(self.shared.to_thread_local())
+    /// Publish the new config to every open before the engine sends a
+    /// snapshot. In-flight queries keep their own thread-local repository.
+    fn refresh(&self, start: &Path) -> Option<gix::Repository> {
+        let fresh = gix::ThreadSafeRepository::discover(start).ok()?;
+        // If this checkout disappeared, discovery could find a parent repo.
+        if canonical(fresh.git_dir()) != *self.gitdir {
+            return None;
+        }
+        *self.shared.write().unwrap() = fresh;
+        Some(self.local())
     }
 
-    /// Size `repo`'s object cache: gix leaves it unset, so tree-heavy
+    /// Size the local object cache: gix leaves it unset, so tree-heavy
     /// handlers (flatten, log path filters, status) re-inflate the same
     /// delta chains on every access. Sized once per repo from the index —
     /// gix's own tree-diff sizing hint — with a floor for repos whose
     /// hint would be too small to hold real trees.
-    pub(crate) fn sized(&self, mut repo: gix::Repository) -> gix::Repository {
+    pub(crate) fn local(&self) -> gix::Repository {
+        let mut repo = self.shared.read().unwrap().to_thread_local();
         let bytes = *self.cache_hint.get_or_init(|| {
             repo.index_or_empty()
                 .map(|index| repo.compute_object_cache_size_for_tree_diffs(&index))
@@ -199,7 +222,7 @@ impl RepoHandle {
 /// engine. Entries hold weak refs: the last close frees the repository.
 struct SharedRepo {
     gitdir: Arc<std::path::PathBuf>,
-    repo: std::sync::Weak<gix::ThreadSafeRepository>,
+    repo: std::sync::Weak<RwLock<gix::ThreadSafeRepository>>,
     budgets: std::sync::Weak<Budgets>,
     merge_memo: std::sync::Weak<crate::requests::MergeMemo>,
     cache_hint: std::sync::Weak<std::sync::OnceLock<usize>>,
@@ -211,6 +234,7 @@ impl SharedRepo {
             shared: self.repo.upgrade()?,
             budgets: self.budgets.upgrade()?,
             merge_memo: self.merge_memo.upgrade()?,
+            patches: Default::default(),
             cache_hint: self.cache_hint.upgrade()?,
             gitdir: self.gitdir.clone(),
         })
@@ -302,9 +326,10 @@ pub(crate) fn open_path(path: &Path) -> Result<(RepoHandle, RepoInfo), (u8, Stri
         Some(handle) => handle,
         None => {
             let handle = RepoHandle {
-                shared: Arc::new(shared),
+                shared: Arc::new(RwLock::new(shared)),
                 budgets: Arc::new(Budgets::default()),
                 merge_memo: Arc::new(crate::requests::MergeMemo::default()),
+                patches: Default::default(),
                 cache_hint: Arc::new(std::sync::OnceLock::new()),
                 gitdir: Arc::new(gitdir.clone()),
             };

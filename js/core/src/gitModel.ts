@@ -10,6 +10,7 @@ export const GIT_STATUS_BUDGET = 6;
 export const GIT_STATUS_INVALID = 7;
 export const GIT_STATUS_CANCELLED = 8;
 export const GIT_STATUS_OTHER = 9;
+export const GIT_STATUS_STALE = 10;
 export const GIT_STATUS_CONFLICT = 11;
 export const GIT_STATUS_NO_MERGE_BASE = 12;
 
@@ -190,6 +191,7 @@ export interface GitRequestOptions {
 export interface GitLogWatchOptions {
   flags?: number;
   limit?: number;
+  path?: string;
   /** Zero uses the server default; otherwise 1..65535 milliseconds. */
   refsLatencyMs?: number;
   statusLatencyMs?: number;
@@ -215,6 +217,8 @@ export function gitStatusText(status: number): string {
       return "cancelled";
     case GIT_STATUS_OTHER:
       return "backend error";
+    case GIT_STATUS_STALE:
+      return "stale";
     case GIT_STATUS_CONFLICT:
       return "conflict";
     case GIT_STATUS_NO_MERGE_BASE:

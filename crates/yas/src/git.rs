@@ -865,11 +865,23 @@ pub enum QueryCursor {
     #[default]
     Start,
     LogFrontier(Vec<ObjectId>),
+    LogFollow {
+        objects: Vec<ObjectId>,
+        path: FsPath,
+    },
+    /// Opaque continuation scoped to the same repository handle and LOG body.
+    LogToken(u64),
     Path(FsPath),
     PlatformPath(Vec<u8>),
     Patch {
         path: FsPath,
         position: u64,
+    },
+    PatchFragment {
+        path: FsPath,
+        position: u64,
+        offset: u64,
+        snapshot: u64,
     },
     Position(u64),
 }
@@ -878,13 +890,17 @@ impl Encode for QueryCursor {
     fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
         match self {
             Self::Start => return Ok(()),
-            Self::LogFrontier(objects) => {
+            Self::LogFrontier(objects) | Self::LogFollow { objects, .. } => {
                 if objects.is_empty()
                     || objects.len() > crate::schema::git::MAX_QUERY_ENDPOINTS as usize
                 {
                     return Err(Error::Invalid("Git log frontier count"));
                 }
-                out.push(crate::schema::git::CURSOR_LOG_FRONTIER as u8);
+                out.push(if matches!(self, Self::LogFollow { .. }) {
+                    crate::schema::git::CURSOR_LOG_FOLLOW as u8
+                } else {
+                    crate::schema::git::CURSOR_LOG_FRONTIER as u8
+                });
                 out.extend_from_slice(&[0; 3]);
                 put_len_u16(out, objects.len())?;
                 put_u16(out, 0);
@@ -896,6 +912,18 @@ impl Encode for QueryCursor {
                     }
                     object.encode_into(out)?;
                 }
+                if let Self::LogFollow { path, .. } = self {
+                    if path.components.is_empty() {
+                        return Err(Error::Invalid("empty Git log follow path"));
+                    }
+                    put_bytes_u32(out, &path.encode()?)?;
+                }
+            }
+            Self::LogToken(token) => {
+                handle(*token, "zero Git log token")?;
+                out.push(crate::schema::git::CURSOR_LOG_TOKEN as u8);
+                out.extend_from_slice(&[0; 3]);
+                put_u64(out, *token);
             }
             Self::Path(path) => {
                 if path.components.is_empty() {
@@ -911,14 +939,29 @@ impl Encode for QueryCursor {
                 out.extend_from_slice(&[0; 3]);
                 put_bytes_u32(out, path)?;
             }
-            Self::Patch { path, position } => {
+            Self::Patch { path, position } | Self::PatchFragment { path, position, .. } => {
                 if path.components.is_empty() {
                     return Err(Error::Invalid("empty Git patch cursor path"));
                 }
-                out.push(crate::schema::git::CURSOR_PATCH as u8);
+                let fragment = matches!(self, Self::PatchFragment { .. });
+                out.push(if fragment {
+                    crate::schema::git::CURSOR_PATCH_FRAGMENT as u8
+                } else {
+                    crate::schema::git::CURSOR_PATCH as u8
+                });
                 out.extend_from_slice(&[0; 3]);
                 put_bytes_u32(out, &path.encode()?)?;
                 put_u64(out, *position);
+                if let Self::PatchFragment {
+                    offset, snapshot, ..
+                } = self
+                {
+                    if *offset == 0 {
+                        return Err(Error::Invalid("zero Git patch fragment offset"));
+                    }
+                    put_u64(out, *offset);
+                    put_u64(out, *snapshot);
+                }
             }
             Self::Position(position) => {
                 out.push(crate::schema::git::CURSOR_POSITION as u8);
@@ -941,7 +984,10 @@ impl Decode for QueryCursor {
             return Err(Error::Invalid("Git query cursor reserved bytes"));
         }
         let value = match kind {
-            value if value == crate::schema::git::CURSOR_LOG_FRONTIER as u8 => {
+            value
+                if value == crate::schema::git::CURSOR_LOG_FRONTIER as u8
+                    || value == crate::schema::git::CURSOR_LOG_FOLLOW as u8 =>
+            {
                 let count = usize::from(decoder.u16()?);
                 if decoder.u16()? != 0
                     || count == 0
@@ -954,7 +1000,17 @@ impl Decode for QueryCursor {
                 for _ in 0..count {
                     objects.push(ObjectId::decode_from(&mut decoder)?);
                 }
-                Self::LogFrontier(objects)
+                if value == crate::schema::git::CURSOR_LOG_FOLLOW as u8 {
+                    Self::LogFollow {
+                        objects,
+                        path: FsPath::decode(decoder.len_bytes_u32()?)?,
+                    }
+                } else {
+                    Self::LogFrontier(objects)
+                }
+            }
+            value if value == crate::schema::git::CURSOR_LOG_TOKEN as u8 => {
+                Self::LogToken(decoder.u64()?)
             }
             value if value == crate::schema::git::CURSOR_PATH as u8 => {
                 Self::Path(FsPath::decode(decoder.len_bytes_u32()?)?)
@@ -966,6 +1022,14 @@ impl Decode for QueryCursor {
                 path: FsPath::decode(decoder.len_bytes_u32()?)?,
                 position: decoder.u64()?,
             },
+            value if value == crate::schema::git::CURSOR_PATCH_FRAGMENT as u8 => {
+                Self::PatchFragment {
+                    path: FsPath::decode(decoder.len_bytes_u32()?)?,
+                    position: decoder.u64()?,
+                    offset: decoder.u64()?,
+                    snapshot: decoder.u64()?,
+                }
+            }
             value if value == crate::schema::git::CURSOR_POSITION as u8 => {
                 Self::Position(decoder.u64()?)
             }
@@ -1043,18 +1107,61 @@ pub enum QueryBody {
     Worktrees,
 }
 
+fn cursor_opt_in(
+    extensions: &Extensions,
+    tag: u16,
+    allowed: bool,
+    error: &'static str,
+) -> Result<bool> {
+    let Some(option) = extensions.0.iter().find(|entry| entry.tag == tag) else {
+        return Ok(false);
+    };
+    if !allowed || option.required || !option.value.is_empty() {
+        return Err(Error::Invalid(error));
+    }
+    Ok(true)
+}
+
 impl QueryBody {
+    fn log_token_opt_in(&self, extensions: &Extensions) -> Result<bool> {
+        cursor_opt_in(
+            extensions,
+            crate::schema::git::LOG_TOKEN_EXTENSION as u16,
+            matches!(self, Self::Log { .. }),
+            "Git LOG token extension",
+        )
+    }
+
+    fn patch_fragment_opt_in(&self, extensions: &Extensions) -> Result<bool> {
+        cursor_opt_in(
+            extensions,
+            crate::schema::git::PATCH_FRAGMENT_EXTENSION as u16,
+            matches!(self, Self::Patch { flags, .. } if flags & crate::schema::git::PATCH_TEXT as u16 == 0),
+            "Git PATCH fragment extension",
+        )
+    }
+
     fn accepts_cursor(&self, cursor: &QueryCursor) -> bool {
         matches!(cursor, QueryCursor::Start)
             || matches!(
                 (self, cursor),
-                (Self::Log { .. }, QueryCursor::LogFrontier(_))
-                    | (
-                        Self::Tree { .. } | Self::Diff { .. } | Self::Index { .. },
-                        QueryCursor::Path(_)
-                    )
-                    | (Self::Patch { .. }, QueryCursor::Patch { .. })
-                    | (Self::Discover { .. }, QueryCursor::PlatformPath(_))
+                (Self::Log { flags, path: Some(_), .. }, QueryCursor::LogFollow { .. })
+                    if flags & crate::schema::git::LOG_FOLLOW as u16 != 0
+            )
+            || matches!(
+                (self, cursor),
+                (Self::Patch { flags, .. }, QueryCursor::Patch { .. } | QueryCursor::PatchFragment { .. })
+                    if flags & crate::schema::git::PATCH_TEXT as u16 == 0
+            )
+            || matches!(
+                (self, cursor),
+                (
+                    Self::Log { .. },
+                    QueryCursor::LogFrontier(_) | QueryCursor::LogToken(_)
+                ) | (
+                    Self::Tree { .. } | Self::Diff { .. } | Self::Index { .. },
+                    QueryCursor::Path(_)
+                ) | (Self::Discover { .. }, QueryCursor::PlatformPath(_))
                     | (
                         Self::Blame { .. } | Self::Reflog { .. } | Self::Worktrees,
                         QueryCursor::Position(_)
@@ -1421,6 +1528,26 @@ impl Decode for QueryBody {
     }
 }
 
+/// Allow LOG tokens and historical paths on LOG_FOLLOW cursors.
+/// For WATCH_QUERY, use the StateWatch extensions.
+pub fn log_token_extension() -> Extension {
+    Extension {
+        tag: crate::schema::git::LOG_TOKEN_EXTENSION as u16,
+        required: false,
+        value: Vec::new(),
+    }
+}
+
+/// Allow a structured PATCH to split a row across pages.
+/// For WATCH_QUERY, use the StateWatch extensions.
+pub fn patch_fragment_extension() -> Extension {
+    Extension {
+        tag: crate::schema::git::PATCH_FRAGMENT_EXTENSION as u16,
+        required: false,
+        value: Vec::new(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query {
     pub repository_handle: u64,
@@ -1429,6 +1556,27 @@ pub struct Query {
     pub initial_receive_credit: u64,
     pub body: QueryBody,
     pub extensions: Extensions,
+}
+
+impl Query {
+    /// Replaying either extended LOG cursor establishes support.
+    pub fn supports_log_tokens(&self) -> bool {
+        matches!(
+            self.cursor,
+            QueryCursor::LogToken(_) | QueryCursor::LogFollow { .. }
+        ) || self
+            .body
+            .log_token_opt_in(&self.extensions)
+            .unwrap_or(false)
+    }
+
+    pub fn supports_patch_fragments(&self) -> bool {
+        matches!(self.cursor, QueryCursor::PatchFragment { .. })
+            || self
+                .body
+                .patch_fragment_opt_in(&self.extensions)
+                .unwrap_or(false)
+    }
 }
 
 impl Encode for Query {
@@ -1458,6 +1606,8 @@ impl Encode for Query {
                 MAX_QUERY_RECORDS as u64,
             ));
         }
+        self.body.log_token_opt_in(&self.extensions)?;
+        self.body.patch_fragment_opt_in(&self.extensions)?;
         reject_unknown_required(&self.extensions, &[])?;
         put_u64(out, self.repository_handle);
         put_u16(out, self.max_records);
@@ -2171,6 +2321,56 @@ impl Decode for PatchRowRecord {
     }
 }
 
+/// One nonempty slice of a logical row, measured in bytes of old text
+/// followed by new text. Both line numbers are repeated on every page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchRowFragmentRecord {
+    pub offset: u64,
+    pub more: bool,
+    pub row: PatchRowRecord,
+}
+
+impl PatchRowFragmentRecord {
+    fn validate(&self) -> Result<()> {
+        let bytes = self.row.old_text.len() as u64 + self.row.new_text.len() as u64;
+        if bytes == 0 || (self.offset == 0 && !self.more) {
+            return Err(Error::Invalid("Git patch row fragment"));
+        }
+        self.offset
+            .checked_add(bytes)
+            .ok_or(Error::LengthOverflow)?;
+        Ok(())
+    }
+}
+
+impl Encode for PatchRowFragmentRecord {
+    fn encode_to(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.validate()?;
+        put_u64(out, self.offset);
+        out.push(u8::from(self.more));
+        out.extend_from_slice(&[0; 3]);
+        self.row.encode_to(out)
+    }
+}
+
+impl Decode for PatchRowFragmentRecord {
+    fn decode(input: &[u8]) -> Result<Self> {
+        let mut decoder = Decoder::new(input);
+        let offset = decoder.u64()?;
+        let more = decoder.u8()?;
+        if more > 1 || decoder.take(3)? != [0; 3] {
+            return Err(Error::Invalid("Git patch row fragment flags"));
+        }
+        let value = Self {
+            offset,
+            more: more != 0,
+            row: PatchRowRecord::decode(decoder.rest())?,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PatchGapRecord {
     pub old_line: u32,
@@ -2547,6 +2747,7 @@ pub enum QueryRecord {
     PatchContent(ContentRecord),
     PatchFile(PatchFileRecord),
     PatchRow(PatchRowRecord),
+    PatchRowFragment(PatchRowFragmentRecord),
     PatchGap(PatchGapRecord),
     PatchBase(PatchBaseRecord),
     IndexEntry(IndexEntryRecord),
@@ -2574,6 +2775,10 @@ impl QueryRecord {
             ),
             Self::PatchFile(value) => (crate::schema::git::RESULT_PATCH_FILE, value.encode()?),
             Self::PatchRow(value) => (crate::schema::git::RESULT_PATCH_ROW, value.encode()?),
+            Self::PatchRowFragment(value) => (
+                crate::schema::git::RESULT_PATCH_ROW_FRAGMENT,
+                value.encode()?,
+            ),
             Self::PatchGap(value) => (crate::schema::git::RESULT_PATCH_GAP, value.encode()?),
             Self::PatchBase(value) => (crate::schema::git::RESULT_PATCH_BASE, value.encode()?),
             Self::IndexEntry(value) => (crate::schema::git::RESULT_INDEX_ENTRY, value.encode()?),
@@ -2584,7 +2789,7 @@ impl QueryRecord {
         };
         Ok(TypedRecord {
             kind: kind as u16,
-            required: false,
+            required: matches!(self, Self::PatchRowFragment(_)),
             body,
         })
     }
@@ -2623,6 +2828,9 @@ impl QueryRecord {
             }
             kind if kind == crate::schema::git::RESULT_PATCH_ROW as u16 => {
                 Self::PatchRow(PatchRowRecord::decode(&value.body)?)
+            }
+            kind if kind == crate::schema::git::RESULT_PATCH_ROW_FRAGMENT as u16 => {
+                Self::PatchRowFragment(PatchRowFragmentRecord::decode(&value.body)?)
             }
             kind if kind == crate::schema::git::RESULT_PATCH_GAP as u16 => {
                 Self::PatchGap(PatchGapRecord::decode(&value.body)?)
@@ -2808,9 +3016,23 @@ pub struct WatchQuery {
 }
 
 impl WatchQuery {
+    pub fn supports_log_tokens(&self) -> bool {
+        self.body
+            .log_token_opt_in(&self.state.extensions)
+            .unwrap_or(false)
+    }
+
+    pub fn supports_patch_fragments(&self) -> bool {
+        self.body
+            .patch_fragment_opt_in(&self.state.extensions)
+            .unwrap_or(false)
+    }
+
     /// WATCH_QUERY accepts the same settle-delay extensions as WATCH. Ref
     /// prefixes and status classes are intrinsic to the query, not overrides.
     pub fn options(&self) -> Result<WatchOptions> {
+        self.body.log_token_opt_in(&self.state.extensions)?;
+        self.body.patch_fragment_opt_in(&self.state.extensions)?;
         let supported = [
             crate::schema::git::WATCH_REFS_SETTLE_MS_EXTENSION as u16,
             crate::schema::git::WATCH_STATUS_SETTLE_MS_EXTENSION as u16,
@@ -4330,12 +4552,23 @@ mod tests {
         }
         assert_eq!(QueryCursor::decode(&[]).unwrap(), QueryCursor::Start);
         for cursor in [
+            QueryCursor::LogToken(u64::MAX),
             QueryCursor::LogFrontier(vec![oid(1), oid(2)]),
+            QueryCursor::LogFollow {
+                objects: vec![oid(1), oid(2)],
+                path: path(&[b"src", b"old-\xff"]),
+            },
             QueryCursor::Path(path(&[b"src", b"lib.rs"])),
             QueryCursor::PlatformPath(b"/repo/nested".to_vec()),
             QueryCursor::Patch {
                 path: path(&[b"src", b"lib.rs"]),
                 position: 17,
+            },
+            QueryCursor::PatchFragment {
+                path: path(&[b"src", b"lib.rs"]),
+                position: 0,
+                offset: 1 << 33,
+                snapshot: u64::MAX,
             },
             QueryCursor::Position(9),
         ] {
@@ -4998,6 +5231,281 @@ mod tests {
             new_line: 10,
         });
         round_trip(PatchBaseRecord { object: oid(2) });
+    }
+
+    #[test]
+    fn log_tokens_are_optional_for_queries_and_watches() {
+        let mut query = Query {
+            repository_handle: 1,
+            max_records: 1,
+            cursor: QueryCursor::Start,
+            initial_receive_credit: 0,
+            body: QueryBody::Log {
+                spec: b"base..topic".to_vec(),
+                tips: Vec::new(),
+                hides: Vec::new(),
+                path: None,
+                flags: 0,
+            },
+            extensions: Extensions::default(),
+        };
+        let options = WatchOptions {
+            refs_settle_ms: 17,
+            ..Default::default()
+        };
+        let mut watch = WatchQuery {
+            repository_handle: 1,
+            max_records: 1,
+            body: query.body.clone(),
+            state: StateWatch {
+                initial_credit: 4096,
+                resume: None,
+                extensions: options.to_extensions().unwrap(),
+            },
+        };
+        assert!(!query.supports_log_tokens());
+        assert!(!watch.supports_log_tokens());
+        query.extensions.0.push(log_token_extension());
+        watch.state.extensions.0.push(log_token_extension());
+        assert!(query.supports_log_tokens());
+        assert!(watch.supports_log_tokens());
+        assert_eq!(watch.options().unwrap(), options);
+        round_trip(query.clone());
+        round_trip(watch.clone());
+
+        for invalid in [
+            Extension {
+                required: true,
+                ..log_token_extension()
+            },
+            Extension {
+                value: vec![1],
+                ..log_token_extension()
+            },
+        ] {
+            query.extensions = Extensions(vec![invalid.clone()]);
+            watch.state.extensions = Extensions(vec![invalid]);
+            assert!(query.encode().is_err());
+            assert!(watch.encode().is_err());
+        }
+
+        // Replaying the token suffices even without a second opt-in.
+        query.extensions = Extensions::default();
+        query.cursor = QueryCursor::LogToken(1);
+        query.max_records = 32;
+        query.initial_receive_credit = 4096;
+        assert!(query.supports_log_tokens());
+        round_trip(query.clone());
+
+        query.body = QueryBody::Worktrees;
+        assert!(query.encode().is_err());
+        query.cursor = QueryCursor::Start;
+        query.extensions.0.push(log_token_extension());
+        assert!(query.encode().is_err());
+        watch.body = QueryBody::Worktrees;
+        watch.state.extensions = Extensions(vec![log_token_extension()]);
+        assert!(watch.encode().is_err());
+    }
+
+    #[test]
+    fn log_tokens_are_nonzero_and_fixed_width() {
+        assert!(QueryCursor::LogToken(0).encode().is_err());
+        let mut bytes = QueryCursor::LogToken(1).encode().unwrap();
+        assert_eq!(bytes.len(), 12);
+        bytes.push(0);
+        assert!(QueryCursor::decode(&bytes).is_err());
+        bytes.pop();
+        bytes[1] = 1;
+        assert!(QueryCursor::decode(&bytes).is_err());
+        bytes[1] = 0;
+        bytes[4..].fill(0);
+        assert!(QueryCursor::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn log_follow_cursor_requires_a_path_and_follow_flag() {
+        let cursor = QueryCursor::LogFollow {
+            objects: vec![oid(1)],
+            path: path(&[b"old"]),
+        };
+        let log = |flags, path| QueryBody::Log {
+            spec: b"HEAD".to_vec(),
+            tips: Vec::new(),
+            hides: Vec::new(),
+            flags,
+            path,
+        };
+        let follow = crate::schema::git::LOG_FOLLOW as u16;
+        let query = Query {
+            repository_handle: 1,
+            max_records: 1,
+            cursor: cursor.clone(),
+            initial_receive_credit: 0,
+            body: log(follow, Some(path(&[b"new"]))),
+            extensions: Extensions::default(),
+        };
+        assert!(query.supports_log_tokens());
+        round_trip(query);
+        assert!(!log(0, Some(path(&[b"new"]))).accepts_cursor(&cursor));
+        assert!(!log(follow, None).accepts_cursor(&cursor));
+        assert!(
+            QueryCursor::LogFollow {
+                objects: vec![oid(1)],
+                path: path(&[]),
+            }
+            .encode()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn patch_fragment_offers_are_optional_and_only_for_structured_patches() {
+        let patch = |flags| QueryBody::Patch {
+            left: QueryEndpoint::Index,
+            right: QueryEndpoint::Worktree,
+            path: None,
+            context_lines: 3,
+            rename_threshold: 0,
+            max_bytes: 4096,
+            flags,
+        };
+        let mut query = Query {
+            repository_handle: 1,
+            max_records: 2,
+            cursor: QueryCursor::Start,
+            initial_receive_credit: 0,
+            body: patch(0),
+            extensions: Extensions::default(),
+        };
+        let mut watch = WatchQuery {
+            repository_handle: 1,
+            max_records: 2,
+            body: patch(0),
+            state: StateWatch {
+                initial_credit: 4096,
+                resume: None,
+                extensions: Extensions::default(),
+            },
+        };
+        assert!(!query.supports_patch_fragments());
+        assert!(!watch.supports_patch_fragments());
+        query.extensions.0.push(patch_fragment_extension());
+        watch.state.extensions.0.push(patch_fragment_extension());
+        assert!(query.supports_patch_fragments());
+        assert!(watch.supports_patch_fragments());
+        round_trip(query.clone());
+        round_trip(watch.clone());
+
+        query.extensions = Extensions::default();
+        query.cursor = QueryCursor::PatchFragment {
+            path: path(&[b"a"]),
+            position: 0,
+            offset: 1,
+            snapshot: 1,
+        };
+        assert!(query.supports_patch_fragments());
+        round_trip(query.clone());
+        query.cursor = QueryCursor::Start;
+        for (body, offer) in [
+            (
+                patch(0),
+                Extension {
+                    required: true,
+                    ..patch_fragment_extension()
+                },
+            ),
+            (
+                patch(0),
+                Extension {
+                    value: vec![1],
+                    ..patch_fragment_extension()
+                },
+            ),
+            (
+                patch(crate::schema::git::PATCH_TEXT as u16),
+                patch_fragment_extension(),
+            ),
+            (QueryBody::Worktrees, patch_fragment_extension()),
+        ] {
+            query.body = body.clone();
+            query.extensions = Extensions(vec![offer.clone()]);
+            watch.body = body;
+            watch.state.extensions = Extensions(vec![offer]);
+            assert!(query.encode().is_err());
+            assert!(watch.encode().is_err());
+        }
+    }
+
+    #[test]
+    fn text_patches_cannot_resume_a_structured_page() {
+        let text = QueryBody::Patch {
+            left: QueryEndpoint::Index,
+            right: QueryEndpoint::Worktree,
+            path: None,
+            context_lines: 3,
+            rename_threshold: 0,
+            max_bytes: 4096,
+            flags: crate::schema::git::PATCH_TEXT as u16,
+        };
+        assert!(text.accepts_cursor(&QueryCursor::Start));
+        assert!(!text.accepts_cursor(&QueryCursor::Patch {
+            path: path(&[b"a"]),
+            position: 0,
+        }));
+        assert!(!text.accepts_cursor(&QueryCursor::PatchFragment {
+            path: path(&[b"a"]),
+            position: 0,
+            offset: 1,
+            snapshot: 1,
+        }));
+    }
+
+    #[test]
+    fn patch_fragments_require_progress_and_preserve_byte_offsets() {
+        let mut fragment = PatchRowFragmentRecord {
+            offset: 0,
+            more: true,
+            row: PatchRowRecord {
+                old_line: 1,
+                new_line: 2,
+                old_text: vec![0xe2, 0x82],
+                new_text: Vec::new(),
+                old_spans: vec![PatchSpan {
+                    start: 0,
+                    length: 2,
+                }],
+                new_spans: Vec::new(),
+            },
+        };
+        round_trip(fragment.clone());
+        let record = QueryRecord::PatchRowFragment(fragment.clone());
+        let typed = record.encode_typed().unwrap();
+        assert!(typed.required);
+        assert_eq!(QueryRecord::decode_typed(&typed).unwrap(), Some(record));
+        for index in 8..12 {
+            let mut bytes = fragment.encode().unwrap();
+            bytes[index] = 2;
+            assert!(PatchRowFragmentRecord::decode(&bytes).is_err());
+        }
+        fragment.more = false;
+        assert!(fragment.encode().is_err());
+        fragment.offset = u64::MAX;
+        assert!(fragment.encode().is_err());
+        fragment.offset = 2;
+        round_trip(fragment.clone());
+        fragment.row.old_text.clear();
+        fragment.row.old_spans.clear();
+        assert!(fragment.encode().is_err());
+        assert!(
+            QueryCursor::PatchFragment {
+                path: path(&[b"src", b"lib.rs"]),
+                position: 0,
+                offset: 0,
+                snapshot: 1,
+            }
+            .encode()
+            .is_err()
+        );
     }
 
     #[test]

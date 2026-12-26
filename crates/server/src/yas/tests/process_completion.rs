@@ -1,4 +1,5 @@
 //! Deterministic ordering of the connection's internal queue versus incoming SPAWN.
+use super::completion::{result, write_while};
 use super::*;
 
 async fn fixture() -> (
@@ -20,91 +21,9 @@ async fn fixture() -> (
     services.process = Some(super::super::super::yas_process::Runtime::new(
         server.clone(),
     ));
-    let hello = ClientHello {
-        min_minor: 1,
-        max_minor: 1,
-        receive: ReceiveLimits::recommended(0),
-        client_instance: [61; 16],
-        client_name: "completion-order-test".to_owned(),
-        client_release: "1".to_owned(),
-        families: [family::TRANSFER, family::PROCESS]
-            .into_iter()
-            .map(|family_id| FamilyOffer {
-                family_id,
-                versions: vec![1],
-                required: true,
-            })
-            .collect(),
-        codecs: Vec::new(),
-        extensions: Extensions::default(),
-    };
-    let negotiated = negotiate(&hello, &services, false, 0).unwrap();
-    let outbound = test_outbound(
-        OUTBOUND_URGENT_BUFFERED,
-        OUTBOUND_CONTROL_BUFFERED,
-        u64::from(SERVER_MAX_DECODED),
-    );
-    let (internal, receiver) = mpsc::channel(32);
-    let session = Session::new(
-        services,
-        negotiated,
-        outbound.sender.clone(),
-        ConnectionCancellation::default(),
-        internal,
-        mpsc::channel(1).0,
-        mpsc::channel(1).0,
-        mpsc::channel(1).0,
-        None,
-        None,
-        None,
-        None,
-        Arc::new(CreditBudget::new(SERVER_MAX_BUFFERED)),
-        Arc::new(CreditBudget::new(SERVER_MAX_BUFFERED)),
-        Arc::new(InboundTransferRegistry::new()),
-        Arc::new(AtomicBool::new(false)),
-        None,
-        Arc::default(),
-    )
-    .await;
+    let (session, receiver, outbound) =
+        completion::session(services, ReceiveLimits::recommended(0), family::PROCESS).await;
     (session, receiver, outbound, server)
-}
-
-/// The real writer confirms guarded results. This test writer also keeps every frame for
-/// assertions, and never services the internal queue unless the test explicitly chooses it.
-async fn write_while(
-    future: impl std::future::Future<Output = Result<(), ()>>,
-    outbound: &mut TestOutbound,
-    cancellation: &ConnectionCancellation,
-) -> Vec<Frame> {
-    let mut future = std::pin::pin!(future);
-    let mut frames = Vec::new();
-    timeout(TEST_TIMEOUT, async {
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut future => {
-                    result.unwrap();
-                    break;
-                }
-                queued = outbound.receivers.recv(cancellation) => {
-                    let mut queued = queued.unwrap();
-                    if let Some(written) = queued.written.take() {
-                        let _ = written.send(tokio::time::Instant::now());
-                    }
-                    frames.push(queued.frame);
-                }
-            }
-        }
-    })
-    .await
-    .unwrap();
-    while let Some(mut queued) = outbound.receivers.try_ready() {
-        if let Some(written) = queued.written.take() {
-            let _ = written.send(tokio::time::Instant::now());
-        }
-        frames.push(queued.frame);
-    }
-    frames
 }
 
 fn request(id: u32, operation: u8) -> Frame {
@@ -119,7 +38,7 @@ fn request(id: u32, operation: u8) -> Frame {
                 | yas_wire::schema::process::SPAWN_REPORT_EXIT) as u16,
             environment_kind: yas_process_wire::EnvironmentKind::Empty,
             cwd: yas_process_wire::Cwd::ServerDefault,
-            argv: vec![b"/bin/cat".to_vec()],
+            argv: vec![executable("cat")],
             env: Vec::new(),
             stdout_receive_credit: 1024,
             stderr_receive_credit: 0,
@@ -128,15 +47,6 @@ fn request(id: u32, operation: u8) -> Frame {
         .encode()
         .unwrap(),
     }
-}
-
-fn result(frames: &[Frame], id: u32) -> ResultPrefix {
-    let frame = frames
-        .iter()
-        .find(|frame| frame.header.request_id == Some(id))
-        .unwrap();
-    assert_eq!(frame.header.class, Class::Result);
-    ResultPrefix::decode(&frame.payload).unwrap()
 }
 
 async fn spawn(

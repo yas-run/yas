@@ -35,6 +35,7 @@ pub struct ChildSpec<'a> {
     /// bypasses the string-based `env` override path; for the server base,
     /// these entries are still applied after the session environment.
     pub exact_env: Option<&'a [ExactEnvironmentEntry]>,
+    pub program: Option<&'a ProgramLookup>,
 }
 
 /// Environment construction used by a terminal child.
@@ -76,6 +77,7 @@ impl OwnedChildSpec {
             env_remove: &self.env_remove,
             environment_base: self.environment_base,
             exact_env: self.exact_env.as_deref(),
+            program: None,
         }
     }
 
@@ -322,6 +324,24 @@ fn spawn_child_env(
     )
 }
 
+/// A single PATH search shared by the launch attempt and error reporting.
+/// Resolve before acquiring the session lock, including the missing case.
+#[derive(Debug)]
+pub struct ProgramLookup(Option<std::path::PathBuf>);
+
+pub fn lookup_program(
+    spec: ChildSpec<'_>,
+    state: &AppState,
+    session_env: Option<&crate::app_env::SessionEnv>,
+) -> ProgramLookup {
+    let program = spec
+        .argv
+        .and_then(|argv| argv.first().copied())
+        .unwrap_or(&state.config.shell);
+    let env = spawn_child_env(&spec, state, session_env);
+    ProgramLookup(resolve_in_path(program, child_path(&env).as_deref()))
+}
+
 /// Whether `spec` names an argv program that cannot be found on the PATH the
 /// child would run with, so a failed spawn can be reported as not found
 /// rather than as a generic failure.
@@ -333,6 +353,9 @@ pub fn launch_program_missing(
     let Some(program) = spec.argv.and_then(|argv| argv.first()) else {
         return false;
     };
+    if let Some(lookup) = spec.program {
+        return lookup.0.is_none();
+    }
     let env = spawn_child_env(&spec, state, session_env);
     resolve_in_path(program, child_path(&env).as_deref()).is_none()
 }
@@ -395,12 +418,15 @@ fn plan_exec(
     shell_flags: &str,
     env: &[CString],
 ) -> Option<ExecPlan> {
+    let resolve = |program: &str| match spec.program {
+        Some(lookup) => lookup.0.clone(),
+        None => resolve_in_path(program, child_path(env).as_deref()),
+    };
     if let Some(argv) = spec.argv.filter(|argv| !argv.is_empty()) {
-        let program = resolve_in_path(argv[0], child_path(env).as_deref())?;
+        let program = resolve(argv[0])?;
         return ExecPlan::new(&program, argv);
     }
-    let program = resolve_in_path(shell, child_path(env).as_deref())
-        .unwrap_or_else(|| std::path::PathBuf::from(shell));
+    let program = resolve(shell).unwrap_or_else(|| std::path::PathBuf::from(shell));
     let flag = match (spec.command, shell_flags) {
         (Some(_), "") => Some("-c".to_owned()),
         (Some(_), flags) => Some(format!("-{flags}c")),
@@ -554,8 +580,14 @@ pub fn pty_lflag(handle: &PtyHandle) -> (bool, bool) {
     }
 }
 
-pub fn pty_cwd(handle: &PtyHandle) -> Option<String> {
+/// Capture only the child PID. The caller runs the lookup on a blocking
+/// worker after releasing the session lock.
+pub fn cwd_lookup(handle: &PtyHandle) -> impl FnOnce() -> Option<String> + use<> {
     let pid = handle.child_pid;
+    move || child_cwd(pid)
+}
+
+fn child_cwd(pid: libc::pid_t) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         std::fs::read_link(format!("/proc/{pid}/cwd"))

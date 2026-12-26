@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -296,11 +297,18 @@ impl RepoHandle {
     /// Attach to the repo's shared state engine, spawning it on first
     /// attach: an immediate first snapshot, then snapshots after settled
     /// changes, at most one unacked per open.
-    pub(crate) fn start_state(&self, opts: StateOptions, sink: StateSink) -> StateHandle {
+    pub(crate) fn start_state(&self, mut opts: StateOptions, sink: StateSink) -> StateHandle {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_SUB: AtomicU64 = AtomicU64::new(1);
         static NEXT_ENGINE: AtomicU64 = AtomicU64::new(1);
         let sub_id = NEXT_SUB.fetch_add(1, Ordering::Relaxed);
+        // Match against the engine's reversibly escaped record names
+        // and share a selection across equivalent prefix lists.
+        for prefix in &mut opts.ref_prefixes {
+            *prefix = crate::escape_bstr(prefix.as_bytes());
+        }
+        opts.ref_prefixes.sort();
+        opts.ref_prefixes.dedup();
         let mut attach = EngineMsg::Attach { sub_id, opts, sink };
         let mut reg = engines().lock().unwrap();
         if let Some(engine) = reg.get(self.gitdir.as_ref()).and_then(Weak::upgrade) {
@@ -355,25 +363,39 @@ struct Subscriber {
     gone: bool,
 }
 
-/// The live subscriber demands. Non-status segments cover their union;
-/// status is collected separately for each requested selection.
+/// The live subscriber demands. Refs and status each have a separate
+/// collection budget for every distinct selection.
 #[derive(Clone, PartialEq, Eq, Default)]
 struct Demand {
     status: BTreeSet<StatusSelection>,
     tracking: bool,
     remotes: bool,
-    /// Union of subscriber prefix filters; empty means every ref, and an
-    /// empty list from any subscriber widens the union to all.
-    ref_prefixes: Vec<String>,
+    /// One selection per set of prefixes. An empty set watches all refs.
+    ref_prefixes: BTreeSet<Vec<String>>,
+}
+
+/// Overlapping filters share the owned ref names and peeled IDs.
+#[derive(Default)]
+struct RefSelection {
+    records: Vec<(u8, Rc<OwnedGitStateRecord>)>,
+    truncated: bool,
+}
+
+#[derive(Default)]
+struct Tracking {
+    common: Vec<OwnedGitStateRecord>,
+    /// Upstreams past the shared scan limit belong only to watches
+    /// whose own selection includes the corresponding local branch.
+    extra: HashMap<String, OwnedGitStateRecord>,
 }
 
 /// One computed snapshot, assembled per subscriber from shared segments.
 struct Parts {
-    /// HEAD/refs/op/pseudo-ref/stash records — every subscriber gets these.
+    /// HEAD/op/pseudo-ref/stash/worktree records go to every subscriber.
     base: Vec<OwnedGitStateRecord>,
-    refs_truncated: bool,
+    refs: BTreeMap<Vec<String>, RefSelection>,
     /// UPSTREAM records; present when any subscriber wants TRACKING.
-    tracking: Option<Vec<OwnedGitStateRecord>>,
+    tracking: Option<Tracking>,
     /// STATE_REMOTE records; present when any subscriber wants REMOTES.
     remotes: Option<Vec<OwnedGitStateRecord>>,
     /// STATUS records and truncation, independently bounded per selection.
@@ -450,9 +472,8 @@ struct Arms {
 
 struct Engine {
     repo: RepoHandle,
-    /// Engine-thread repository, re-opened when `config` changes so the
-    /// upstream mapping and exclude sources stay fresh for the shared
-    /// engine's whole life (the open-time snapshot in `repo` cannot).
+    /// Engine-thread repository, refreshed with the shared handle on
+    /// config changes so queries and state use the same settings.
     local: gix::Repository,
     local_stale: bool,
     /// Per-open subscribers, keyed by attach id.
@@ -503,7 +524,7 @@ struct Engine {
     workdir: Option<PathBuf>,
     /// `config` files under the gitdir roots: events here refresh the
     /// engine repository (upstream mapping, core.excludesFile).
-    config_paths: [PathBuf; 2],
+    config_paths: [PathBuf; 3],
     /// `info/exclude` under the gitdir roots: ignore sources.
     exclude_paths: [PathBuf; 2],
 }
@@ -558,7 +579,11 @@ impl Engine {
         let workdir = local.workdir().map(|p| p.to_path_buf());
         let defaults = StateOptions::default();
         let excludes_file = global_excludes_file(&local);
-        let config_paths = [gitdir.join("config"), common.join("config")];
+        let config_paths = [
+            gitdir.join("config"),
+            common.join("config"),
+            gitdir.join("config.worktree"),
+        ];
         let exclude_paths = [
             gitdir.join("info").join("exclude"),
             common.join("info").join("exclude"),
@@ -965,7 +990,16 @@ impl Engine {
                     arms.worktree_dirs.insert(workdir);
                     arms.watch_set_changed = true;
                     arms.stream_rebuilt = true;
-                    // Arm the rest of the walkable set.
+                    // Remove the targeted watches *before* adding the same
+                    // directories non-recursively. Backends such as inotify
+                    // share a descriptor per path, so a later remove would
+                    // also drop the freshly armed config and HEAD watches.
+                    if !arms.gitdir_paths.is_empty() && self.gitdir_covered() {
+                        self.disarm_gitdir();
+                        self.local_stale = true;
+                        self.excludes = None;
+                        self.arm(false);
+                    }
                     self.reconcile_worktree_watches();
                 }
                 Err(e) => {
@@ -1140,6 +1174,10 @@ impl Engine {
     /// excluded directory. Symlinks do not count as directories, matching
     /// the watcher's no-follow config.
     fn watchable_dirs(&mut self, workdir: &Path, prune: bool) -> BTreeSet<PathBuf> {
+        // The linked checkout metadata has a dedicated recursive watch
+        // that must survive the last status subscriber detaching. Removing
+        // a per-directory watch here would also remove that registration.
+        let linked = self.common.join("worktrees");
         let mut set = BTreeSet::from([workdir.to_path_buf()]);
         let mut pending = vec![workdir.to_path_buf()];
         while let Some(dir) = pending.pop() {
@@ -1154,7 +1192,7 @@ impl Engine {
                     continue;
                 }
                 let path = entry.path();
-                if self.dir_watchable(workdir, &path, prune) {
+                if path != linked && self.dir_watchable(workdir, &path, prune) {
                     set.insert(path.clone());
                     pending.push(path);
                 }
@@ -1348,6 +1386,7 @@ impl Engine {
                 arms.worktree_stale = true;
             }
             self.excludes = None;
+            self.local_stale = true;
             refs_side = true;
             status_side = true;
         }
@@ -1380,7 +1419,18 @@ impl Engine {
                     arms.worktree_stale = true;
                 }
                 self.local_stale = true;
+                // Config also governs worktree comparisons (core.autocrlf,
+                // core.filemode, etc.) even when HEAD and the index are unchanged.
+                self.status_dirty = true;
                 refs_side = true;
+                continue;
+            }
+            if path.file_name().is_some_and(|n| n == ".gitattributes")
+                || (self.under_gitdir(path) && path.ends_with("info/attributes"))
+            {
+                // Even an ignored attribute file can change a tracked file's
+                // clean conversion without changing that file's disk signature.
+                status_side = true;
                 continue;
             }
             if self.under_gitdir(path) {
@@ -1518,10 +1568,8 @@ impl Engine {
             .and_then(|worktree| worktree.excludes(None).ok().map(|stack| stack.detach()));
     }
 
-    /// The shared `ThreadSafeRepository` keeps its open-time config
-    /// snapshot, so a `config` change re-opens the engine's own
-    /// repository — the upstream mapping and exclude sources read fresh
-    /// values. On failure the old instance stays: stale but serving.
+    /// Refresh the repository for the engine and all query handles.
+    /// On failure keep serving from the last successful open.
     ///
     /// `core.excludesFile` is re-resolved here rather than lazily with the
     /// stack, because the watch on it is armed off this path: a config
@@ -1530,8 +1578,8 @@ impl Engine {
     fn refresh_local(&mut self) {
         self.local_stale = false;
         let start = self.workdir.as_deref().unwrap_or(&self.gitdir);
-        if let Ok(fresh) = gix::ThreadSafeRepository::discover(start) {
-            self.local = self.repo.sized(fresh.to_thread_local());
+        if let Some(fresh) = self.repo.refresh(start) {
+            self.local = fresh;
         }
         self.excludes_file = global_excludes_file(&self.local);
         self.sync_ignore_watch();
@@ -1542,27 +1590,14 @@ impl Engine {
     /// The union of live subscriber demands.
     fn demand(&self) -> Demand {
         let mut demand = Demand::default();
-        let mut wants_all_refs = false;
         for sub in self.subs.values().filter(|s| s.opts.wants_state && !s.gone) {
             if sub.opts.status {
                 demand.status.insert(sub.opts.status_selection());
             }
             demand.tracking |= sub.opts.tracking;
             demand.remotes |= sub.opts.remotes;
-            if sub.opts.ref_prefixes.is_empty() {
-                wants_all_refs = true;
-            } else {
-                for prefix in &sub.opts.ref_prefixes {
-                    if !demand.ref_prefixes.contains(prefix) {
-                        demand.ref_prefixes.push(prefix.clone());
-                    }
-                }
-            }
+            demand.ref_prefixes.insert(sub.opts.ref_prefixes.clone());
         }
-        if wants_all_refs {
-            demand.ref_prefixes.clear();
-        }
-        demand.ref_prefixes.sort();
         demand
     }
 
@@ -1590,9 +1625,9 @@ impl Engine {
             }
             sub.pending = false;
             let (flags, records) = assemble(&parts, &sub.opts);
-            // A byte-identical snapshot carries no new state — the
-            // stream's contract is "latest state" — so skip the send and
-            // keep the state_id for the next real change.
+            // Compare before converting to native records. A patch can
+            // change under identical status letters and worktree OID. Its
+            // private identity then triggers a fresh snapshot revision.
             if sub
                 .last_sent
                 .as_ref()
@@ -1620,8 +1655,8 @@ impl Engine {
         self.parts = Some(parts);
     }
 
-    /// Cut each requested segment once. Status selections have independent
-    /// budgets; filtering an already-truncated superset would lose entries.
+    /// Cut each requested segment once. Filtering an already-truncated
+    /// superset would lose entries from a narrower selection.
     fn compute_parts(&mut self, demand: Demand) -> Parts {
         if self.local_stale {
             self.refresh_local();
@@ -1629,10 +1664,20 @@ impl Engine {
         let repo = &self.local;
         let mut base = Vec::new();
         head_record(repo, &mut base);
-        let mut branches: Vec<String> = Vec::new();
+        let mut branches = Vec::new();
         let entries_max = self.repo.budgets.entries_max;
-        let prefixes = demand.ref_prefixes.clone();
-        let refs_truncated = !refs_records(repo, entries_max, &prefixes, &mut base, &mut branches);
+        let mut refs = demand
+            .ref_prefixes
+            .iter()
+            .cloned()
+            .map(|prefixes| (prefixes, RefSelection::default()))
+            .collect();
+        refs_records(
+            repo,
+            entries_max,
+            &mut refs,
+            demand.tracking.then_some(&mut branches),
+        );
         op_record(repo, &mut base);
         special_ref_records(repo, &mut base);
         stash_records(repo, entries_max, &mut base);
@@ -1643,15 +1688,12 @@ impl Engine {
             records
         });
         let tracking = demand.tracking.then(|| {
-            let mut records = Vec::new();
             upstream_records(
                 repo,
                 self.repo.budgets.walk_max,
                 &mut self.ahead_behind,
                 &branches,
-                &mut records,
-            );
-            records
+            )
         });
         let status = demand
             .status
@@ -1676,7 +1718,7 @@ impl Engine {
         }
         Parts {
             base,
-            refs_truncated,
+            refs,
             tracking,
             remotes,
             status,
@@ -1685,27 +1727,31 @@ impl Engine {
     }
 }
 
-/// One open's snapshot from the shared parts, using its independently
-/// bounded status selection.
+/// One open's snapshot with its own ref and status selections.
 fn assemble(parts: &Parts, opts: &StateOptions) -> (u8, Vec<OwnedGitStateRecord>) {
     let mut flags = 0u8;
-    if parts.refs_truncated {
+    let mut records = parts.base.clone();
+    let refs = &parts.refs[&opts.ref_prefixes];
+    if refs.truncated {
         flags |= GIT_STATE_REFS_TRUNCATED;
     }
-    // The base was cut at the union of prefix demands; an open that asked
-    // for less gets the difference filtered out here.
-    let mut records =
-        if opts.ref_prefixes.is_empty() || opts.ref_prefixes == parts.demand.ref_prefixes {
-            parts.base.clone()
-        } else {
-            let mut narrowed = Vec::with_capacity(parts.base.len());
-            filter_refs(&parts.base, &opts.ref_prefixes, &mut narrowed);
-            narrowed
-        };
+    records.extend(
+        refs.records
+            .iter()
+            .map(|(_, record)| record.as_ref().clone()),
+    );
     if opts.tracking
         && let Some(tracking) = &parts.tracking
     {
-        records.extend_from_slice(tracking);
+        records.extend_from_slice(&tracking.common);
+        if !tracking.extra.is_empty() {
+            records.extend(refs.records.iter().filter_map(|(_, record)| {
+                let OwnedGitStateRecord::Ref { name, .. } = record.as_ref() else {
+                    return None;
+                };
+                tracking.extra.get(name).cloned()
+            }));
+        }
     }
     if opts.remotes
         && let Some(remotes) = &parts.remotes
@@ -1721,31 +1767,6 @@ fn assemble(parts: &Parts, opts: &StateOptions) -> (u8, Vec<OwnedGitStateRecord>
         }
     }
     (flags, records)
-}
-
-/// Copy records, keeping only `STATE_REF`s whose name matches one of
-/// `prefixes`. Non-ref records pass through untouched — HEAD, the
-/// operation, stash and remote records are not what a prefix filter is
-/// about. Pseudo-refs (`MERGE_HEAD` and friends) carry no `refs/` prefix
-/// and are always kept: they describe the operation in progress, which a
-/// client asking for `refs/heads/` still needs.
-fn filter_refs(
-    records: &[OwnedGitStateRecord],
-    prefixes: &[String],
-    out: &mut Vec<OwnedGitStateRecord>,
-) {
-    out.extend(
-        records
-            .iter()
-            .filter(|record| match record {
-                OwnedGitStateRecord::Ref { name, .. } => {
-                    !name.starts_with("refs/")
-                        || prefixes.iter().any(|prefix| name.starts_with(prefix))
-                }
-                _ => true,
-            })
-            .cloned(),
-    );
 }
 
 /// The STATUS segment through the engine's memo: worktree events set
@@ -1904,39 +1925,73 @@ fn ref_tier(name: &str, head_branch: Option<&str>, upstream: Option<&str>) -> u8
     5
 }
 
-/// All refs, most load-bearing first, optionally filtered to `prefixes`;
-/// returns false when the entry budget truncated the set.
+/// Walk and peel each ref once. Each selection is ranked and capped
+/// independently, so an all-refs watch cannot evict a narrow watch's refs.
 fn refs_records(
     repo: &gix::Repository,
     entries_max: usize,
-    prefixes: &[String],
-    records: &mut Vec<OwnedGitStateRecord>,
-    branches: &mut Vec<String>,
-) -> bool {
+    selections: &mut BTreeMap<Vec<String>, RefSelection>,
+    mut branches: Option<&mut Vec<(gix::refs::FullName, bool)>>,
+) {
     let Ok(platform) = repo.references() else {
-        return true;
+        return;
     };
     let Ok(iter) = platform.all() else {
-        return true;
+        return;
     };
     // HEAD's branch and its upstream lead the ordering, so resolve them
     // before the walk.
-    let head_branch = repo
-        .head_name()
-        .ok()
-        .flatten()
-        .map(|n| crate::escape_bstr(n.as_bstr()));
-    let upstream = head_branch.as_deref().and_then(|branch| {
-        let short = branch.strip_prefix("refs/heads/")?;
-        upstream_ref_name(repo, short)
+    let head_branch = repo.head_name().ok().flatten();
+    let upstream = head_branch
+        .as_ref()
+        .filter(|branch| branch.as_bstr().starts_with(b"refs/heads/"))
+        .and_then(|branch| {
+            repo.branch_remote_tracking_ref_name(branch.as_ref(), gix::remote::Direction::Fetch)?
+                .ok()
+        });
+    // Both names can sort after the candidate limit. Read them first,
+    // then skip those same refs in the enumeration below.
+    let head_ref = head_branch
+        .as_ref()
+        .and_then(|name| repo.find_reference(name.as_bstr()).ok());
+    let upstream_ref = upstream
+        .as_ref()
+        .filter(|name| Some(*name) != head_branch.as_ref())
+        .and_then(|name| repo.find_reference(name.as_bstr()).ok());
+    let priority = [head_ref, upstream_ref];
+    let rest = iter.flatten().filter(|r| {
+        !priority
+            .iter()
+            .flatten()
+            .any(|first| first.name() == r.name())
     });
+    let head_branch = head_branch.map(|name| crate::escape_bstr(name.as_bstr()));
+    let upstream = upstream.map(|name| crate::escape_bstr(name.as_bstr()));
 
-    // Collected, then ordered, then emitted: the cap has to fall on the
-    // least important refs, which is not knowable one entry at a time.
-    let mut collected: Vec<(u8, Vec<OwnedGitStateRecord>)> = Vec::new();
-    let mut overflow = false;
-    for reference in iter.flatten() {
+    // Bound the candidates retained before ranking, even for an
+    // all-refs watch over a repository with millions of tags.
+    let candidate_limit = entries_max.saturating_mul(4).max(1);
+    for (index, reference) in priority.iter().flatten().cloned().chain(rest).enumerate() {
         let name = crate::escape_bstr(reference.name().as_bstr());
+        let mut matching = selections
+            .iter_mut()
+            .filter(|(prefixes, selection)| {
+                selection.records.len() < candidate_limit
+                    && (prefixes.is_empty()
+                        || prefixes.iter().any(|prefix| name.starts_with(prefix)))
+            })
+            .peekable();
+        let selected = matching.peek().is_some();
+        let common = index < candidate_limit;
+        if let Some(branches) = branches.as_mut()
+            && name.starts_with("refs/heads/")
+            && (selected || common)
+        {
+            branches.push((reference.name().to_owned(), common));
+        }
+        if !selected {
+            continue;
+        }
         let mut ref_flags = 0u8;
         let mut reference = reference;
         // The symbolic target's name was previously bound and dropped here.
@@ -1965,54 +2020,29 @@ fn refs_records(
                 ref_flags |= GIT_REF_PEELED_VALID;
             }
         }
-        if let Some(branch) = name.strip_prefix("refs/heads/") {
-            branches.push(branch.to_string());
+        let tier = ref_tier(&name, head_branch.as_deref(), upstream.as_deref());
+        let record = Rc::new(OwnedGitStateRecord::Ref {
+            flags: ref_flags,
+            oid,
+            peeled,
+            name: name.clone(),
+            target,
+        });
+        for (_, selection) in matching {
+            selection.records.push((tier, record.clone()));
         }
-        // An empty prefix list watches every ref; otherwise a UI that
-        // renders branches stops paying for tags at every settle.
-        if !prefixes.is_empty() && !prefixes.iter().any(|p| name.starts_with(p.as_str())) {
-            continue;
-        }
-        let mut encoded = Vec::new();
-        push_git_state_record(
-            &mut encoded,
-            &GitStateRecord::Ref {
-                flags: ref_flags,
-                oid,
-                peeled,
-                name: &name,
-                target: &target,
-            },
-        );
-        // A pathological repository must not be collected whole just to
-        // sort it: past a generous multiple of the cap, stop taking tags
-        // (the only unbounded tier in practice) and mark truncation.
-        if collected.len() >= entries_max.saturating_mul(4) {
-            overflow = true;
+        if selections
+            .values()
+            .all(|selection| selection.records.len() >= candidate_limit)
+        {
             break;
         }
-        collected.push((
-            ref_tier(&name, head_branch.as_deref(), upstream.as_deref()),
-            encoded,
-        ));
     }
-    collected.sort_by_key(|(tier, _)| *tier);
-    let truncated = overflow || collected.len() > entries_max;
-    for (_, encoded) in collected.into_iter().take(entries_max) {
-        records.extend_from_slice(&encoded);
+    for selection in selections.values_mut() {
+        selection.records.sort_by_key(|(tier, _)| *tier);
+        selection.truncated = selection.records.len() > entries_max;
+        selection.records.truncate(entries_max);
     }
-    !truncated
-}
-
-/// The full ref name a local branch tracks, from config — the same
-/// mapping `UPSTREAM` records are derived from, never exposed raw.
-fn upstream_ref_name(repo: &gix::Repository, branch: &str) -> Option<String> {
-    let config = repo.config_snapshot();
-    let remote = config.string(format!("branch.{branch}.remote").as_str())?;
-    let merge = config.string(format!("branch.{branch}.merge").as_str())?;
-    let merge = merge.to_string();
-    let short = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
-    Some(format!("refs/remotes/{remote}/{short}"))
 }
 
 /// One `STATE_REMOTE` per configured remote.
@@ -2027,12 +2057,10 @@ fn remote_records(repo: &gix::Repository, records: &mut Vec<OwnedGitStateRecord>
         .head_name()
         .ok()
         .flatten()
-        .and_then(|n| {
-            let name = crate::escape_bstr(n.as_bstr());
-            let branch = name.strip_prefix("refs/heads/")?.to_string();
-            repo.config_snapshot()
-                .string(format!("branch.{branch}.remote").as_str())
-                .map(|v| v.to_string())
+        .filter(|name| name.as_bstr().starts_with(b"refs/heads/"))
+        .and_then(|name| {
+            repo.branch_remote_name(name.shorten(), gix::remote::Direction::Fetch)
+                .map(|remote| remote.as_bstr().to_string())
         })
         .unwrap_or_default();
     for name in repo.remote_names() {
@@ -2163,18 +2191,24 @@ fn upstream_records(
     repo: &gix::Repository,
     walk_max: usize,
     memo: &mut HashMap<(gix::ObjectId, gix::ObjectId), (u8, u32, u32)>,
-    branches: &[String],
-    records: &mut Vec<OwnedGitStateRecord>,
-) {
+    branches: &[(gix::refs::FullName, bool)],
+) -> Tracking {
     // Counts memoized by the immutable `(tip, upstream)` oid pair
     // (docs/design/git.md UPSTREAM): steady state costs nothing, and
     // rebuilding the map evicts pairs no branch references anymore.
     let mut next: HashMap<(gix::ObjectId, gix::ObjectId), (u8, u32, u32)> = Default::default();
-    for branch in branches {
-        let Some((upstream_name, upstream_id)) = upstream_of(repo, branch) else {
+    let mut tracking = Tracking::default();
+    let mut extra = Vec::new();
+    for (branch, common) in branches {
+        let Some((upstream_name, upstream_id)) = upstream_of(repo, branch.as_ref()) else {
             continue;
         };
-        let name = format!("refs/heads/{branch}");
+        let name = crate::escape_bstr(branch.as_bstr());
+        let records = if *common {
+            &mut tracking.common
+        } else {
+            &mut extra
+        };
         let Some(upstream_id) = upstream_id else {
             push_git_state_record(
                 records,
@@ -2189,7 +2223,7 @@ fn upstream_records(
             continue;
         };
         let tip = repo
-            .find_reference(&name)
+            .find_reference(branch.as_bstr())
             .ok()
             .and_then(|mut r| r.peel_to_id().ok().map(|id| id.detach()));
         let Some(tip) = tip else {
@@ -2213,6 +2247,12 @@ fn upstream_records(
         );
     }
     *memo = next;
+    for record in extra {
+        if let OwnedGitStateRecord::Upstream { name, .. } = &record {
+            tracking.extra.insert(name.clone(), record);
+        }
+    }
+    tracking
 }
 
 fn stash_records(
@@ -2245,18 +2285,14 @@ fn stash_records(
     }
 }
 
-/// The worktree set's generation: how many there are, and a digest that
-/// moves whenever one is added, removed, moved, or (un)locked.
+/// Detect checkout changes without opening other repositories or resolving
+/// refs on every settle. HEAD can change branches or detached commits without
+/// any shared ref moving. Track the lock file's signature too, since an
+/// unlock and relock with another reason can settle together. Lock contents
+/// are unbounded and belong only in the paginated WORKTREES query.
 ///
-/// Deliberately never opens a repository or resolves a ref — that is what
-/// `GIT_WORKTREES` is for, and it would be far too expensive here, where
-/// this runs on every ref settle. Two stats per linked worktree:
-///
-///  - the entry **name**, which covers add and remove;
-///  - its `gitdir` file's **mtime**, which covers `git worktree move` (the
-///    move rewrites that file in place, so the containing directory's own
-///    mtime does not budge);
-///  - whether `locked` exists, which covers lock and unlock.
+/// The linked directory name covers additions and removals, and Git rewrites
+/// its `gitdir` file when moving the checkout.
 ///
 /// The per-entry hashes are XOR-folded, so the digest does not depend on
 /// readdir order — entry names are unique within the directory, so no two
@@ -2267,7 +2303,9 @@ fn worktree_gen_record(repo: &gix::Repository, records: &mut Vec<OwnedGitStateRe
     // counts only the linked ones. A bare repository has no main worktree,
     // so it contributes nothing.
     let mut count: u32 = u32::from(!repo.is_bare());
-    let mut digest: u64 = 0;
+    let mut main = Fnv::new();
+    main.write_file_sig(&repo.common_dir().join("HEAD"));
+    let mut digest = main.finish();
     if let Ok(entries) = std::fs::read_dir(repo.common_dir().join("worktrees")) {
         for entry in entries.flatten() {
             let dir = entry.path();
@@ -2285,7 +2323,8 @@ fn worktree_gen_record(repo: &gix::Repository, records: &mut Vec<OwnedGitStateRe
             {
                 h.write(&since.as_nanos().to_le_bytes());
             }
-            h.write(&[u8::from(dir.join("locked").is_file())]);
+            h.write_file_sig(&dir.join("HEAD"));
+            h.write_file_sig(&dir.join("locked"));
             digest ^= h.finish();
         }
     }
@@ -2305,6 +2344,19 @@ impl Fnv {
         for &b in bytes {
             self.0 ^= u64::from(b);
             self.0 = self.0.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+
+    fn write_file_sig(&mut self, path: &Path) {
+        if let Some(sig) = file_sig(path) {
+            self.write(&[1]);
+            self.write(&sig.size.to_le_bytes());
+            self.write(&sig.mtime_s.to_le_bytes());
+            self.write(&sig.mtime_ns.to_le_bytes());
+            #[cfg(unix)]
+            self.write(&sig.ino.to_le_bytes());
+        } else {
+            self.write(&[0]);
         }
     }
 
@@ -2332,8 +2384,22 @@ fn ahead_behind(
     upstream: gix::ObjectId,
 ) -> (u8, u32, u32) {
     let count = |from: gix::ObjectId, hide: gix::ObjectId| -> Option<u32> {
-        let walk = repo.rev_walk([from]).with_hidden([hide]);
-        let iter = walk.all().ok()?;
+        // Use the same ancestry test as LOG, including on histories
+        // where a parent's timestamp is later than its child's.
+        let shallow = repo.shallow_commits().ok()?;
+        let hidden = crate::requests::log_exclusions(
+            repo,
+            shallow.as_ref(),
+            &[from],
+            vec![hide],
+            walk_max,
+            &crate::Cancel::default(),
+        )
+        .ok()?;
+        let iter = repo
+            .rev_walk([from])
+            .selected(|id| !hidden.contains(id))
+            .ok()?;
         let mut n = 0u32;
         for item in iter {
             item.ok()?;
@@ -2352,11 +2418,12 @@ fn ahead_behind(
 
 /// The configured upstream of `branch`: `(escaped tracking ref name,
 /// Some(tip) | None when the ref is gone)`. None when no upstream at all.
-fn upstream_of(repo: &gix::Repository, branch: &str) -> Option<(String, Option<gix::ObjectId>)> {
-    let full = format!("refs/heads/{branch}");
-    let name: &gix::refs::FullNameRef = full.as_str().try_into().ok()?;
+fn upstream_of(
+    repo: &gix::Repository,
+    branch: &gix::refs::FullNameRef,
+) -> Option<(String, Option<gix::ObjectId>)> {
     let tracking = repo
-        .branch_remote_tracking_ref_name(name, gix::remote::Direction::Fetch)?
+        .branch_remote_tracking_ref_name(branch, gix::remote::Direction::Fetch)?
         .ok()?;
     let escaped = crate::escape_bstr(tracking.as_bstr());
     match repo.find_reference(tracking.as_bstr()) {

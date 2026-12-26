@@ -211,6 +211,8 @@ export function BranchesPanel(props: {
     // a checkout: both are listed (they are real entries) but neither is a
     // navigation target, so nothing pretends they are clickable — which now
     // also means not taking the focus and not calling itself a button.
+    const lockTitle = () =>
+      [t("branches.locked"), row.lockReason].filter(Boolean).join(" — ");
     const navigable = () => !row.prunable && !row.bare && row.path !== "";
     return (
       <TapArea
@@ -230,13 +232,11 @@ export function BranchesPanel(props: {
         title={[
           row.path || t("branches.bareNoCheckout"),
           row.detached
-            ? tp("branches.detachedAt", { oid: row.oid.slice(0, 12) })
+            ? tp("branches.detachedAt", { commit: row.oid.slice(0, 12) })
             : row.branchLabel
               ? tp("branches.onBranch", { branch: row.branchLabel })
               : "",
-          row.locked
-            ? tp("branches.locked", { reason: row.lockReason ?? "" })
-            : "",
+          row.locked ? lockTitle() : "",
           row.prunable ? t("branches.prunableHelp") : "",
         ]
           .filter(Boolean)
@@ -291,7 +291,7 @@ export function BranchesPanel(props: {
           }}
         >
           {row.detached
-            ? tp("branches.detached", { oid: row.oid.slice(0, 7) })
+            ? tp("branches.detachedAt", { commit: row.oid.slice(0, 7) })
             : row.branchLabel}
         </span>
         <span
@@ -305,9 +305,7 @@ export function BranchesPanel(props: {
         >
           <Show when={row.locked}>
             <span
-              title={tp("branches.locked", {
-                reason: row.lockReason ?? "",
-              })}
+              title={lockTitle()}
               style={{
                 "font-size": `${props.scale.xs}px`,
                 color: props.theme.dimFg,
@@ -453,31 +451,27 @@ export function BranchesPanel(props: {
               repository with only its main worktree still lists that one —
               saying "1 worktree" is how the section explains itself. */}
           {heading(t("branches.worktrees"), worktrees().length || undefined)}
-          <Show
-            when={worktrees().length > 0}
-            fallback={
-              <div
-                style={{
-                  padding: `0 ${props.scale.panelPadding}px 2px ${props.scale.panelPadding + 6}px`,
-                  "font-size": `${props.scale.sm}px`,
-                  color: props.theme.dimFg,
-                }}
+          <Show when={props.session?.worktreesError() || !worktrees().length}>
+            <div
+              style={{
+                padding: `0 ${props.scale.panelPadding}px 2px ${props.scale.panelPadding + 6}px`,
+                "font-size": `${props.scale.sm}px`,
+                color: props.theme.dimFg,
+              }}
+            >
+              <Show
+                when={props.session?.worktreesError()}
+                fallback={t("common.loading")}
               >
-                <Show
-                  when={props.session!.worktreesError()}
-                  fallback={t("common.loading")}
-                >
-                  {(err) => (
-                    <span style={{ color: props.theme.warning }} title={err()}>
-                      {err()}
-                    </span>
-                  )}
-                </Show>
-              </div>
-            }
-          >
-            <For each={worktrees()}>{worktreeRow}</For>
+                {(err) => (
+                  <span style={{ color: props.theme.warning }} title={err()}>
+                    {err()}
+                  </span>
+                )}
+              </Show>
+            </div>
           </Show>
+          <For each={worktrees()}>{worktreeRow}</For>
 
           {/* "LOCAL", not "BRANCHES": the dock section header above already
               says Branches, and this way the three ref groups read as a set
@@ -513,10 +507,10 @@ export function BranchesPanel(props: {
                   "font-size": `${props.scale.md}px`,
                   color: props.theme.warning,
                 }}
-                title={tp("branches.detachedHeadAt", { oid: oid() })}
+                title={tp("branches.detachedHeadAt", { commit: oid() })}
               >
                 <span style={{ color: props.theme.accent }}>*</span> HEAD{" "}
-                {tp("branches.detachedAt", { oid: oid().slice(0, 7) })}
+                {tp("branches.detachedAt", { commit: oid().slice(0, 7) })}
               </div>
             )}
           </Show>
