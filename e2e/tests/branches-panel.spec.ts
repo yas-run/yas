@@ -42,29 +42,28 @@ async function openPanel(page: Page) {
     await createTerminal(page);
   }
   await expect(canvas).toBeVisible({ timeout: 20_000 });
-  // Give the pty's cwd poll and the repo open time to land: every git-backed
-  // section is empty until the repo behind them is actually open.
-  await page.waitForTimeout(3000);
 
   // The dock section title comes from i18n as "Branches"; the dock uppercases
   // it in CSS, so the DOM text is the mixed-case string.
   const header = page.getByText("Branches", { exact: true });
   if (!(await header.isVisible().catch(() => false))) {
-    await page.keyboard.press("Control+Shift+Y");
+    await page.locator('[data-status-tool="dock"]').click();
   }
   await expect(header).toBeVisible({ timeout: 15_000 });
   // Expand it if it is folded (a fresh profile starts most sections shut).
   if (
     !(await page
-      .getByText("WORKTREES", { exact: true })
+      .getByText("Worktrees", { exact: true })
       .isVisible()
       .catch(() => false))
   ) {
     await header.click();
   }
-  await expect(page.getByText("WORKTREES", { exact: true })).toBeVisible({
+  await expect(page.getByText("Worktrees", { exact: true })).toBeVisible({
     timeout: 15_000,
   });
+  // The heading appears before the last page of worktrees arrives.
+  await expect(page.locator("[data-worktree]")).toHaveCount(4);
 }
 
 /** The panel's worktree rows, by label. Keyed off the row's own
@@ -101,11 +100,13 @@ test("lists branches with HEAD, divergence, and the remote default", async ({
   );
 
   // Remotes and tags fold away — a repo can have far more tags than branches.
-  await expect(page.getByText("REMOTE", { exact: true })).toBeVisible();
-  await expect(page.getByText("TAGS", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("Remote branches", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("Tags", { exact: true })).toBeVisible();
   await expect(page.locator('[data-branch^="refs/remotes/"]')).toHaveCount(0);
 
-  await page.getByText("REMOTE", { exact: true }).click();
+  await page.getByText("Remote branches", { exact: true }).click();
   const remote = page.locator('[data-branch^="refs/remotes/"]');
   await expect(remote.first()).toBeVisible();
   const remoteLabels = (await remote.allInnerTexts()).join(" ");
@@ -113,10 +114,10 @@ test("lists branches with HEAD, divergence, and the remote default", async ({
   // getting a row of its own.
   expect(remoteLabels).toContain("origin/main");
   expect(remoteLabels).not.toContain("origin/HEAD");
-  expect(remoteLabels).toContain("default");
+  expect(remoteLabels).toContain("Default");
 
   // Tags sort numerically-descending, so v10 sits above v2 and v9.
-  await page.getByText("TAGS", { exact: true }).click();
+  await page.getByText("Tags", { exact: true }).click();
   const tags = page.locator('[data-branch^="refs/tags/"]');
   await expect(tags.first()).toBeVisible();
   // The fixture tags v1, v2, v10. A plain string sort would give v1 v10 v2.
@@ -129,7 +130,7 @@ test("lists worktrees, marks the current one, and shows lock + detach", async ({
   test.skip(!REPO, "BRANCHES_REPO not set");
   await openPanel(page);
 
-  await expect(page.getByText("WORKTREES", { exact: true })).toBeVisible();
+  await expect(page.getByText("Worktrees", { exact: true })).toBeVisible();
   // Four, matching `git worktree list` exactly.
   const expected = git(["worktree", "list", "--porcelain"])
     .split("\n\n")
@@ -144,7 +145,13 @@ test("lists worktrees, marks the current one, and shows lock + detach", async ({
   expect(joined).toContain("main");
   expect(joined).toContain("feature");
   // A detached worktree names no branch — it shows its commit instead.
-  expect(joined).toContain("detached");
+  const detached = git(["worktree", "list", "--porcelain"]).match(
+    /HEAD ([0-9a-f]+)\ndetached/,
+  );
+  expect(detached).not.toBeNull();
+  await expect(page.locator('[data-worktree$="/detached"]')).toContainText(
+    detached![1].slice(0, 7),
+  );
   // The locked one carries its reason on the row's tooltip.
   const pinned = page.locator('[data-worktree$="/pinned"]').first();
   expect(await pinned.getAttribute("title")).toContain("on usb");
@@ -156,7 +163,7 @@ test("clicking a branch retargets the commit log", async ({ page }) => {
 
   // The log spec input is the observable: the panel does not keep its own
   // selection, it reflects what the Log panel is walking.
-  const spec = page.locator('input[placeholder*="HEAD"]').first();
+  const spec = page.getByPlaceholder("revision range");
   await page.locator('[data-branch="refs/heads/feature"]').first().click();
   await expect(spec).toHaveValue("refs/heads/feature", { timeout: 10_000 });
 
@@ -206,7 +213,7 @@ test("clicking a worktree re-roots the dock", async ({ page }) => {
 test("the worktree list is live", async ({ page }) => {
   test.skip(!REPO || !WT_DIR, "fixture env not set");
   await openPanel(page);
-  await expect(page.getByText("WORKTREES", { exact: true })).toBeVisible();
+  await expect(page.getByText("Worktrees", { exact: true })).toBeVisible();
   expect((await worktreeNames(page)).length).toBe(4);
 
   const added = `${WT_DIR}/live-probe`;

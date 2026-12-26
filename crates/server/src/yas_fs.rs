@@ -24,7 +24,7 @@ use yas_wire::core::RuntimeState;
 use yas_wire::fs as wire;
 use yas_wire::schema;
 
-use super::{AppState, resolve_term_cwd};
+use super::AppState;
 
 const WATCH_QUEUE: usize = 4;
 const DEFAULT_QUERY_RESULTS: usize = 256;
@@ -52,9 +52,10 @@ pub(crate) struct Session {
 
 struct SessionInner {
     runtime: Runtime,
-    opened: StdMutex<HashMap<u64, OpenedRoot>>,
+    // Copy on write, so dispatch can capture the roots without copying them.
+    opened: StdMutex<Arc<HashMap<u64, OpenedRoot>>>,
     watches: StdMutex<HashMap<u32, WatchControl>>,
-    stages: StdMutex<HashMap<u64, Stage>>,
+    stages: StdMutex<HashMap<u64, Upload>>,
     next_watch: AtomicU64,
     next_stage: AtomicU64,
     staging_root: StdMutex<Option<PathBuf>>,
@@ -79,10 +80,34 @@ struct Root {
 }
 
 #[derive(Clone)]
-struct OpenedRoot {
+pub(crate) struct OpenedRoot {
     root: Arc<Root>,
+    // A boot-scoped root handle can be reused after CLOSE while another
+    // session or background worker still holds the underlying Root.
+    lifetime: Arc<()>,
     read_only: bool,
     cross_filesystem: bool,
+}
+
+/// The roots that were open when a request arrived.
+#[derive(Clone)]
+pub(crate) struct OpenedRoots(Arc<HashMap<u64, OpenedRoot>>);
+
+impl OpenedRoots {
+    /// Resolve an existing YAS FS component path for another typed server
+    /// family. The result has passed the same final-symlink confinement check
+    /// as FS reads; callers must not append unvalidated components to it.
+    pub(crate) async fn resolved_path(
+        &self,
+        root_handle: u64,
+        path: &wire::Path,
+    ) -> Result<PathBuf, Error> {
+        let root = Arc::clone(&self.0.get(&root_handle).ok_or(Error::NotFound)?.root);
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || confined_existing(&root, &path, true, "open"))
+            .await
+            .map_err(|_| Error::Internal)?
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -96,9 +121,21 @@ struct WatchControl {
     command: Arc<StdMutex<Option<sync::WatchHandle>>>,
 }
 
+fn check_watch_limit(watches: &HashMap<u32, WatchControl>, root_handle: u64) -> Result<(), Error> {
+    let count = watches
+        .values()
+        .filter(|watch| watch.root_handle == root_handle)
+        .count();
+    if count >= wire::Limits::HARD.max_watches_per_root as usize {
+        return Err(Error::ResourceExhausted);
+    }
+    Ok(())
+}
+
 pub(crate) struct Watch {
     id: u32,
     root_handle: u64,
+    lifetime: Arc<()>,
     command: Arc<StdMutex<Option<sync::WatchHandle>>>,
     receiver: mpsc::Receiver<Result<WatchUpdate, Error>>,
     owner: Weak<SessionInner>,
@@ -112,6 +149,37 @@ pub(crate) struct WatchUpdate {
     pub(crate) reset: bool,
     pub(crate) snapshot_end: bool,
     pub(crate) mutations: Vec<wire::StateMutation>,
+}
+
+// The session lock only protects the queue and ownership handoff. A worker
+// exclusively owns the file during each batch, even when CLOSE or RESET races it.
+struct Upload {
+    root_handle: u64,
+    byte_len: u64,
+    stage: Option<Box<Stage>>,
+    pending: Vec<u8>,
+    closing: bool,
+    sealed: tokio::sync::watch::Sender<bool>,
+}
+
+pub(crate) struct StageBatch {
+    stage: Box<Stage>,
+    bytes: Vec<u8>,
+    seal: bool,
+}
+
+impl Upload {
+    fn take_batch(&mut self) -> Option<StageBatch> {
+        if self.pending.is_empty() && !self.closing {
+            return None;
+        }
+        let stage = self.stage.take()?;
+        Some(StageBatch {
+            stage,
+            bytes: std::mem::take(&mut self.pending),
+            seal: self.closing,
+        })
+    }
 }
 
 struct Stage {
@@ -138,6 +206,7 @@ enum ReplayValue {
 
 #[derive(Default)]
 struct ReplayCache {
+    pending: HashMap<[u8; 16], Weak<tokio::sync::Mutex<()>>>,
     values: HashMap<[u8; 16], ([u8; 32], ReplayValue)>,
     order: VecDeque<[u8; 16]>,
 }
@@ -147,6 +216,13 @@ pub(crate) struct FileContent {
     pub(crate) bytes: Vec<u8>,
     pub(crate) content_hash: [u8; 32],
     pub(crate) modified_unix_ns: i64,
+}
+
+/// The worker owns this temporary file until the request reaches dispatch.
+/// Dropping a cancelled completion removes the file without reserving quota.
+pub(crate) struct PreparedStage {
+    stage: Box<Stage>,
+    lifetime: Arc<()>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,7 +377,7 @@ impl Runtime {
         Ok(Session {
             inner: Arc::new(SessionInner {
                 runtime: self.clone(),
-                opened: StdMutex::new(HashMap::new()),
+                opened: StdMutex::default(),
                 watches: StdMutex::new(HashMap::new()),
                 stages: StdMutex::new(HashMap::new()),
                 next_watch: AtomicU64::new(1),
@@ -358,35 +434,67 @@ impl Runtime {
 }
 
 impl Session {
-    pub(crate) async fn open(&self, request: &wire::Open) -> Result<wire::OpenResult, Error> {
+    pub(crate) async fn prepare_open(
+        &self,
+        request: &wire::Open,
+        cwd_lookup: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<OpenedRoot, Error> {
         self.ensure_open()?;
         if self.inner.opened.lock().unwrap().len()
             >= wire::Limits::HARD.max_roots_per_session as usize
         {
             return Err(Error::ResourceExhausted);
         }
-        let path = canonical_root(self.resolve_source(&request.source).await?)?;
-        let root = self.inner.runtime.root(path)?;
+        let path = self.resolve_source(&request.source).await?;
+        drop(cwd_lookup);
+        let runtime = self.inner.runtime.clone();
+        let root = tokio::task::spawn_blocking(move || runtime.root(canonical_root(path)?))
+            .await
+            .map_err(|_| Error::Internal)??;
         let read_only = request.flags & schema::fs::OPEN_READ_ONLY as u16 != 0
             || !self.inner.runtime.inner.writes_enabled;
-        let opened = OpenedRoot {
-            root: root.clone(),
+        Ok(OpenedRoot {
+            root,
+            lifetime: Arc::new(()),
             read_only,
             cross_filesystem: request.flags & schema::fs::OPEN_CROSS_FILESYSTEM as u16 != 0,
-        };
-        self.inner
-            .opened
-            .lock()
-            .unwrap()
-            .insert(root.handle, opened);
-        Ok(wire::OpenResult {
+        })
+    }
+
+    /// Only publish after the dispatcher has matched the pending OPEN. A
+    /// cancelled reopen must leave an existing handle and its uploads alone.
+    pub(crate) fn publish_open(
+        &self,
+        mut opened: OpenedRoot,
+        body_limit: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let root = &opened.root;
+        let mut roots = self.inner.opened.lock().unwrap();
+        if let Some(current) = roots.get(&root.handle) {
+            opened.lifetime = Arc::clone(&current.lifetime);
+        } else if roots.len() >= wire::Limits::HARD.max_roots_per_session as usize {
+            return Err(Error::ResourceExhausted);
+        }
+        let result = wire::OpenResult {
             root_handle: root.handle,
             root_revision: root.revision.load(Ordering::Acquire).max(1),
             path_model: path_model(),
             case_behavior: case_behavior(),
             canonical_path: root.canonical_path.clone(),
             extensions: Extensions::default(),
-        })
+        };
+        // An undeliverable OPEN must not change the flags of an existing
+        // root or consume a slot for a handle the peer never received.
+        if result.canonical_path.len() > wire::MAX_PATH_BYTES {
+            return Err(Error::ResourceExhausted);
+        }
+        let body = result.encode().map_err(|_| Error::Internal)?;
+        if body.len() > body_limit {
+            return Err(Error::ResourceExhausted);
+        }
+        let handle = root.handle;
+        Arc::make_mut(&mut *roots).insert(handle, opened);
+        Ok(body)
     }
 
     /// Close one opened root and return every staged upload invalidated by it.
@@ -396,7 +504,7 @@ impl Session {
     /// only after the correlated CLOSE Result is physically written.
     pub(crate) fn close(&self, root_handle: u64) -> Result<Vec<u64>, Error> {
         self.ensure_open()?;
-        let removed = self.inner.opened.lock().unwrap().remove(&root_handle);
+        let removed = Arc::make_mut(&mut *self.inner.opened.lock().unwrap()).remove(&root_handle);
         if removed.is_none() {
             // CLOSE is explicitly idempotent. An already-closed or never-open
             // handle owns no resources in this session.
@@ -419,7 +527,7 @@ impl Session {
             .lock()
             .unwrap()
             .retain(|staging_handle, stage| {
-                let keep = stage.root.handle != root_handle;
+                let keep = stage.root_handle != root_handle;
                 if !keep {
                     invalidated_stages.push(*staging_handle);
                 }
@@ -429,20 +537,17 @@ impl Session {
         Ok(invalidated_stages)
     }
 
-    /// Resolve an existing YAS FS component path for another typed server
-    /// family. The result has passed the same final-symlink confinement check
-    /// as FS reads; callers must not append unvalidated components to it.
-    pub(crate) fn resolved_path(
-        &self,
-        root_handle: u64,
-        path: &wire::Path,
-    ) -> Result<PathBuf, Error> {
-        let opened = self.opened(root_handle)?;
-        confined_existing(&opened.root, path, true, "open")
+    /// Capture the open roots before a request leaves the dispatcher. A
+    /// CLOSE sent right after it must not decide whether the request works.
+    pub(crate) fn roots(&self) -> OpenedRoots {
+        OpenedRoots(self.inner.opened.lock().unwrap().clone())
     }
 
-    pub(crate) async fn watch(&self, request: &wire::Watch) -> Result<Watch, Error> {
-        let opened = self.opened(request.root_handle)?;
+    pub(crate) async fn watch(
+        &self,
+        opened: OpenedRoot,
+        request: &wire::Watch,
+    ) -> Result<Watch, Error> {
         let root = opened.root.clone();
         let flags = request.flags;
         let recursive = flags & schema::fs::WATCH_RECURSIVE as u16 != 0;
@@ -457,17 +562,7 @@ impl Session {
                 "recursive or ignored WATCH on a single-file FS root",
             ));
         }
-        let current_watches = self
-            .inner
-            .watches
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|watch| watch.root_handle == request.root_handle)
-            .count();
-        if current_watches >= wire::Limits::HARD.max_watches_per_root as usize {
-            return Err(Error::ResourceExhausted);
-        }
+        check_watch_limit(&self.inner.watches.lock().unwrap(), request.root_handle)?;
         let mut patterns = sync::IgnoreSpec::parse_patterns(&request.ignore_patterns);
         if flags & schema::fs::WATCH_INCLUDE_HIDDEN as u16 == 0 {
             patterns.push(".*".to_owned());
@@ -520,22 +615,37 @@ impl Session {
         if request.settle_ms != 0 {
             options.latency = Duration::from_millis(u64::from(request.settle_ms));
         }
-        let handle = sync::start_watch(&shared, options, sink);
+        let handle = tokio::task::spawn_blocking(move || sync::start_watch(&shared, options, sink))
+            .await
+            .map_err(|_| Error::Internal)?;
         let command = Arc::new(StdMutex::new(Some(handle)));
-        self.inner.watches.lock().unwrap().insert(
-            id,
-            WatchControl {
-                root_handle: request.root_handle,
-                command: command.clone(),
-            },
-        );
         Ok(Watch {
             id,
             root_handle: request.root_handle,
+            lifetime: opened.lifetime,
             command,
             receiver,
             owner: Arc::downgrade(&self.inner),
         })
+    }
+
+    /// CLOSE and other WATCH requests can finish while the native watch
+    /// starts. Revalidate both constraints before returning a subscription.
+    pub(crate) fn publish_watch(&self, watch: &Watch) -> Result<Vec<u8>, Error> {
+        let opened = self.opened(watch.root_handle)?;
+        if !Arc::ptr_eq(&opened.lifetime, &watch.lifetime) {
+            return Err(Error::NotFound);
+        }
+        let mut watches = self.inner.watches.lock().unwrap();
+        check_watch_limit(&watches, watch.root_handle)?;
+        watches.insert(
+            watch.id,
+            WatchControl {
+                root_handle: watch.root_handle,
+                command: Arc::clone(&watch.command),
+            },
+        );
+        Ok(opened.root.canonical_path.clone())
     }
 
     pub(crate) fn unwatch(&self, subscription_id: u32) {
@@ -546,90 +656,70 @@ impl Session {
             let _ = handle.command(sync::WatchCommand::Stop);
         }
     }
+}
 
-    pub(crate) async fn fetch(&self, request: &wire::Fetch) -> Result<FileContent, Error> {
-        let opened = self.opened(request.root_handle)?;
-        let root = opened.root;
-        let path = request.path.clone();
-        let expected_hash = request.expected_hash;
-        tokio::task::spawn_blocking(move || fetch_content(&root, &path, expected_hash))
+impl OpenedRoot {
+    pub(crate) async fn fetch(self, request: wire::Fetch) -> Result<FileContent, Error> {
+        tokio::task::spawn_blocking(move || {
+            fetch_content(&self.root, &request.path, request.expected_hash)
+        })
+        .await
+        .map_err(|_| Error::Internal)?
+    }
+
+    pub(crate) async fn read(self, request: wire::Read) -> Result<QueryData, Error> {
+        tokio::task::spawn_blocking(move || read_questions(&self.root, &request.questions))
             .await
             .map_err(|_| Error::Internal)?
     }
 
-    pub(crate) async fn read(&self, request: &wire::Read) -> Result<QueryData, Error> {
-        let opened = self.opened(request.root_handle)?;
-        let root = opened.root;
-        let questions = request.questions.clone();
-        tokio::task::spawn_blocking(move || read_questions(&root, &questions))
+    pub(crate) async fn search(self, request: wire::Search) -> Result<QueryData, Error> {
+        tokio::task::spawn_blocking(move || search_root(&self.root, &request))
             .await
             .map_err(|_| Error::Internal)?
     }
 
-    pub(crate) async fn search(&self, request: &wire::Search) -> Result<QueryData, Error> {
-        let opened = self.opened(request.root_handle)?;
-        let root = opened.root;
-        let request = request.clone();
-        tokio::task::spawn_blocking(move || search_root(&root, &request))
+    pub(crate) async fn index(self, request: wire::Index) -> Result<QueryData, Error> {
+        tokio::task::spawn_blocking(move || index_root(&self.root, &request))
             .await
             .map_err(|_| Error::Internal)?
     }
 
-    pub(crate) async fn index(&self, request: &wire::Index) -> Result<QueryData, Error> {
-        let opened = self.opened(request.root_handle)?;
-        let root = opened.root;
-        let request = request.clone();
-        tokio::task::spawn_blocking(move || index_root(&root, &request))
+    pub(crate) async fn grep(self, request: wire::Grep) -> Result<QueryData, Error> {
+        tokio::task::spawn_blocking(move || grep_root(&self.root, &request))
             .await
             .map_err(|_| Error::Internal)?
     }
+}
 
-    pub(crate) async fn grep(&self, request: &wire::Grep) -> Result<QueryData, Error> {
-        let opened = self.opened(request.root_handle)?;
-        let root = opened.root;
-        let request = request.clone();
-        tokio::task::spawn_blocking(move || grep_root(&root, &request))
-            .await
-            .map_err(|_| Error::Internal)?
-    }
-
-    pub(crate) fn begin_stage(&self, request: &wire::StageWrite) -> Result<StageInfo, Error> {
-        let opened = self.opened(request.root_handle)?;
+impl Session {
+    pub(crate) async fn prepare_stage(
+        &self,
+        opened: OpenedRoot,
+        request: wire::StageWrite,
+    ) -> Result<PreparedStage, Error> {
         if opened.read_only {
             return Err(Error::Permission);
         }
         if request.in_place() && request.flags & schema::fs::STAGE_CREATE_PARENTS as u16 != 0 {
             return Err(Error::Invalid("FS STAGE_IN_PLACE with CREATE_PARENTS"));
         }
-        let mut stages = self.inner.stages.lock().unwrap();
-        if stages.len() >= wire::Limits::HARD.max_stages_per_session as usize
-            || stages
-                .values()
-                .map(|stage| stage.byte_len)
-                .sum::<u64>()
-                .checked_add(request.byte_len)
-                .is_none_or(|total| total > wire::Limits::HARD.max_staged_bytes)
-        {
-            return Err(Error::ResourceExhausted);
-        }
-        check_precondition(&opened.root, &request.path, &request.precondition)?;
-        let staging_handle =
-            next_nonzero(&self.inner.next_stage).ok_or(Error::ResourceExhausted)?;
-        let directory = self.staging_root()?.join("uploads");
-        fs::create_dir_all(&directory).map_err(os_io("mkdir"))?;
-        set_private_directory(&directory)?;
-        let temp_path = unique_temp_path(&directory, "upload")?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .map_err(os_io("open"))?;
-        stages.insert(
-            staging_handle,
-            Stage {
+        let session = self.clone();
+        let stage = tokio::task::spawn_blocking(move || {
+            check_precondition(&opened.root, &request.path, &request.precondition)?;
+            let directory = session.staging_root()?.join("uploads");
+            fs::create_dir_all(&directory).map_err(os_io("mkdir"))?;
+            set_private_directory(&directory)?;
+            let temp_path = unique_temp_path(&directory, "upload")?;
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .map_err(os_io("open"))?;
+            Ok::<_, Error>(Box::new(Stage {
                 root: opened.root,
-                path: request.path.clone(),
-                precondition: request.precondition.clone(),
+                path: request.path,
+                precondition: request.precondition,
                 flags: request.flags,
                 mode: request.mode,
                 byte_len: request.byte_len,
@@ -639,62 +729,104 @@ impl Session {
                 hasher: blake3::Hasher::new(),
                 received: 0,
                 sealed: false,
+            }))
+        })
+        .await
+        .map_err(|_| Error::Internal)??;
+        Ok(PreparedStage {
+            stage,
+            lifetime: opened.lifetime,
+        })
+    }
+
+    /// Register the upload only after matching the pending STAGE_WRITE.
+    pub(crate) fn publish_stage(&self, prepared: PreparedStage) -> Result<StageInfo, Error> {
+        let PreparedStage { stage, lifetime } = prepared;
+        let root_handle = stage.root.handle;
+        let byte_len = stage.byte_len;
+        // CLOSE or a read-only reopen can win while the worker is preparing
+        // the file or while its completion waits in the dispatch queue.
+        let roots = self.inner.opened.lock().unwrap();
+        let root = roots
+            .get(&root_handle)
+            .filter(|root| Arc::ptr_eq(&root.lifetime, &lifetime))
+            .ok_or(Error::NotFound)?;
+        if root.read_only {
+            return Err(Error::Permission);
+        }
+        let mut stages = self.inner.stages.lock().unwrap();
+        if stages.len() >= wire::Limits::HARD.max_stages_per_session as usize
+            || stages
+                .values()
+                .map(|stage| stage.byte_len)
+                .sum::<u64>()
+                .checked_add(byte_len)
+                .is_none_or(|total| total > wire::Limits::HARD.max_staged_bytes)
+        {
+            return Err(Error::ResourceExhausted);
+        }
+        let staging_handle =
+            next_nonzero(&self.inner.next_stage).ok_or(Error::ResourceExhausted)?;
+        stages.insert(
+            staging_handle,
+            Upload {
+                root_handle,
+                byte_len,
+                stage: Some(stage),
+                pending: Vec::new(),
+                closing: false,
+                sealed: tokio::sync::watch::channel(false).0,
             },
         );
         Ok(StageInfo {
             staging_handle,
-            byte_len: request.byte_len,
+            byte_len,
         })
     }
 
-    pub(crate) fn append_stage(
+    /// The transfer has checked offsets, length and receive credit. Coalesce
+    /// small frames behind at most one running write per upload.
+    pub(crate) fn queue_stage(
         &self,
         staging_handle: u64,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<u64, Error> {
-        self.ensure_open()?;
+        data: Vec<u8>,
+        seal: bool,
+    ) -> Result<Option<StageBatch>, Error> {
         let mut stages = self.inner.stages.lock().unwrap();
-        let stage = stages.get_mut(&staging_handle).ok_or(Error::NotFound)?;
-        if stage.sealed || offset != stage.received {
-            return Err(Error::Invalid("out-of-order FS staged bytes"));
+        let upload = stages.get_mut(&staging_handle).ok_or(Error::NotFound)?;
+        if upload.closing {
+            return Err(Error::Invalid("closed FS staged write"));
         }
-        let next = offset
-            .checked_add(data.len() as u64)
-            .ok_or(Error::TooLarge)?;
-        if next > stage.byte_len {
-            return Err(Error::TooLarge);
+        if upload.pending.is_empty() {
+            upload.pending = data;
+        } else {
+            upload.pending.extend_from_slice(&data);
         }
-        stage
-            .file
-            .as_mut()
-            .ok_or(Error::Closed)?
-            .write_all(data)
-            .map_err(os_io("write"))?;
-        stage.hasher.update(data);
-        stage.received = next;
-        Ok(next)
+        upload.closing = seal;
+        Ok(upload.take_batch())
     }
 
-    pub(crate) fn seal_stage(&self, staging_handle: u64) -> Result<(), Error> {
-        self.ensure_open()?;
+    pub(crate) async fn write_batch(
+        &self,
+        staging_handle: u64,
+        batch: StageBatch,
+    ) -> Result<(u64, Option<StageBatch>), Error> {
+        let (stage, written) = tokio::task::spawn_blocking(move || batch.write())
+            .await
+            .unwrap_or(Err(Error::Internal))
+            // Wake any COMMIT waiting for the seal, even after disconnect.
+            .inspect_err(|_| self.abort_stage(staging_handle))?;
         let mut stages = self.inner.stages.lock().unwrap();
-        let stage = stages.get_mut(&staging_handle).ok_or(Error::NotFound)?;
-        if stage.sealed {
-            return Ok(());
-        }
-        if stage.received != stage.byte_len {
-            return Err(Error::Invalid("incomplete FS staged write"));
-        }
-        let actual = *stage.hasher.finalize().as_bytes();
-        if actual != stage.content_hash {
-            return Err(Error::Conflict(conflict_detail(&stage.root, &stage.path)));
-        }
-        if let Some(mut file) = stage.file.take() {
-            file.flush().map_err(os_io("write"))?;
-        }
-        stage.sealed = true;
-        Ok(())
+        let upload = stages.get_mut(&staging_handle).ok_or(Error::NotFound)?;
+        let sealed = stage.sealed;
+        upload.stage = Some(stage);
+        let next = if sealed {
+            upload.sealed.send_replace(true);
+            None
+        } else {
+            upload.take_batch()
+        };
+        Ok((written, next))
     }
 
     pub(crate) fn abort_stage(&self, staging_handle: u64) {
@@ -703,6 +835,7 @@ impl Session {
 
     pub(crate) async fn commit(&self, request: &wire::Commit) -> Result<wire::CommitResult, Error> {
         self.ensure_open()?;
+        let _operation = self.operation_lock(request.operation_id).lock_owned().await;
         let fingerprint = request_fingerprint(request)?;
         if let Some(value) = self.replay(&request.operation_id, fingerprint)? {
             return match value {
@@ -718,20 +851,31 @@ impl Session {
                 }
             };
         }
-        let stage = {
-            let mut stages = self.inner.stages.lock().unwrap();
-            let stage = stages
-                .remove(&request.staging_handle)
-                .ok_or(Error::NotFound)?;
-            if !stage.sealed {
-                stages.insert(request.staging_handle, stage);
+        // COMMIT can arrive immediately after the final Transfer CLOSE.
+        // Wait only in the pending request, never in the session dispatcher.
+        let mut sealed = {
+            let stages = self.inner.stages.lock().unwrap();
+            let upload = stages.get(&request.staging_handle).ok_or(Error::NotFound)?;
+            if !upload.closing {
                 return Err(Error::Invalid("unsealed FS staged write"));
             }
-            stage
+            upload.sealed.subscribe()
         };
+        sealed
+            .wait_for(|ready| *ready)
+            .await
+            .map_err(|_| Error::NotFound)?;
+        let stage = self
+            .inner
+            .stages
+            .lock()
+            .unwrap()
+            .remove(&request.staging_handle)
+            .and_then(|upload| upload.stage)
+            .ok_or(Error::NotFound)?;
         let operation_id = request.operation_id;
         let flags = request.flags;
-        let result = tokio::task::spawn_blocking(move || commit_stage(stage, operation_id, flags))
+        let result = tokio::task::spawn_blocking(move || commit_stage(*stage, operation_id, flags))
             .await
             .map_err(|_| Error::Internal)??;
         self.remember_replay(
@@ -742,7 +886,11 @@ impl Session {
         Ok(result)
     }
 
-    pub(crate) async fn apply(&self, request: &wire::Apply) -> Result<wire::ApplyResult, Error> {
+    pub(crate) async fn apply(
+        &self,
+        request: &wire::Apply,
+        body_limit: usize,
+    ) -> Result<wire::ApplyResult, Error> {
         self.ensure_open()?;
         let opened = self.opened(request.root_handle)?;
         if opened.read_only {
@@ -751,6 +899,7 @@ impl Session {
         if request.flags & schema::fs::APPLY_ALL_OR_NONE as u16 != 0 {
             return Err(Error::Unsupported);
         }
+        let _operation = self.operation_lock(request.operation_id).lock_owned().await;
         let fingerprint = request_fingerprint(request)?;
         if let Some(value) = self.replay(&request.operation_id, fingerprint)? {
             return match value {
@@ -760,12 +909,59 @@ impl Session {
                 }
             };
         }
+        // APPLY has no continuation. Reserve the revision, count and
+        // extension length (16), plus every item with empty detail (26).
+        // Even a conflict can report a hash. Only unconditional removal
+        // always returns a hashless result.
+        let fixed = 16 + 26 * request.items.len();
+        let possible_hashes = request
+            .items
+            .iter()
+            .filter(|item| {
+                !matches!(
+                    item,
+                    wire::ApplyItem::Remove {
+                        precondition: wire::Precondition::Any,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if fixed + 32 * possible_hashes > body_limit {
+            return Err(Error::ResourceExhausted);
+        }
         let root = opened.root;
         let items = request.items.clone();
         let operation_id = request.operation_id;
-        let result = tokio::task::spawn_blocking(move || apply_items(&root, operation_id, &items))
-            .await
-            .map_err(|_| Error::Internal)??;
+        let mut result =
+            tokio::task::spawn_blocking(move || apply_items(&root, operation_id, &items))
+                .await
+                .map_err(|_| Error::Internal)??;
+        // Preserve all item outcomes. Prefer typed OS errors to free-form
+        // diagnostics and cache exactly the reply the peer can receive.
+        let hashes = result
+            .items
+            .iter()
+            .filter(|item| item.content_hash.is_some())
+            .count();
+        let mut remaining = body_limit - fixed - 32 * hashes;
+        let extensions = result
+            .extensions
+            .0
+            .iter()
+            .map(|ext| 8 + ext.value.len())
+            .sum::<usize>();
+        if extensions <= remaining {
+            remaining -= extensions;
+        } else {
+            result.extensions = Extensions::default();
+        }
+        for item in &mut result.items {
+            if item.detail.len() > remaining {
+                item.detail.clear();
+            }
+            remaining -= item.detail.len();
+        }
         self.remember_replay(
             request.operation_id,
             fingerprint,
@@ -780,6 +976,7 @@ impl Session {
         &self,
         request: &wire::Publish,
     ) -> Result<wire::PublishResult, Error> {
+        let _operation = self.operation_lock(request.operation_id).lock_owned().await;
         let _publication = self.inner.publication.lock().await;
         self.ensure_open()?;
         if !self
@@ -827,28 +1024,28 @@ impl Session {
                 terminal_handle,
                 suffix,
             } => {
-                let session = self.inner.runtime.inner.app.session.lock().await;
-                let pty_id = session
-                    .terminal_backend(*terminal_handle)
+                let cwd = super::terminal_cwd(&self.inner.runtime.inner.app, *terminal_handle)
+                    .await
                     .ok_or(Error::NotFound)?;
-                let pty = session.ptys.get(&pty_id).ok_or(Error::NotFound)?;
-                let cwd =
-                    resolve_term_cwd(pty.osc7_cwd.as_deref(), || super::pty::pty_cwd(&pty.handle))
-                        .ok_or(Error::NotFound)?;
                 let mut path = PathBuf::from(cwd);
                 append_wire_path(&mut path, suffix)?;
                 Ok(path)
             }
-            wire::RootSource::ProcessCwd(process_handle) => self
-                .inner
-                .runtime
-                .inner
-                .app
-                .process_server
-                .native_cwd(*process_handle)
-                .ok_or(Error::NotFound)
-                .and_then(|bytes| platform_path(&bytes)),
-            wire::RootSource::Staging => self.staging_root(),
+            wire::RootSource::ProcessCwd(process_handle) => {
+                let server = self.inner.runtime.inner.app.process_server.clone();
+                let handle = *process_handle;
+                tokio::task::spawn_blocking(move || server.native_cwd(handle))
+                    .await
+                    .map_err(|_| Error::Internal)?
+                    .ok_or(Error::NotFound)
+                    .and_then(|bytes| platform_path(&bytes))
+            }
+            wire::RootSource::Staging => {
+                let session = self.clone();
+                tokio::task::spawn_blocking(move || session.staging_root())
+                    .await
+                    .map_err(|_| Error::Internal)?
+            }
         }
     }
 
@@ -876,11 +1073,14 @@ impl Session {
         Err(Error::ResourceExhausted)
     }
 
-    pub(crate) fn root_path(&self, root_handle: u64) -> Result<Vec<u8>, Error> {
-        Ok(self.opened(root_handle)?.root.canonical_path.clone())
+    pub(crate) fn is_current(&self, opened: &OpenedRoot) -> bool {
+        self.opened(opened.root.handle)
+            .is_ok_and(|current| Arc::ptr_eq(&current.lifetime, &opened.lifetime))
     }
 
-    fn opened(&self, root_handle: u64) -> Result<OpenedRoot, Error> {
+    // Capture this at dispatch. Reads retain the root even after CLOSE.
+    // WATCH and STAGE_WRITE also check the lifetime before publication.
+    pub(crate) fn opened(&self, root_handle: u64) -> Result<OpenedRoot, Error> {
         self.ensure_open()?;
         self.inner
             .opened
@@ -897,6 +1097,19 @@ impl Session {
         } else {
             Ok(())
         }
+    }
+
+    // Hold the ID from replay lookup through recording the result. A COMMIT
+    // waiting for its upload to seal must not block unrelated operations.
+    fn operation_lock(&self, id: [u8; 16]) -> Arc<tokio::sync::Mutex<()>> {
+        let mut replay = self.inner.replay.lock().unwrap();
+        replay.pending.retain(|_, lock| lock.strong_count() != 0);
+        let entry = replay.pending.entry(id).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
     }
 
     fn replay(&self, id: &[u8; 16], fingerprint: [u8; 32]) -> Result<Option<ReplayValue>, Error> {
@@ -940,6 +1153,59 @@ impl Session {
     }
 }
 
+impl StageBatch {
+    fn write(self) -> Result<(Box<Stage>, u64), Error> {
+        let Self {
+            mut stage,
+            bytes,
+            seal,
+        } = self;
+        let written = bytes.len() as u64;
+        let next = stage.received.checked_add(written).ok_or(Error::TooLarge)?;
+        if next > stage.byte_len {
+            return Err(Error::TooLarge);
+        }
+        stage
+            .file
+            .as_mut()
+            .ok_or(Error::Closed)?
+            .write_all(&bytes)
+            .map_err(os_io("write"))?;
+        stage.hasher.update(&bytes);
+        stage.received = next;
+        if seal {
+            if next != stage.byte_len {
+                return Err(Error::Invalid("incomplete FS staged write"));
+            }
+            if stage.hasher.finalize().as_bytes() != &stage.content_hash {
+                return Err(Error::Conflict(conflict_detail(&stage.root, &stage.path)));
+            }
+            if let Some(mut file) = stage.file.take() {
+                file.flush().map_err(os_io("write"))?;
+            }
+            stage.sealed = true;
+        }
+        Ok((stage, written))
+    }
+}
+
+/// Delete files off the async workers. Tokio drops queued blocking jobs
+/// without running them at shutdown, so the job runs from its own Drop.
+pub(crate) fn cleanup_files(cleanup: impl FnOnce() + Send + 'static) {
+    struct Cleanup<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            if let Some(cleanup) = self.0.take() {
+                cleanup();
+            }
+        }
+    }
+    let cleanup = Cleanup(Some(cleanup));
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn_blocking(move || drop(cleanup));
+    }
+}
+
 impl Drop for SessionInner {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
@@ -950,15 +1216,21 @@ impl Drop for SessionInner {
         }
         self.stages.get_mut().unwrap().clear();
         if let Some(path) = self.staging_root.get_mut().unwrap().take() {
-            let _ = fs::remove_dir_all(path);
+            cleanup_files(move || {
+                let _ = fs::remove_dir_all(path);
+            });
         }
     }
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        self.file.take();
-        let _ = fs::remove_file(&self.temp_path);
+        let file = self.file.take();
+        let path = std::mem::take(&mut self.temp_path);
+        cleanup_files(move || {
+            drop(file);
+            let _ = fs::remove_file(path);
+        });
     }
 }
 
@@ -1851,15 +2123,13 @@ fn read_questions(root: &Root, questions: &[wire::ReadQuestion]) -> Result<Query
                 },
             },
         };
-        let encoded = wire::QueryRecord::Read(record.clone())
-            .to_typed_record()
-            .map_err(|_| Error::Internal)?;
-        let cost = encoded.body.len().saturating_add(8);
+        let record = wire::QueryRecord::Read(record);
+        let cost = query_record_size(&record)?;
         if bytes_used.saturating_add(cost) > wire::MAX_QUERY_BYTES {
             return Err(Error::TooLarge);
         }
         bytes_used += cost;
-        records.push(wire::QueryRecord::Read(record));
+        records.push(record);
     }
     Ok(QueryData {
         records,
@@ -2182,9 +2452,11 @@ fn page_paths(
 }
 
 fn query_record_size(record: &wire::QueryRecord) -> Result<usize, Error> {
+    // A transferred page carries one 12-byte QueryRecordBatch envelope
+    // per typed record. Receivers bound the entire stream to MAX_QUERY_BYTES.
     record
         .to_typed_record()
-        .map(|record| record.body.len().saturating_add(8))
+        .map(|record| record.body.len() + 8 + 12)
         .map_err(|_| Error::Internal)
 }
 

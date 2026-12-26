@@ -839,8 +839,10 @@ fn private_unix_datagram_name()
 #[cfg(unix)]
 impl Drop for NativeUnixDatagram {
     fn drop(&mut self) {
-        if let Some(path) = &self._filesystem_cleanup {
-            let _ = std::fs::remove_file(path);
+        if let Some(path) = self._filesystem_cleanup.take() {
+            crate::yas_fs::cleanup_files(move || {
+                let _ = std::fs::remove_file(path);
+            });
         }
     }
 }

@@ -690,6 +690,12 @@ mod generated_artifact_tests {
             ("git.patch_row.payload", true, |bytes| {
                 git::PatchRowRecord::decode(bytes).map(|_| ())
             }),
+            ("git.patch_row_fragment.payload", true, |bytes| {
+                git::PatchRowFragmentRecord::decode(bytes).map(|_| ())
+            }),
+            ("git.patch_fragment_cursor.payload", false, |bytes| {
+                git::QueryCursor::decode(bytes).map(|_| ())
+            }),
             ("git.patch_gap.payload", true, |bytes| {
                 git::PatchGapRecord::decode(bytes).map(|_| ())
             }),
@@ -700,6 +706,12 @@ mod generated_artifact_tests {
                 git::QueryPage::decode(bytes).map(|_| ())
             }),
             ("git.query_cursor.payload", false, |bytes| {
+                git::QueryCursor::decode(bytes).map(|_| ())
+            }),
+            ("git.log_follow_cursor.payload", false, |bytes| {
+                git::QueryCursor::decode(bytes).map(|_| ())
+            }),
+            ("git.log_token_cursor.payload", false, |bytes| {
                 git::QueryCursor::decode(bytes).map(|_| ())
             }),
             ("git.tree_entry.payload", true, |bytes| {

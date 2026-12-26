@@ -8,20 +8,88 @@ use crate::model::{
     GIT_OID_NONE, GIT_OTYPE_BLOB, GIT_OTYPE_COMMIT, GIT_OTYPE_TREE, GIT_STATUS_BUDGET,
     GIT_STATUS_CANCELLED, GIT_STATUS_INVALID, GIT_STATUS_NOT_FOUND, GIT_STATUS_OK,
     GIT_STATUS_OTHER, GIT_STATUS_TOO_LARGE, GIT_STATUS_WRONG_TYPE, GIT_TREE_TRUNCATED,
-    GitBlobRequest, GitCommitRecord, GitLogRequest, GitOid, GitTreeRecord, GitTreeRequest,
-    MAX_ENGINE_BYTES, OwnedGitCommitRecord, OwnedGitTreeRecord, ResolveResponse, Response,
-    base_response, blob_response, commit_records_size, commits_response, push_git_commit_record,
-    push_git_tree_record, resolve_response, tree_response,
+    GitBlobRequest, GitLogRequest, GitOid, GitTreeRecord, GitTreeRequest, MAX_ENGINE_BYTES,
+    OwnedGitCommitRecord, OwnedGitTreeRecord, ResolveResponse, Response, base_response,
+    blob_response, push_git_tree_record, resolve_response, tree_response,
 };
 
 use crate::{Budgets, Cancel, RepoHandle, commit_text, is_zero_oid, oid_bytes, oid_from_engine};
 
+/// Keep the last complete path whose cursor fits. A final page needs no
+/// cursor, and an unmerged INDEX path can have up to three stage records.
+pub(crate) struct ListingPage {
+    limits: crate::native::ListingLimits,
+    max_bytes: usize,
+    count: usize,
+    bytes: usize,
+    last: Vec<u8>,
+    boundary: Option<(usize, Vec<u8>)>,
+}
+
+impl ListingPage {
+    pub(crate) fn new(mut limits: crate::native::ListingLimits, budgets: &Budgets) -> Self {
+        limits.max_records = limits.max_records.min(budgets.entries_max);
+        let delivery = limits.delivery;
+        Self {
+            limits,
+            max_bytes: budgets
+                .bytes_max
+                .min(delivery.inline_bytes.max(delivery.transfer_bytes)),
+            count: 0,
+            bytes: 0,
+            last: Vec::new(),
+            boundary: None,
+        }
+    }
+
+    pub(crate) fn accept(&mut self, path: &[u8], record_bytes: usize) -> bool {
+        if self.count > 0 && self.last != path {
+            let cursor = 8 + crate::model::patch_path_size(&self.last);
+            if self.limits.fits_with_cursor(self.bytes, cursor) {
+                let (end, name) = self.boundary.get_or_insert_with(Default::default);
+                *end = self.count;
+                std::mem::swap(name, &mut self.last);
+            }
+        }
+        if self.count >= self.limits.max_records
+            || self.bytes + record_bytes > self.max_bytes
+            || !(self.limits.can_encode_path)(path)
+        {
+            return false;
+        }
+        self.count += 1;
+        self.bytes += record_bytes;
+        self.last.clear();
+        self.last.extend_from_slice(path);
+        true
+    }
+
+    pub(crate) fn truncate<T>(self, records: &mut Vec<T>) -> Option<String> {
+        let (end, path) = self.boundary?;
+        records.truncate(end);
+        Some(crate::escape_bstr(&path))
+    }
+}
+
 impl RepoHandle {
-    /// `GIT_LOG`: commits in `hides..tips`, paginated via a stateless
-    /// frontier. Budget exhaustion returns the partial page with `MORE`.
-    pub(crate) fn log(&self, req: &GitLogRequest<'_>, cancel: &Cancel) -> CommitsResponse {
+    /// `GIT_LOG`: commits in `hides..tips`, paginated via a frontier.
+    /// A caller that can retain it may supply a compact cursor size.
+    pub(crate) fn log(
+        &self,
+        req: &GitLogRequest<'_>,
+        follow_path: Option<&str>,
+        limits: crate::native::LogLimits,
+        cancel: &Cancel,
+    ) -> CommitsResponse {
         let repo = self.local();
-        let fail = |status: u8| commits_response(req.nonce, status, 0, &[], &[]);
+        let empty = |status| CommitsResponse {
+            status,
+            flags: 0,
+            compact_cursor: false,
+            frontier: Vec::new(),
+            follow_path: None,
+            records: Vec::new(),
+        };
 
         // Reject undefined flag bits (docs/git.md: INVALID on unknown flags).
         const KNOWN_LOG_FLAGS: u8 = GIT_LOG_FIRST_PARENT
@@ -30,7 +98,7 @@ impl RepoHandle {
             | GIT_LOG_FOLLOW
             | GIT_LOG_PATH_OIDS;
         if req.flags & !KNOWN_LOG_FLAGS != 0 {
-            return fail(GIT_STATUS_INVALID);
+            return empty(GIT_STATUS_INVALID);
         }
 
         let mut tips: Vec<gix::ObjectId> = Vec::new();
@@ -38,7 +106,7 @@ impl RepoHandle {
             match repo.head_id() {
                 Ok(id) => tips.push(id.detach()),
                 // Unborn branch: an empty log, not an error.
-                Err(_) => return commits_response(req.nonce, GIT_STATUS_OK, 0, &[], &[]),
+                Err(_) => return empty(GIT_STATUS_OK),
             }
         } else {
             for oid in &req.tips {
@@ -60,31 +128,39 @@ impl RepoHandle {
         } else {
             match crate::decode_path_bytes(req.path) {
                 Some(bytes) => Some(bytes),
-                None => return fail(GIT_STATUS_INVALID),
+                None => return empty(GIT_STATUS_INVALID),
             }
         };
-        match walk_log(
+        let historical_path = match follow_path {
+            None => None,
+            Some(path) if req.flags & GIT_LOG_FOLLOW != 0 && !path.is_empty() => {
+                let Some(bytes) = crate::decode_path_bytes(path) else {
+                    return empty(GIT_STATUS_INVALID);
+                };
+                Some(bytes)
+            }
+            Some(_) => return empty(GIT_STATUS_INVALID),
+        };
+        walk_log(
             &repo,
             tips,
             hides,
             req.flags,
-            limit,
+            limit.min(limits.listing.max_records),
             path_filter,
+            historical_path,
+            limits,
             &self.budgets,
             cancel,
-        ) {
-            Ok((records, frontier, more)) => {
-                let flags = if more { GIT_COMMITS_MORE } else { 0 };
-                commits_response(req.nonce, GIT_STATUS_OK, flags, &frontier, &records)
-            }
-            Err(status) => fail(status),
-        }
+        )
+        .unwrap_or_else(empty)
     }
 
     /// `GIT_TREE`: one level of a tree, oid peeled and `path` descended.
     pub(crate) fn tree(
         &self,
         req: &GitTreeRequest<'_>,
+        limits: crate::native::ListingLimits,
         cancel: &Cancel,
     ) -> Response<Vec<OwnedGitTreeRecord>> {
         let nonce = req.nonce;
@@ -93,7 +169,7 @@ impl RepoHandle {
         if req.flags != 0 {
             return fail(GIT_STATUS_INVALID);
         }
-        let tree = match resolve_tree(&repo, &req.oid, req.path) {
+        let tree = match resolve_tree(&repo, &req.oid, req.path, cancel) {
             Ok(tree) => tree,
             Err(status) => return fail(status),
         };
@@ -105,8 +181,9 @@ impl RepoHandle {
         };
         let mut records = Vec::new();
         let mut flags = 0u8;
-        let mut count = 0usize;
-        let mut last = Vec::new();
+        let mut page = ListingPage::new(limits, &self.budgets);
+        let oid_len = 4 + repo.object_hash().len_in_bytes();
+        let mut resumed = after.is_empty();
         for entry in tree.iter() {
             if cancel.is_cancelled() {
                 return fail(GIT_STATUS_CANCELLED);
@@ -116,30 +193,28 @@ impl RepoHandle {
             };
             let filename = entry.filename();
             let mode = entry.mode();
-            // The cursor is compared in the order the entries arrive in,
-            // which is git's: a subtree sorts as if its name ended in `/`.
-            // Comparing raw names instead disagrees with that order wherever
-            // a blob and a subtree share a prefix — `lib.rs` sorts before
-            // `lib` in a tree (`.` is 0x2e, `/` is 0x2f) but after it
-            // bytewise — and a page boundary landing between them silently
-            // dropped the subtree from the listing.
-            let key = git_order_key(filename.as_ref(), mode);
-            if !after.is_empty() && key <= after {
+            // Git sorts directories with an implicit slash (lib.rs before
+            // lib/). Resume after the exact name in this immutable tree so
+            // the cursor never needs an empty trailing path component.
+            if !resumed {
+                resumed = filename == after.as_slice();
                 continue;
             }
-            if count >= self.budgets.entries_max || records.len() >= self.budgets.bytes_max {
+            // Typed header, kind/reserved, mode, name length and object ID.
+            if !page.accept(filename, 18 + filename.len() + oid_len) {
+                let Some(after) = page.truncate(&mut records) else {
+                    return fail(GIT_STATUS_TOO_LARGE);
+                };
                 flags |= GIT_TREE_TRUNCATED;
                 push_git_tree_record(
                     &mut records,
                     &GitTreeRecord::Cursor {
-                        after: &crate::escape_bstr(&last),
+                        after: &after,
                         pos: 0,
                     },
                 );
                 break;
             }
-            count += 1;
-            last = key;
             let name = crate::escape_bstr(filename);
             push_git_tree_record(
                 &mut records,
@@ -150,6 +225,9 @@ impl RepoHandle {
                     name: &name,
                 },
             );
+        }
+        if !resumed {
+            return fail(GIT_STATUS_INVALID);
         }
         tree_response(nonce, GIT_STATUS_OK, flags, &records)
     }
@@ -172,8 +250,9 @@ impl RepoHandle {
         let blob_id = if path.is_empty() {
             oid_from_engine(&repo, oid)
         } else {
-            match resolve_tree_entry(&repo, oid, path) {
-                Ok((_mode, id)) => id,
+            match resolve_tree_entry(&repo, oid, path, None) {
+                Ok((mode, id)) if mode.is_blob_or_symlink() => id,
+                Ok(_) => return fail(GIT_STATUS_WRONG_TYPE, 0),
                 Err(status) => return fail(status, 0),
             }
         };
@@ -678,7 +757,155 @@ pub(crate) fn bounded_merge_bases(
     Ok(bases)
 }
 
-/// Walk `hides..tips` into a `(records, frontier, more)` triple — the core
+fn log_graph(repo: &gix::Repository) -> Option<gix::commitgraph::Graph> {
+    // The graph describes the original objects. Replacement commits can
+    // have different parents, trees and dates under the same object ID.
+    if repo.objects.store_ref().replacements().next().is_some() {
+        return None;
+    }
+    repo.commit_graph_if_enabled().ok().flatten()
+}
+
+/// Exclude the complete ancestry of each negative tip. A date-ordered
+/// paint can stop too early when a merge reaches an excluded ancestor by
+/// another path and that ancestor is newer than its child.
+///
+/// Walk both sides together to avoid scanning old shared history. Before
+/// reaching any root, a single unexpanded commit is a common ancestor of
+/// every tip: every parent chain in the explored DAG must end there. Its
+/// ancestors cannot occur above it, so stop at that boundary. Keep passing
+/// exclusions through already expanded commits until the hidden queue drains.
+pub(crate) fn log_exclusions(
+    repo: &gix::Repository,
+    shallow: Option<&gix::shallow::Commits>,
+    tips: &[gix::ObjectId],
+    hides: Vec<gix::ObjectId>,
+    budget: usize,
+    cancel: &Cancel,
+) -> Result<std::collections::HashSet<gix::ObjectId>, u8> {
+    use std::cmp::Reverse;
+    use std::collections::HashSet;
+
+    let mut hidden: HashSet<_> = hides.iter().copied().collect();
+    if hidden.is_empty() {
+        return Ok(hidden);
+    }
+    let mut visible_tips: HashSet<_> = tips
+        .iter()
+        .copied()
+        .filter(|id| !hidden.contains(id))
+        .collect();
+    if visible_tips.is_empty() {
+        return Ok(hidden);
+    }
+    if cancel.is_cancelled() {
+        return Err(GIT_STATUS_CANCELLED);
+    }
+    if budget == 0 {
+        return Err(GIT_STATUS_BUDGET);
+    }
+    // For M^!, no parent can reach M, even when the parents' histories
+    // never meet. Extra exclusions could reach M, so require an exact set.
+    if visible_tips.len() == 1 {
+        let tip = *visible_tips.iter().next().unwrap();
+        let commit = repo.find_commit(tip).map_err(|_| GIT_STATUS_OTHER)?;
+        let mut remaining = hidden.clone();
+        if commit
+            .parent_ids()
+            .all(|parent| remaining.remove(&parent.detach()))
+            && remaining.is_empty()
+        {
+            return Ok(hidden);
+        }
+    }
+
+    // Expand newer commits first: alternating sides spends half the budget
+    // walking *past* the base of a linear range. Generation and date affect
+    // scheduling only. Equal priorities preserve discovery order.
+    let graph = log_graph(repo);
+    let mut order = 0usize;
+    let mut priority = |id: gix::ObjectId| {
+        if cancel.is_cancelled() {
+            return Err(GIT_STATUS_CANCELLED);
+        }
+        order += 1;
+        if let Some(node) = graph.as_ref().and_then(|graph| graph.commit_by_id(id)) {
+            return Ok((
+                node.generation(),
+                node.committer_timestamp() as i64,
+                Reverse(order),
+            ));
+        }
+        let commit = repo.find_commit(id).map_err(|_| GIT_STATUS_OTHER)?;
+        let time = commit.time().map(|t| t.seconds).unwrap_or_default();
+        Ok((u32::MAX, time, Reverse(order)))
+    };
+    let mut seen = HashSet::new();
+    let mut queue = gix::revwalk::PriorityQueue::new();
+    for &id in tips.iter().chain(&hides) {
+        if seen.insert(id) {
+            queue.insert(priority(id)?, (id, hidden.contains(&id)));
+        }
+    }
+    // Each id enters the queue once on discovery and at most once more
+    // when an exclusion catches up with the visible walk.
+    let mut pending = seen.clone();
+    let mut hidden_left = hidden.len();
+    let mut reached_root = false;
+    let mut visited = 0;
+    let max_seen = seen.len().saturating_add(budget);
+    while let Some((id, exclude)) = queue.pop_value() {
+        if hidden_left == 0 {
+            break;
+        }
+        if cancel.is_cancelled() {
+            return Err(GIT_STATUS_CANCELLED);
+        }
+        if exclude {
+            hidden_left -= 1;
+        } else if hidden.contains(&id) {
+            continue;
+        }
+        if !reached_root && pending.len() == 1 && pending.contains(&id) {
+            continue;
+        }
+        if pending.remove(&id) {
+            if visited >= budget {
+                return Err(GIT_STATUS_BUDGET);
+            }
+            visited += 1;
+        }
+        if is_shallow(shallow, &id) {
+            reached_root = true;
+            continue;
+        }
+        let commit = repo.find_commit(id).map_err(|_| GIT_STATUS_OTHER)?;
+        let mut parents = commit.parent_ids().peekable();
+        reached_root |= parents.peek().is_none();
+        for parent in parents {
+            let parent = parent.detach();
+            let fresh = seen.insert(parent);
+            if fresh {
+                if seen.len() > max_seen {
+                    return Err(GIT_STATUS_BUDGET);
+                }
+                pending.insert(parent);
+            }
+            if exclude && hidden.insert(parent) {
+                if visible_tips.remove(&parent) && visible_tips.is_empty() {
+                    return Ok(hidden);
+                }
+                hidden_left += 1;
+                queue.insert(priority(parent)?, (parent, true));
+            } else if fresh {
+                queue.insert(priority(parent)?, (parent, false));
+            }
+        }
+    }
+    Ok(hidden)
+}
+
+/// Walk `hides..tips` into a page and its continuation — the core
 /// shared by the stateless `GIT_LOG` and the watched `GIT_LOG_PAGE`. Tips
 /// and hides are already resolved to (unvalidated) oids; `limit` is the
 /// clamped commit cap.
@@ -690,9 +917,16 @@ pub(crate) fn walk_log(
     flags: u8,
     limit: usize,
     path_filter: Option<Vec<u8>>,
+    mut historical_path: Option<Vec<u8>>,
+    log_limits: crate::native::LogLimits,
     budgets: &Budgets,
     cancel: &Cancel,
-) -> Result<(Vec<OwnedGitCommitRecord>, Vec<GitOid>, bool), u8> {
+) -> Result<CommitsResponse, u8> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let limits = log_limits.listing;
+    let compact_cursor_bytes = log_limits.compact_cursor_bytes;
     for id in tips.iter().chain(hides.iter()) {
         match repo.find_header(*id) {
             Ok(header) if header.kind() == gix::object::Kind::Commit => {}
@@ -705,11 +939,14 @@ pub(crate) fn walk_log(
     if follow && path_filter.is_none() {
         return Err(GIT_STATUS_INVALID);
     }
-    // FOLLOW tracks a single file (docs/git.md): a directory path is
-    // WRONG_TYPE. Check against the resolved tips.
-    if follow && let Some(filter) = &path_filter {
+    // FOLLOW starts at a file. A continuation can reach a directory
+    // that occupied this path before the file was created.
+    if follow
+        && historical_path.is_none()
+        && let Some(filter) = &path_filter
+    {
         for tip in &tips {
-            if let Some((mode, _)) = entry_at(repo, *tip, filter)
+            if let Some((mode, _)) = entry_at(repo, None, *tip, filter)
                 && mode & 0o170000 == 0o040000
             {
                 return Err(GIT_STATUS_WRONG_TYPE);
@@ -719,28 +956,19 @@ pub(crate) fn walk_log(
 
     let shallow = repo.shallow_commits().map_err(|_| GIT_STATUS_OTHER)?;
     let shallow = shallow.as_ref();
-    let mut walk = repo.rev_walk(tips.clone());
-    if flags & GIT_LOG_FIRST_PARENT != 0 {
-        walk = walk.first_parent_only();
-    }
-    let walk = walk
-        .with_hidden(hides)
-        .sorting(gix::revision::walk::Sorting::ByCommitTime(
-            Default::default(),
-        ));
-    let Ok(iter) = walk.all() else {
-        return Err(GIT_STATUS_OTHER);
+    let hidden = log_exclusions(repo, shallow, &tips, hides, budgets.walk_max, cancel)?;
+    let parent_limit = if flags & GIT_LOG_FIRST_PARENT != 0 {
+        1
+    } else {
+        usize::MAX
     };
 
-    // The filtered path (as followed at this commit) and its tree entry.
-    type PathAt = (Vec<u8>, Option<(u32, gix::ObjectId)>);
-    // One page entry: a commit that passed the path filter (or any commit
-    // when unfiltered), with the followed path's entry captured at match
-    // time so FOLLOW adoption and TOPO reordering cannot skew PATH_OIDS.
+    // Keep a commit and its optional PATH_OIDS record together across
+    // both the page boundary and the topological reorder.
     struct Matched {
         id: gix::ObjectId,
         parents: Vec<gix::ObjectId>,
-        path_at: Option<PathAt>,
+        records: Vec<OwnedGitCommitRecord>,
     }
 
     // Collect one page of MATCHING commits — the path filter runs during
@@ -751,16 +979,57 @@ pub(crate) fn walk_log(
     // nothing).
     let mut visited = 0usize;
     let mut more = false;
-    let mut current_path = path_filter.clone();
-    let mut records: Vec<OwnedGitCommitRecord> = Vec::new();
+    // A rename can introduce a name that the caller cannot put on the
+    // wire. It can still keep that name behind a compact cursor. Check
+    // once per name, not once per commit in a long path-filtered walk.
+    let path_bytes = |path: &[u8]| {
+        (limits.can_encode_path)(path).then(|| 4 + crate::model::patch_path_size(path))
+    };
+    let mut follow_bytes = historical_path.as_deref().map_or(Some(0), path_bytes);
+    let mut page_bytes = 0usize;
     let mut page: Vec<Matched> = Vec::new();
-    let mut visited_set: std::collections::HashSet<gix::ObjectId> = Default::default();
-    let mut parent_set: std::collections::HashSet<gix::ObjectId> = Default::default();
-    let mut parent_seen: Vec<gix::ObjectId> = tips
-        .iter()
-        .copied()
-        .filter(|tip| parent_set.insert(*tip))
-        .collect();
+    // Visit positions let us reconstruct an earlier frontier without
+    // copying all pending tips for every commit on the page.
+    let mut visit_at = std::collections::HashMap::new();
+    let mut fallback = None;
+    let mut compact_cursor = false;
+    let max_bytes = budgets.bytes_max.min(
+        limits
+            .delivery
+            .inline_bytes
+            .max(limits.delivery.transfer_bytes),
+    );
+    // Git visits the newest available commit, breaking ties in discovery
+    // order. Use the same positions for the queue and the cursor so that
+    // restarting from a frontier preserves that order, even after a merge.
+    let cache = log_graph(repo);
+    let mut graph = repo.revision_graph::<()>(cache.as_ref());
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = BinaryHeap::new();
+    let mut discovered = Vec::new();
+    let mut enqueue =
+        |queue: &mut BinaryHeap<_>, discovered: &mut Vec<_>, ids: &[gix::ObjectId]| {
+            // A sole tip will be popped before we enqueue anything else.
+            // Avoid an extra object lookup on every step of a linear walk.
+            let sole = queue.is_empty() && ids.len() == 1;
+            for &id in ids {
+                if cancel.is_cancelled() {
+                    return Err(GIT_STATUS_CANCELLED);
+                }
+                if !hidden.contains(&id) && seen.insert(id) {
+                    let time = if sole {
+                        0
+                    } else {
+                        let commit = graph.lookup(&id).map_err(|_| GIT_STATUS_OTHER)?;
+                        commit.committer_timestamp().unwrap_or_default()
+                    };
+                    queue.push((time, Reverse(discovered.len())));
+                    discovered.push(id);
+                }
+            }
+            Ok(())
+        };
+    enqueue(&mut queue, &mut discovered, &tips)?;
     // Per-page entry_at memo: a commit's tree lookup runs once, not once
     // as itself and once as its child's parent. Cleared when FOLLOW
     // adopts a new name (the memo is keyed for one path), and capped so a
@@ -769,73 +1038,184 @@ pub(crate) fn walk_log(
         Default::default();
     const ENTRY_MEMO_CAP: usize = 8192;
 
-    for info in iter {
+    while let Some((_, Reverse(index))) = queue.pop() {
         if cancel.is_cancelled() {
             return Err(GIT_STATUS_CANCELLED);
         }
-        let Ok(info) = info else {
-            return Err(GIT_STATUS_OTHER);
-        };
-        visited += 1;
         if page.len() >= limit || visited >= budgets.walk_max {
+            if visited == 0 {
+                return Err(GIT_STATUS_BUDGET);
+            }
             more = true;
             break;
         }
-        let parents: Vec<gix::ObjectId> = if is_shallow(shallow, &info.id) {
+        visited += 1;
+        let id = discovered[index];
+        // A path filter often skips almost every commit. Use the commit
+        // graph for parents and defer loading the message until it matches.
+        let object = std::cell::LazyCell::new(|| repo.find_commit(id));
+        let commit = || object.as_ref().map_err(|_| GIT_STATUS_OTHER);
+        let shallow_root = is_shallow(shallow, &id);
+        let parents: Vec<_> = if shallow_root {
             Vec::new()
+        } else if path_filter.is_some()
+            && let Some(cache) = cache.as_ref()
+            && let Some(node) = cache.commit_by_id(id)
+        {
+            node.iter_parents()
+                .take(parent_limit)
+                .map(|pos| {
+                    pos.map(|pos| cache.id_at(pos).to_owned())
+                        .map_err(|_| GIT_STATUS_OTHER)
+                })
+                .collect::<Result<_, _>>()?
         } else {
-            info.parent_ids.iter().copied().collect()
+            commit()?
+                .parent_ids()
+                .take(parent_limit)
+                .map(|p| p.detach())
+                .collect()
         };
-        visited_set.insert(info.id);
-        for parent in &parents {
-            if parent_set.insert(*parent) {
-                parent_seen.push(*parent);
+        let previous_parents = discovered.len();
+        visit_at.insert(id, visited);
+        enqueue(&mut queue, &mut discovered, &parents)?;
+        let oid_len = 4 + id.as_bytes().len();
+        let cursor_bytes = 8 + queue.len() * oid_len;
+        // A wide merge can narrow again in the same page. Remember the
+        // last resumable prefix but keep walking until the record, byte
+        // or walk limit. A complete walk needs no cursor at all.
+        let mut note_frontier = |bytes: usize, path_size: Option<usize>| {
+            if path_size.is_some_and(|size| {
+                (size == 0 || log_limits.allow_follow_cursor)
+                    && limits.fits_with_cursor(bytes, cursor_bytes + size)
+            }) {
+                compact_cursor = false;
+                fallback = None;
+            } else if compact_cursor_bytes.is_some_and(|size| limits.fits_with_cursor(bytes, size))
+            {
+                compact_cursor = true;
+                fallback = None;
+            } else if fallback.is_none() {
+                fallback = Some((
+                    visited - 1,
+                    previous_parents,
+                    page.len(),
+                    historical_path.clone(),
+                ));
             }
-        }
+        };
         let mut path_at = None;
         let mut adopt: Option<Vec<u8>> = None;
-        if let Some(filter) = &current_path {
+        if let Some(filter) = historical_path.as_ref().or(path_filter.as_ref()) {
             // Path filter: only commits whose entry at the path differs
             // from their first parent's.
             if entry_memo.len() > ENTRY_MEMO_CAP {
                 entry_memo.clear();
             }
             let parent_id = parents.first().copied();
-            let entry = entry_at_memo(repo, &mut entry_memo, info.id, filter);
-            let parent_entry =
-                parent_id.and_then(|p| entry_at_memo(repo, &mut entry_memo, p, filter));
-            let changed = entry.as_ref().map(|e| e.1) != parent_entry.as_ref().map(|e| e.1);
-            if !changed {
+            let entry = entry_at_memo(repo, cache.as_ref(), &mut entry_memo, id, filter);
+            let parent_entry = parent_id
+                .and_then(|p| entry_at_memo(repo, cache.as_ref(), &mut entry_memo, p, filter));
+            // A merge can add a tip where this file name is a directory.
+            // Treat the remaining tips as history even when the path on
+            // the first parent has not changed.
+            let follow_merge = follow && historical_path.is_none() && parents.len() > 1;
+            // The same blob can become executable or a symlink.
+            if entry == parent_entry {
+                // Even a skipped merge can enlarge the frontier.
+                if follow_merge {
+                    follow_bytes = path_bytes(filter);
+                }
+                note_frontier(page_bytes, follow_bytes);
+                if follow_merge {
+                    historical_path = Some(filter.clone());
+                }
                 continue;
             }
-            // The file exists here but not at the parent under this
-            // name: a rename happened at this commit. Find its
-            // pre-rename path in the parent tree and follow that for
-            // older commits, so history before the rename is kept.
-            if follow
-                && let Some((_, blob)) = &entry
-                && parent_entry.is_none()
-                && let Some(pid) = parent_id
-            {
-                match find_blob_path(repo, Some(pid), blob, budgets.entries_max, cancel) {
-                    Ok(Some(renamed)) => adopt = Some(renamed),
-                    Ok(None) => {}
-                    Err(status) => return Err(status),
+            // A new name may come from an exact rename or copy. Only
+            // adopt the old name if this commit makes it onto the page.
+            if follow && let Some(pid) = parent_id {
+                let was_dir = parent_entry.is_some_and(|(mode, _)| mode & 0o170000 == 0o040000);
+                if (parent_entry.is_none() || was_dir)
+                    && let Some((mode, blob)) = entry
+                    && mode & 0o170000 != 0o040000
+                {
+                    adopt =
+                        find_blob_path(repo, pid, id, (mode, blob), budgets.entries_max, cancel)?;
+                }
+                // A directory replaced by an unrelated file keeps its
+                // name, but must resume as history, not a new FOLLOW.
+                if (was_dir || follow_merge) && adopt.is_none() && historical_path.is_none() {
+                    adopt = Some(filter.clone());
                 }
             }
-            path_at = Some((filter.clone(), entry));
+            if flags & GIT_LOG_PATH_OIDS != 0 {
+                path_at = Some((filter, entry));
+            }
         }
+        // Check the whole group before accepting it. Stopping here leaves
+        // the first omitted commit on the actual frontier.
+        let path_record_bytes = path_at.map_or(0, |(path, entry)| {
+            // Typed header, kind/presence/mode, path length and optional object ID.
+            20 + usize::from(entry.is_some()) * oid_len + crate::model::patch_path_size(path)
+        });
+        let Some((record, commit_bytes)) =
+            log_commit(commit()?, shallow_root, flags, oid_len, log_limits)?.filter(
+                |(_, bytes)| {
+                    (path_at.is_none() || follow_bytes.is_some())
+                        && page_bytes + bytes + path_record_bytes <= max_bytes
+                },
+            )
+        else {
+            if page.is_empty() {
+                return Err(GIT_STATUS_BUDGET);
+            }
+            visit_at.remove(&id);
+            discovered.truncate(previous_parents);
+            more = true;
+            break;
+        };
+        let next_bytes = page_bytes + commit_bytes + path_record_bytes;
+        let mut records = Vec::with_capacity(1 + usize::from(path_at.is_some()));
+        records.push(record);
+        if let Some((path, entry)) = path_at {
+            let (otype, mode, oid) = match entry {
+                Some((mode, blob_id)) => (otype_of_mode(mode), mode, oid_bytes(blob_id.as_ref())),
+                None => (GIT_OTYPE_BLOB, 0, GIT_OID_NONE),
+            };
+            records.push(OwnedGitCommitRecord::PathAt {
+                otype,
+                mode,
+                oid,
+                path: crate::escape_bstr(path),
+            });
+        }
+
+        let next_follow_bytes = adopt.as_deref().map_or(follow_bytes, path_bytes);
+        note_frontier(next_bytes, next_follow_bytes);
+        page_bytes = next_bytes;
         page.push(Matched {
-            id: info.id,
+            id,
             parents,
-            path_at,
+            records,
         });
         // Adoption applies to commits OLDER than this one; the memo is
         // path-keyed, so it resets with the name.
         if let Some(renamed) = adopt {
-            current_path = Some(renamed);
+            historical_path = Some(renamed);
+            follow_bytes = next_follow_bytes;
             entry_memo.clear();
         }
+    }
+
+    if more && let Some((prefix, parents, commits, path)) = fallback {
+        if prefix == 0 {
+            return Err(GIT_STATUS_BUDGET);
+        }
+        visited = prefix;
+        discovered.truncate(parents);
+        page.truncate(commits);
+        historical_path = path;
     }
 
     // Topological delivery: parents never before children within the
@@ -882,67 +1262,35 @@ pub(crate) fn walk_log(
         // safety valve.
     }
 
-    let mut truncated_at: Option<usize> = None;
-    for (idx, matched) in page.iter().enumerate() {
-        if commit_records_size(&records) >= budgets.bytes_max {
-            truncated_at = Some(idx);
-            more = true;
-            break;
-        }
-        let Ok(commit) = repo.find_commit(matched.id) else {
-            return Err(GIT_STATUS_OTHER);
-        };
-        let shallow_root = is_shallow(shallow, &matched.id);
-        if !append_commit(repo, &commit, shallow_root, flags, &mut records) {
-            return Err(GIT_STATUS_OTHER);
-        }
-        if flags & GIT_LOG_PATH_OIDS != 0
-            && let Some((path, entry)) = &matched.path_at
-        {
-            let (otype, mode, oid) = match entry {
-                Some((mode, blob_id)) => (otype_of_mode(*mode), *mode, oid_bytes(blob_id.as_ref())),
-                None => (GIT_OTYPE_BLOB, 0, GIT_OID_NONE),
-            };
-            push_git_commit_record(
-                &mut records,
-                &GitCommitRecord::PathAt {
-                    otype,
-                    mode,
-                    oid,
-                    path: &crate::escape_bstr(path),
-                },
-            );
+    let records = page.into_iter().flat_map(|entry| entry.records).collect();
+    let mut frontier = Vec::new();
+    if more {
+        for parent in discovered {
+            if visit_at
+                .get(&parent)
+                .is_none_or(|&position| position > visited)
+            {
+                frontier.push(oid_bytes(parent.as_ref()));
+            }
         }
     }
-
-    // Frontier: matched-but-unemitted commits (byte-budget cut) resume
-    // from themselves; everything else resumes from the walk's pending
-    // boundary — tips and parents seen that were never visited. Extra tips
-    // that are ancestors of a resumed commit are harmless: the continuation
-    // walk deduplicates.
-    let walked_upto = truncated_at.unwrap_or(page.len());
-    let mut frontier: Vec<GitOid> = Vec::new();
-    let mut seen: std::collections::HashSet<gix::ObjectId> = Default::default();
-    for matched in &page[walked_upto..] {
-        if seen.insert(matched.id) {
-            frontier.push(oid_bytes(matched.id.as_ref()));
-        }
-    }
-    for parent in &parent_seen {
-        if !visited_set.contains(parent) && seen.insert(*parent) {
-            frontier.push(oid_bytes(parent.as_ref()));
-        }
-    }
-    if !more {
-        frontier.clear();
-    }
-    Ok((records, frontier, more))
+    Ok(CommitsResponse {
+        status: GIT_STATUS_OK,
+        flags: if more { GIT_COMMITS_MORE } else { 0 },
+        compact_cursor: more && compact_cursor,
+        frontier,
+        follow_path: historical_path
+            .filter(|_| more)
+            .map(|path| crate::escape_bstr(&path)),
+        records,
+    })
 }
 
 /// [`entry_at`] with a per-page memo — the filter loop looks a commit up
 /// once as itself and once as its child's parent.
 fn entry_at_memo(
     repo: &gix::Repository,
+    cache: Option<&gix::commitgraph::Graph>,
     memo: &mut std::collections::HashMap<gix::ObjectId, Option<(u32, gix::ObjectId)>>,
     commit: gix::ObjectId,
     path: &[u8],
@@ -950,7 +1298,7 @@ fn entry_at_memo(
     if let Some(found) = memo.get(&commit) {
         return *found;
     }
-    let entry = entry_at(repo, commit, path);
+    let entry = entry_at(repo, cache, commit, path);
     memo.insert(commit, entry);
     entry
 }
@@ -958,84 +1306,125 @@ fn entry_at_memo(
 /// The `(mode, oid)` of the entry at `path` in a commit's tree.
 fn entry_at(
     repo: &gix::Repository,
+    cache: Option<&gix::commitgraph::Graph>,
     commit: gix::ObjectId,
     path: &[u8],
 ) -> Option<(u32, gix::ObjectId)> {
-    let tree = repo.find_commit(commit).ok()?.tree().ok()?;
-    let entry = tree
-        .lookup_entry_by_path(gix::path::from_byte_slice(path))
-        .ok()??;
-    Some((entry.mode().value() as u32, entry.oid().to_owned()))
+    let tree = if let Some(node) = cache.and_then(|graph| graph.commit_by_id(commit)) {
+        repo.find_tree(node.root_tree_id()).ok()?
+    } else {
+        repo.find_commit(commit).ok()?.tree().ok()?
+    };
+    let (mode, id) = lookup_tree_entry(tree, path, None).ok()??;
+    Some((mode.value() as u32, id))
 }
 
-/// Find a path in `commit`'s tree holding blob `blob` (rename source for
-/// FOLLOW). A bounded, cancellable manual walk — the old whole-tree
-/// Recorder was unbounded per rename point. `Ok(None)` when not found or
-/// the budget was hit; the search only guides FOLLOW, so giving up is safe.
+/// Follow an exact rename in preference to a copy. Identical files are
+/// common, so merge the two sorted trees instead of looking up each match
+/// from the root of the child. Bound the work on each side independently.
 fn find_blob_path(
     repo: &gix::Repository,
-    commit: Option<gix::ObjectId>,
-    blob: &gix::ObjectId,
+    parent: gix::ObjectId,
+    child: gix::ObjectId,
+    (mode, blob): (u32, gix::ObjectId),
     budget: usize,
     cancel: &Cancel,
 ) -> Result<Option<Vec<u8>>, u8> {
-    let Some(commit) = commit else {
+    let tree_id = |id| Some(repo.find_commit(id).ok()?.tree_id().ok()?.detach());
+    let (Some(old), Some(new)) = (tree_id(parent), tree_id(child)) else {
         return Ok(None);
     };
-    let Ok(tree) = repo
-        .find_commit(commit)
-        .map_err(|_| ())
-        .and_then(|c| c.tree().map_err(|_| ()))
-    else {
-        return Ok(None);
-    };
-    let mut stack: Vec<(gix::Tree<'_>, Vec<u8>)> = vec![(tree, Vec::new())];
-    let mut visited = 0usize;
-    while let Some((tree, prefix)) = stack.pop() {
+    let mut pending = std::collections::VecDeque::from([(old, Some(new), Vec::new())]);
+    let mut copy = None;
+    let (mut old_left, mut new_left) = (budget, budget);
+    while let Some((old, new, prefix)) = pending.pop_front() {
+        if new == Some(old) && copy.is_some() {
+            break;
+        }
+        let Ok(tree) = repo.find_tree(old) else {
+            return Ok(None);
+        };
+        let Ok(current) = new.map(|id| repo.find_tree(id)).transpose() else {
+            return Ok(None);
+        };
+        let mut entries = current.iter().flat_map(|tree| tree.iter()).peekable();
         for entry in tree.iter() {
             if cancel.is_cancelled() {
                 return Err(GIT_STATUS_CANCELLED);
             }
-            visited += 1;
-            if visited > budget {
+            if old_left == 0 {
                 return Ok(None);
             }
+            old_left -= 1;
             let Ok(entry) = entry else {
                 return Ok(None);
             };
+            // Symlinks and regular files can share a blob, but changing
+            // the executable bit alone still permits an exact rename.
+            if !entry.mode().is_tree()
+                && (entry.oid() != blob.as_ref()
+                    || u32::from(entry.mode().value()) & 0o170000 != mode & 0o170000)
+            {
+                continue;
+            }
+            // EntryRef orders directories with a trailing slash. A file
+            // replaced by a directory at its old path was also removed.
+            let mut retained = None;
+            while let Some(next) = entries.peek() {
+                if cancel.is_cancelled() {
+                    return Err(GIT_STATUS_CANCELLED);
+                }
+                let Ok(next) = next else {
+                    return Ok(None);
+                };
+                let order = next.detach().cmp(&entry.detach());
+                if order.is_gt() {
+                    break;
+                }
+                if new_left == 0 {
+                    return Ok(None);
+                }
+                new_left -= 1;
+                retained = order.is_eq().then(|| next.object_id());
+                entries.next();
+                if retained.is_some() {
+                    break;
+                }
+            }
             let mut path = prefix.clone();
             if !path.is_empty() {
                 path.push(b'/');
             }
             path.extend_from_slice(entry.filename());
-            if entry.oid() == blob.as_ref() {
+            if entry.mode().is_tree() {
+                // Only changed directories can contain a deletion. Defer
+                // unchanged ones until we need to look for a copy.
+                let subtree = (entry.object_id(), retained, path);
+                if retained == Some(entry.object_id()) {
+                    pending.push_back(subtree);
+                } else {
+                    pending.push_front(subtree);
+                }
+            } else if retained.is_none() {
                 return Ok(Some(path));
-            }
-            if entry.mode().is_tree()
-                && let Ok(obj) = entry.object()
-                && let Ok(sub) = obj.peel_to_tree()
-            {
-                stack.push((sub, path));
+            } else if copy.is_none() {
+                copy = Some(path);
             }
         }
     }
-    Ok(None)
+    Ok(copy)
 }
 
-fn append_commit(
-    repo: &gix::Repository,
+fn log_commit(
     commit: &gix::Commit<'_>,
     shallow_root: bool,
     req_flags: u8,
-    records: &mut Vec<OwnedGitCommitRecord>,
-) -> bool {
-    let _ = repo;
-    let Ok(commit_ref) = commit.decode() else {
-        return false;
-    };
-    let (Ok(author), Ok(committer)) = (commit_ref.author(), commit_ref.committer()) else {
-        return false;
-    };
+    oid_len: usize,
+    limits: crate::native::LogLimits,
+) -> Result<Option<(OwnedGitCommitRecord, usize)>, u8> {
+    let commit_ref = commit.decode().map_err(|_| GIT_STATUS_OTHER)?;
+    let author = commit_ref.author().map_err(|_| GIT_STATUS_OTHER)?;
+    let committer = commit_ref.committer().map_err(|_| GIT_STATUS_OTHER)?;
     // The commit's declared encoding applies to all its text.
     let enc: Option<&[u8]> = commit_ref.encoding.map(|e| e.as_ref());
     let (author_name, l1) = commit_text(author.name, enc);
@@ -1058,45 +1447,54 @@ fn append_commit(
         .time()
         .map(|t| (t.offset / 60) as i16)
         .unwrap_or(0);
-    push_git_commit_record(
-        records,
-        &GitCommitRecord::Commit {
+    let parents = if shallow_root {
+        Vec::new()
+    } else {
+        commit_ref
+            .parents()
+            .map(|p| oid_bytes(p.as_ref()))
+            .collect()
+    };
+    if parents.len() > limits.max_parents
+        || message.len() > limits.max_message_bytes
+        || [
+            &author_name,
+            &author_email,
+            &committer_name,
+            &committer_email,
+        ]
+        .iter()
+        .any(|field| field.len() > limits.max_identity_bytes)
+    {
+        return Ok(None);
+    }
+    // Typed header, flags, parent count, timestamps and string lengths,
+    // followed by the commit, tree and parent IDs and the UTF-8 bytes.
+    let bytes = 48
+        + oid_len * (2 + parents.len())
+        + author_name.len()
+        + author_email.len()
+        + committer_name.len()
+        + committer_email.len()
+        + message.len();
+    Ok(Some((
+        OwnedGitCommitRecord::Commit {
             flags: if lossy { GIT_COMMIT_LOSSY_ENCODING } else { 0 },
             oid: oid_bytes(commit.id().as_ref()),
             tree: oid_bytes(commit_ref.tree().as_ref()),
-            parents: if shallow_root {
-                Vec::new()
-            } else {
-                commit_ref
-                    .parents()
-                    .map(|p| oid_bytes(p.as_ref()))
-                    .collect()
-            },
+            parents,
             author_time,
             author_tz,
             committer_time,
             committer_tz,
-            author_name: &author_name,
-            author_email: &author_email,
-            committer_name: &committer_name,
-            committer_email: &committer_email,
-            message: &message,
+            author_name,
+            author_email,
+            committer_name,
+            committer_email,
+            message,
         },
-    );
-    true
-}
-
-/// An entry's sort key in git's canonical tree order: the name, with `/`
-/// appended for a subtree. Git orders a tree as if every directory name
-/// ended in a slash, and the `GIT_TREE` cursor is compared in that order —
-/// so the cursor carries the key, not the bare name, and a boundary between
-/// `lib` and `lib.rs` resumes correctly in either arrangement.
-fn git_order_key(filename: &[u8], mode: gix::object::tree::EntryMode) -> Vec<u8> {
-    let mut key = filename.to_vec();
-    if mode.is_tree() {
-        key.push(b'/');
-    }
-    key
+        bytes,
+    )))
 }
 
 pub(crate) fn otype_of_mode(mode: u32) -> u8 {
@@ -1107,49 +1505,69 @@ pub(crate) fn otype_of_mode(mode: u32) -> u8 {
     }
 }
 
+/// Descend only through tree entries. Gitlinks are leaves, even when
+/// their commits happen to be present in this repository.
+pub(crate) fn lookup_tree_entry(
+    mut tree: gix::Tree<'_>,
+    path: &[u8],
+    cancel: Option<&Cancel>,
+) -> Result<Option<(gix::objs::tree::EntryMode, gix::ObjectId)>, u8> {
+    let mut parts = path.split(|&b| b == b'/').peekable();
+    while let Some(part) = parts.next() {
+        if cancel.is_some_and(Cancel::is_cancelled) {
+            return Err(GIT_STATUS_CANCELLED);
+        }
+        let Some(entry) = tree.find_entry(part) else {
+            return Ok(None);
+        };
+        if parts.peek().is_none() {
+            return Ok(Some((entry.mode(), entry.object_id())));
+        }
+        if !entry.mode().is_tree() {
+            return Ok(None);
+        }
+        tree = tree
+            .repo
+            .find_tree(entry.object_id())
+            .map_err(|_| GIT_STATUS_NOT_FOUND)?;
+    }
+    Ok(None)
+}
+
+fn root_tree<'r>(repo: &'r gix::Repository, oid: &GitOid) -> Result<gix::Tree<'r>, u8> {
+    if is_zero_oid(oid) {
+        return Err(GIT_STATUS_NOT_FOUND);
+    }
+    let id = oid_from_engine(repo, oid);
+    let object = repo.find_object(id).map_err(|_| GIT_STATUS_NOT_FOUND)?;
+    object.peel_to_tree().map_err(|_| GIT_STATUS_WRONG_TYPE)
+}
+
 /// Peel `oid` (commit/tag/tree) to a tree and descend `path`.
-pub(crate) fn resolve_tree<'r>(
+fn resolve_tree<'r>(
     repo: &'r gix::Repository,
     oid: &GitOid,
     path: &str,
+    cancel: &Cancel,
 ) -> Result<gix::Tree<'r>, u8> {
-    if is_zero_oid(oid) {
-        return Err(GIT_STATUS_NOT_FOUND);
-    }
-    let id = oid_from_engine(repo, oid);
-    let object = repo.find_object(id).map_err(|_| GIT_STATUS_NOT_FOUND)?;
-    let tree = object.peel_to_tree().map_err(|_| GIT_STATUS_WRONG_TYPE)?;
     if path.is_empty() {
-        return Ok(tree);
+        return root_tree(repo, oid);
     }
-    let bytes = crate::decode_path_bytes(path).ok_or(GIT_STATUS_INVALID)?;
-    let entry = tree
-        .lookup_entry_by_path(gix::path::from_byte_slice(&bytes))
-        .map_err(|_| GIT_STATUS_OTHER)?
-        .ok_or(GIT_STATUS_NOT_FOUND)?;
-    entry
-        .object()
-        .map_err(|_| GIT_STATUS_NOT_FOUND)?
-        .peel_to_tree()
-        .map_err(|_| GIT_STATUS_WRONG_TYPE)
+    let (mode, id) = resolve_tree_entry(repo, oid, path, Some(cancel))?;
+    if !mode.is_tree() {
+        return Err(GIT_STATUS_WRONG_TYPE);
+    }
+    repo.find_tree(id).map_err(|_| GIT_STATUS_NOT_FOUND)
 }
 
 /// Resolve `oid` + non-empty `path` to the `(mode, oid)` of a tree entry.
-pub(crate) fn resolve_tree_entry(
+fn resolve_tree_entry(
     repo: &gix::Repository,
     oid: &GitOid,
     path: &str,
-) -> Result<(u32, gix::ObjectId), u8> {
-    if is_zero_oid(oid) {
-        return Err(GIT_STATUS_NOT_FOUND);
-    }
-    let id = oid_from_engine(repo, oid);
-    let object = repo.find_object(id).map_err(|_| GIT_STATUS_NOT_FOUND)?;
-    let tree = object.peel_to_tree().map_err(|_| GIT_STATUS_WRONG_TYPE)?;
+    cancel: Option<&Cancel>,
+) -> Result<(gix::objs::tree::EntryMode, gix::ObjectId), u8> {
+    let tree = root_tree(repo, oid)?;
     let bytes = crate::decode_path_bytes(path).ok_or(GIT_STATUS_INVALID)?;
-    let entry = tree
-        .lookup_entry_by_path(gix::path::from_byte_slice(&bytes))
-        .map_err(|_| GIT_STATUS_OTHER)?
-        .ok_or(GIT_STATUS_NOT_FOUND)?;
-    Ok((entry.mode().value() as u32, entry.oid().to_owned()))
+    lookup_tree_entry(tree, &bytes, cancel)?.ok_or(GIT_STATUS_NOT_FOUND)
 }

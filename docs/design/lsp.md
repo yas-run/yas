@@ -92,11 +92,22 @@ family contract is in [yas.md](yas.md#lsp-family).
 Terminal handle plus relative path. Explicit mode names a language/profile;
 auto-discovery may start several backends. The Result returns a boot-scoped
 workspace handle, revision, UTF-8 position encoding, backend count, capability
-mask, and canonical root. `CLOSE` is idempotent; `CLOSED` reports server-side
-loss with an exact reason.
+mask, and canonical root. YAS attaches the workspace and counts it against
+the session limit only if the request is still pending and the reply fits
+the negotiated frame. Oversized replies return `RESOURCE_EXHAUSTED`. `CLOSE` is
+idempotent. `CLOSED` reports server-side loss with an exact reason.
+
+When an LSP, Git or FS `OPEN` uses a terminal's working directory, YAS
+looks it up off the session loop. The same applies to Process `SPAWN`.
+A later Terminal `CLOSE`, `RESTART` or `SIGNAL` on that connection waits
+for outstanding lookups of that terminal to finish. It can proceed while
+workspace discovery or process creation is still running.
 
 `WATCH` subscribes independently to backend lifecycle, diagnostics, and buffer
-overlays. Backend records carry phase, progress, epoch, capabilities, stable
+overlays. The server accepts one active watch per workspace. If a browser
+caller cancels while `WATCH` is pending, the browser waits for the Result
+and any required `UNWATCH` before sending a replacement.
+Backend records carry phase, progress, epoch, capabilities, stable
 identity, resource data, and failure detail. Diagnostic records are complete
 per-path replacements, including an explicit empty set to clear a file. A
 diagnostics subscription's initial snapshot carries the diagnostics the
@@ -112,7 +123,10 @@ an equal revision number can never hide stale content.
 `QUERY` is a typed union for definition, references, hover, document/workspace
 symbols, completion, code actions, formatting, rename, and signature help. It
 returns bounded typed records inline or through a sensitive MESSAGE Transfer,
-with explicit continuation. LSP JSON-RPC IDs, server-private URIs, and UTF-16
+with explicit continuation. The inline limit accounts for the cursor and
+detail text. If the transfer descriptor and metadata cannot fit the frame or
+the receive window cannot hold a complete record, the query returns
+`RESOURCE_EXHAUSTED`. LSP JSON-RPC IDs, server-private URIs, and UTF-16
 position math never cross the family.
 
 Windows file URIs use `file:///C:/...` or `file://server/share/...`. Decoding
@@ -246,6 +260,23 @@ holds an native buffer overlay: an alternate byte source into the same
 single-writer projection, versions engine-minted, the wire carrying
 `(path, line, col)` throughout, exactly as this section anticipated
 before the browser editor existed.
+
+Formatting, rename, code action and completion queries capture the target
+revision and hash at admission. For a disk target with a zero request hash, YAS
+hashes the current file. YAS returns `STALE` if the target or workspace
+buffer revision changes while the query runs, or if it cannot verify
+the text used to compute any edit range. This prevents a delayed edit
+from carrying the hash of newer text. For completions, this check applies
+when the server supplies a replacement range. Code actions are alternatives, so
+one with an edit to another file that YAS cannot verify is omitted and
+the page is marked `INCOMPLETE`.
+Core `CANCEL` forwards cancellation to a pending backend query. Workers
+check for cancellation and workspace closure before hashing a disk target
+and between response records. Cancellation frees a request slot immediately.
+A disk read already in progress keeps its worker until it finishes. The
+server queues replacements for busy workers and captures terminal working
+directories before waiting. The browser queues `OPEN` and `QUERY` requests
+past the negotiated concurrent limit.
 
 Every server→client LSP request terminates in yas:
 `workspace/configuration` from config (empty defaults);

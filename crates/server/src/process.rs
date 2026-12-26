@@ -907,6 +907,7 @@ impl Server {
     pub(crate) fn native_cwd(&self, process_handle: u64) -> Option<Vec<u8>> {
         let state = self.0.state.lock().unwrap();
         if let Some(record) = state.live.get(&process_handle).and_then(Weak::upgrade) {
+            drop(state);
             #[cfg(target_os = "linux")]
             if let Ok(path) = std::fs::read_link(format!("/proc/{}/cwd", record.pid)) {
                 use std::os::unix::ffi::OsStrExt;
@@ -1553,24 +1554,21 @@ impl Manager {
             complete_spawn_failure(&pending, NativeError::ResourceExhausted);
             return;
         }
-        let process_cwd = process_launch_cwd(req);
-        let mut command = command_for(req, session_env.as_ref(), clear_environment);
-        let merged_reader = if merged {
-            match configure_merged_output(&mut command) {
-                Ok(reader) => Some(reader),
-                Err(error) => {
-                    self.server.release_buffer(buffer_bytes);
-                    drop(permit);
-                    complete_spawn_failure(&pending, NativeError::Io(error.to_string()));
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        let spawned = spawn_child(&mut command);
+        let process_id = req.process_id;
+        let argv0 = req.argv[0].to_vec();
+        // Path canonicalization and executable lookup can touch slow mounts.
+        let spawned = tokio::task::spawn_blocking(move || {
+            let process_cwd = process_launch_cwd(&request);
+            let mut command = command_for(&request, session_env.as_ref(), clear_environment);
+            let merged_reader = merged
+                .then(|| configure_merged_output(&mut command))
+                .transpose()?;
+            spawn_child(&mut command).map(|child| (child, process_cwd, merged_reader))
+        })
+        .await
+        .unwrap_or_else(|error| Err(io::Error::other(error)));
         drop(permit);
-        let spawned = match spawned {
+        let (spawned, process_cwd, merged_reader) = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
                 self.server.release_buffer(buffer_bytes);
@@ -1618,7 +1616,7 @@ impl Manager {
             leave_residue: pending.leave_residue,
             residue_grace: pending.residue_grace,
             pid,
-            argv0: req.argv[0].to_vec(),
+            argv0,
             cwd: process_cwd,
             owner: pending.endpoint.clone(),
             owner_session: pending
@@ -1759,9 +1757,9 @@ impl Manager {
             eprintln!(
                 "Process Spawn: generation={} process_id={} pid={} argv0={:?}",
                 record.generation,
-                req.process_id,
+                process_id,
                 pid,
-                String::from_utf8_lossy(&req.argv[0])
+                String::from_utf8_lossy(&record.argv0)
             );
         }
     }

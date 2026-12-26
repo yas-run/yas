@@ -113,6 +113,229 @@ async fn hosted_server_is_private_and_stops_with_its_channel() {
     assert!(error.is_disconnected(), "{error}");
 }
 
+fn git_at(repo: &std::path::Path, time: u32, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_COMMITTER_DATE",
+            format!("{} +0000", 1_700_000_000 + time),
+        )
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn git_command(
+    server: &HostedServer,
+    repo: &std::path::Path,
+    subcommand: &str,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_yas"));
+    command
+        .arg("--on")
+        .arg(format!("socket:{}", server.socket_path().display()))
+        .args(["git", subcommand, "--repo"])
+        .arg(repo)
+        .env("YAS_PROXY", "0")
+        .kill_on_drop(true);
+    command
+}
+
+#[tokio::test]
+async fn git_show_collects_a_blob_larger_than_one_query_page() {
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| git_at(repo.path(), 0, args);
+    git(&["init", "-q"]);
+    let mut blob = vec![b'x'; yas_wire::git::MAX_QUERY_BYTES + 1];
+    blob[0] = 0;
+    std::fs::write(repo.path().join("large"), &blob).unwrap();
+    git(&["add", "large"]);
+    git(&["commit", "-qm", "large"]);
+
+    let server = start().await;
+    let show = || {
+        let mut command = git_command(&server, repo.path(), "show");
+        command.arg("HEAD:large");
+        command
+    };
+    let output = tokio::time::timeout(TIMEOUT, show().output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout.len(), blob.len());
+    assert!(output.stdout == blob);
+
+    let mut limited = show();
+    limited.arg("--max-len").arg((blob.len() - 1).to_string());
+    let output = tokio::time::timeout(TIMEOUT, limited.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn git_log_counts_a_shared_ancestor_once_across_merge_pages() {
+    let repo = tempfile::tempdir().unwrap();
+    let git = |time, args: &[&str]| git_at(repo.path(), time, args);
+    git(0, &["init", "-q", "-b", "main"]);
+    for (time, name) in [(1, "root"), (3, "common"), (4, "mainline")] {
+        git(time, &["commit", "--allow-empty", "-qm", name]);
+    }
+    // The side branch's clock was behind. The first page reaches common
+    // through mainline, then the second reaches it again through side.
+    git(0, &["checkout", "-qb", "side", "HEAD~"]);
+    git(2, &["commit", "--allow-empty", "-qm", "side"]);
+    git(0, &["checkout", "-q", "main"]);
+    git(5, &["merge", "--no-ff", "-qm", "merge", "side"]);
+    let server = HostedServer::start(options().env("YAS_GIT_LOG_MAX", "3"))
+        .await
+        .unwrap();
+    for spec in ["HEAD", "HEAD~2..HEAD", "HEAD^1...HEAD^2"] {
+        let mut command = git_command(&server, repo.path(), "log");
+        command.args(["-n", "5", spec]);
+        let output = tokio::time::timeout(TIMEOUT, command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let subjects = stdout
+            .lines()
+            .map(|line| line.split_whitespace().last().unwrap())
+            .collect::<Vec<_>>();
+        let expected = git(0, &["log", "-n", "5", "--format=%s", spec]);
+        assert_eq!(subjects, expected.lines().collect::<Vec<_>>(), "{spec}");
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn git_log_resumes_after_a_merge_too_wide_for_a_frontier_cursor() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let repo = tempfile::tempdir().unwrap();
+    git_at(repo.path(), 0, &["init", "-q", "-b", "main"]);
+    // The 171 parent IDs need more than the 4 KiB cursor limit. Give
+    // each root a distinct date so both walks have a unique order.
+    let mut import = Command::new("git")
+        .current_dir(repo.path())
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = import.stdin.take().unwrap();
+    let commit = "commit refs/heads/main";
+    let who = "committer Test <test@example.org>";
+    for id in 1..=171 {
+        writeln!(input, "reset refs/heads/main\n\n{commit}\nmark :{id}\n{who} 1700000{id:03} +0000\ndata 3\n{id:03}\n").unwrap();
+    }
+    // The current branch tip (root 171) is the implicit first parent.
+    writeln!(input, "{commit}\n{who} 1700001000 +0000\ndata 5\nmerge").unwrap();
+    for id in 1..171 {
+        writeln!(input, "merge :{id}").unwrap();
+    }
+    writeln!(input).unwrap();
+    drop(input);
+    assert!(import.wait().unwrap().success());
+
+    let server = HostedServer::start(options().env("YAS_GIT_LOG_MAX", "1"))
+        .await
+        .unwrap();
+    let log = || git_command(&server, repo.path(), "log");
+    let output = tokio::time::timeout(TIMEOUT, log().args(["-n", "172"]).output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let subjects = stdout
+        .lines()
+        .map(|line| line.split_whitespace().last().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(subjects.len(), 172);
+    assert_eq!(
+        subjects.join("\n"),
+        git_at(repo.path(), 0, &["log", "--format=%s"]).trim_end()
+    );
+    assert_first_watched_commit(log(), "1", "merge").await;
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn git_log_respects_the_remaining_limit_across_byte_bounded_pages() {
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| git_at(repo.path(), 0, args);
+    git(&["init", "-q"]);
+    let edit = |path: &str, message: &str| {
+        std::fs::write(repo.path().join(path), message).unwrap();
+        git(&["add", path]);
+        git(&["commit", "-qm", message]);
+    };
+    edit("old", "one");
+    edit("old", "two");
+    git(&["mv", "old", "new"]);
+    git(&["commit", "-qm", "three"]);
+    edit("new", "four");
+
+    // Two commits fit in a page. Only one more is needed for -n 3.
+    let server = HostedServer::start(options().env("YAS_GIT_BYTES_MAX", "400"))
+        .await
+        .unwrap();
+    let log = || git_command(&server, repo.path(), "log");
+    for (args, expected) in [
+        (&["-n", "3"][..], 3),
+        (&["-n", "0"], 0),
+        (&["--watch", "-n", "0"], 0),
+        (&["-n", "5000"], 4),
+        (&["-n", "4", "--follow", "--", "new"], 4),
+    ] {
+        let output = tokio::time::timeout(TIMEOUT, log().args(args).output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let subjects: Vec<_> = stdout
+            .lines()
+            .map(|line| line.split_whitespace().last().unwrap())
+            .collect();
+        assert_eq!(subjects, ["four", "three", "two", "one"][..expected]);
+    }
+    // A watch displays only its first page, even if the requested limit is
+    // higher than the protocol allows in one request.
+    assert_first_watched_commit(log(), "5000", "four").await;
+    server.shutdown().await.unwrap();
+}
+
+async fn assert_first_watched_commit(mut log: tokio::process::Command, limit: &str, subject: &str) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut watch = log
+        .args(["--watch", "-n", limit])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(watch.stdout.take().unwrap()).lines();
+    let first = tokio::time::timeout(TIMEOUT, lines.next_line())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.is_some_and(|line| line.split_whitespace().last() == Some(subject)));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropping_the_host_stops_the_server() {
     let server = start().await;

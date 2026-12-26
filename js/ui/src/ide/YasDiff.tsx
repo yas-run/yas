@@ -9,6 +9,7 @@
  */
 
 import {
+  type Accessor,
   createMemo,
   createSignal,
   For,
@@ -35,6 +36,8 @@ import {
   GIT_HEAD_UNBORN,
   GIT_OID_NONE,
   GIT_DIFF_UNTRACKED,
+  GIT_STATUS_CONFLICT,
+  GitStatusError,
 } from "@yas-run/core";
 import type { DiffSide } from "@yas-run/core/layout";
 import { editorAssignment } from "@yas-run/core/layout";
@@ -56,12 +59,18 @@ import {
 import { acquireRepo } from "./repoRegistry";
 import { langForFile } from "./languages";
 import { buildDiffHighlighter, lineColors } from "./diff-highlight";
-import { renderHunkText } from "./diff-render";
+import {
+  fileOnlyLabel,
+  renderHunkText,
+  unifiedFor,
+  patchLineReveal,
+  type PatchLine,
+  type UnifiedEntry,
+} from "./diff-render";
+import { diffRowKey, patchGutter, PatchWindow } from "./PatchWindow";
 import { lineWrap } from "./editorPrefs";
 import { setReveal } from "./reveal";
 import { t } from "../i18n";
-
-const dec = new TextDecoder();
 
 function basename(p: string): string {
   const s = p.replace(/\/+$/, "");
@@ -113,13 +122,31 @@ function sameRecord(x: GitPatchRecord, y: GitPatchRecord): boolean {
   return true;
 }
 
+// PATCH treats the path as a subtree. When a file and directory replace
+// each other, descendant sections belong to separate diff tiles. Keep the
+// selected file's header even if it has no text rows.
+function patchForPath(
+  records: GitPatchRecord[],
+  path: string,
+): GitPatchRecord[] {
+  let start = -1;
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
+    if (record.kind !== "file") continue;
+    if (start >= 0) return records.slice(start, i);
+    if (record.oldPath === path || record.newPath === path) start = i;
+  }
+  if (start === -1)
+    return records.some((r) => r.kind === "file") ? [] : records;
+  return start === 0 ? records : records.slice(start);
+}
+
 /** The shared repo notifier fans a worktree change out to *every* diff tile,
  *  so an edit in one pane re-runs `patch()` in all of them; without this
  *  guard each unrelated re-fetch would replace the records array and rebuild
  *  the DOM (a visible flash + scroll jump). An identical result keeps the
- *  previous array outright; a changed one reuses the unchanged records of
- *  the common prefix/suffix, so `<For>` keeps their rows' DOM and only the
- *  edited middle rebuilds. */
+ *  previous array outright. Changed results share unchanged rows even
+ *  between edits coalesced into a single refresh. */
 function reuseRecords(
   prev: GitPatchRecord[],
   next: GitPatchRecord[],
@@ -128,30 +155,57 @@ function reuseRecords(
   let head = 0;
   while (head < n && sameRecord(prev[head], next[head])) head++;
   if (head === prev.length && prev.length === next.length) return prev;
+  if (!n) return next;
   const out = next.slice();
   for (let i = 0; i < head; i++) out[i] = prev[i];
-  let tail = 0;
-  while (
-    tail < n - head &&
-    sameRecord(prev[prev.length - 1 - tail], next[next.length - 1 - tail])
-  ) {
-    out[next.length - 1 - tail] = prev[prev.length - 1 - tail];
-    tail++;
+  // Within this file each side's nonzero line numbers increase. Walk
+  // the new side for ordinary rows and the old side for deletions so
+  // insertions and gaps don't require an index of the entire patch.
+  const cursor = { oldLine: head, newLine: head };
+  for (let i = head; i < next.length; i++) {
+    const row = next[i];
+    if (row.kind !== "row" && row.kind !== "gap") continue;
+    const side = row.newLine ? "newLine" : "oldLine";
+    while (cursor[side] < prev.length) {
+      const before = prev[cursor[side]];
+      if (
+        (before.kind === "row" || before.kind === "gap") &&
+        before[side] >= row[side]
+      ) {
+        if (sameRecord(before, row)) out[i] = before;
+        break;
+      }
+      cursor[side]++;
+    }
   }
   return out;
 }
 
-/** One line of the unified (single-column) view. */
-type UnifiedEntry =
-  | { kind: "gap" }
-  | {
-      kind: "line";
-      sign: " " | "-" | "+";
-      oldLine: number;
-      newLine: number;
-      text: Uint8Array;
-      spans: Array<[number, number]>;
-    };
+// A nearby edit can replace the rows on both sides of a selection.
+// Keep the aligned row in its DOM slot so moving it doesn't clear the range.
+function DiffRows(props: {
+  rows: Accessor<GitPatchRecord[]>;
+  children: (row: GitPatchRecord) => JSX.Element;
+}) {
+  return (
+    <For each={props.rows()} keyed={diffRowKey}>
+      {(row) => (
+        <div style={{ display: "contents" }}>{props.children(row())}</div>
+      )}
+    </For>
+  );
+}
+
+function UnifiedRows(props: {
+  rows: Accessor<GitPatchRecord[]>;
+  children: (entry: UnifiedEntry) => JSX.Element;
+}) {
+  return (
+    <DiffRows rows={props.rows}>
+      {(row) => <For each={unifiedFor(row)}>{props.children}</For>}
+    </DiffRows>
+  );
+}
 
 export function YasDiff(props: {
   workspace: YasWorkspace;
@@ -180,7 +234,7 @@ export function YasDiff(props: {
     buildDiffHighlighter(props.theme, props.palette),
   );
   const cellColors = (bytes: Uint8Array): (string | null)[] =>
-    lineColors(dec.decode(bytes), lang(), highlighter());
+    lineColors(bytes, lang(), highlighter());
   // Gate the repo open on the connection actually being connected, so a diff
   // tile restored on reload waits for the transport instead of erroring.
   const wsState = createYasWorkspaceState(props.workspace);
@@ -198,13 +252,15 @@ export function YasDiff(props: {
     () => {
       connGen();
       return connConnected()
-        ? acquireRepo(props.workspace, props.connectionId, props.path)
+        ? acquireRepo(props.workspace, props.connectionId, props.path, {
+            untracked: props.side === "untracked" || props.side === "worktree",
+          })
         : null;
     },
     (h) => h.close(),
   );
 
-  const [records, setRecords] = createSignal<GitPatchRecord[]>([]);
+  const [records, setRecords] = createSignal<GitPatchRecord[] | null>(null);
   const [diffError, setDiffError] = createSignal<string | null>(null);
   // Default to the unified (single-column) view; toggle to side-by-side.
   const [viewMode, setViewMode] = createSignal<"unified" | "split">("unified");
@@ -238,117 +294,56 @@ export function YasDiff(props: {
   );
   onCleanup(() => clearActiveEditor(controller));
 
-  // Flatten the aligned records into unified lines: a modified row becomes a
-  // "-" (old) line followed by a "+" (new) line; pure add/delete/context map
-  // one-to-one. Entries are cached per record object — reuseRecords keeps
-  // unchanged records' identities, so their unified entries (and rows' DOM)
-  // survive a refetch too.
-  const unifiedCache = new WeakMap<GitPatchRecord, UnifiedEntry[]>();
-  const unifiedFor = (r: GitPatchRecord): UnifiedEntry[] => {
-    if (r.kind === "gap") return [{ kind: "gap" }];
-    if (r.kind !== "row") return [];
-    if (r.oldLine === 0) {
-      return [
-        {
-          kind: "line",
-          sign: "+",
-          oldLine: 0,
-          newLine: r.newLine,
-          text: r.newText,
-          spans: r.newSpans,
-        },
-      ];
-    }
-    if (r.newLine === 0) {
-      return [
-        {
-          kind: "line",
-          sign: "-",
-          oldLine: r.oldLine,
-          newLine: 0,
-          text: r.oldText,
-          spans: r.oldSpans,
-        },
-      ];
-    }
-    if (
-      r.oldSpans.length > 0 ||
-      r.newSpans.length > 0 ||
-      !bytesEqual(r.oldText, r.newText)
-    ) {
-      return [
-        {
-          kind: "line",
-          sign: "-",
-          oldLine: r.oldLine,
-          newLine: 0,
-          text: r.oldText,
-          spans: r.oldSpans,
-        },
-        {
-          kind: "line",
-          sign: "+",
-          oldLine: 0,
-          newLine: r.newLine,
-          text: r.newText,
-          spans: r.newSpans,
-        },
-      ];
-    }
-    return [
-      {
-        kind: "line",
-        sign: " ",
-        oldLine: r.oldLine,
-        newLine: r.newLine,
-        text: r.newText,
-        spans: [],
-      },
-    ];
-  };
-  const unifiedRows = createMemo<UnifiedEntry[]>(() => {
-    const out: UnifiedEntry[] = [];
-    for (const r of records()) {
-      if (r.kind === "file" || r.kind === "base") continue;
-      let entries = unifiedCache.get(r);
-      if (!entries) {
-        entries = unifiedFor(r);
-        unifiedCache.set(r, entries);
-      }
-      out.push(...entries);
-    }
-    return out;
+  const emptyMessage = createMemo(() => {
+    const patch = records();
+    if (!patch)
+      return repo.handle() ? t("common.loading") : t("common.opening");
+    if (patch.some((r) => r.kind === "row")) return null;
+    const file = patch.find((r) => r.kind === "file");
+    return file ? fileOnlyLabel(file.flags) : t("diff.noChanges");
   });
 
-  const rel = () => {
-    const h = repo.handle();
-    const wd = h?.workdir ?? "";
-    if (wd && props.path.startsWith(wd)) {
-      return props.path.slice(wd.length).replace(/^\/+/, "");
-    }
-    return props.path;
+  const files = createMemo(() => [
+    { oldPath: props.path, newPath: props.path, rows: records() ?? [] },
+  ]);
+
+  const rel = (h: YasNativeGitRepoHandle) => {
+    // File headers use the same slash-separated components as the query.
+    const root = h.workdir.replaceAll("\\", "/").replace(/\/+$/, "");
+    const path = props.path.replaceAll("\\", "/");
+    if (!h.workdir || !path.startsWith(root + "/")) return path;
+    return path
+      .slice(root.length)
+      .split("/")
+      .filter((part) => part && part !== ".")
+      .join("/");
   };
 
-  // Click a diff line to open the file in the editor at that line. The line's
-  // text relocates it in the live buffer (numbers drift across the diff), with
-  // the line number as a nearest-match tie-breaker — same intent as the commit
-  // view. Prefer the new-side line; fall back to the old side for deletions.
-  const jumpTo = (line: number, text: Uint8Array) => {
-    if (!props.onOpenTile) return;
-    setReveal(props.connectionId, props.path, {
-      text: dec.decode(text).replace(/[\r\n]+$/, ""),
-      line: line || 1,
-    });
-    props.onOpenTile(editorAssignment(props.connectionId, props.path));
-  };
   // Click-to-open lives only on the line-number gutter so the diff text stays
   // selectable without navigating away.
   const numCursor = props.onOpenTile ? "pointer" : "default";
   const numTitle = props.onOpenTile ? t("ide.openEditorAtLine") : "";
-  const numJump = (line: number, text: Uint8Array) =>
-    props.onOpenTile ? () => jumpTo(line, text) : undefined;
+  const numJump = (row: PatchLine, side: "old" | "new") => {
+    if (!props.onOpenTile) return;
+    return () => {
+      setReveal(props.connectionId, props.path, patchLineReveal(row, side));
+      props.onOpenTile?.(editorAssignment(props.connectionId, props.path));
+    };
+  };
 
-  const runPatch = (h: YasNativeGitRepoHandle) => {
+  let activePatch: AbortController | undefined;
+  const runPatch = (h: YasNativeGitRepoHandle, retryConflict = true) => {
+    // Busy repositories can change faster than a patch loads. Finish this
+    // handle's current read, then fold all intervening changes into one read.
+    if (activePatch) {
+      refetchPending = true;
+      return;
+    }
+    // A restart also covers changes waiting for the timer.
+    clearRefetchTimer();
+    refetchPending = false;
+    activePatch = new AbortController();
+    const { signal } = activePatch;
     // Endpoints by side:
     //  - staged:    HEAD × INDEX     (git diff --cached)
     //  - worktree:  HEAD × WORKTREE  (all changes since HEAD)
@@ -376,27 +371,55 @@ export function YasDiff(props: {
       newEp = { kind: GIT_ENDPOINT_WORKTREE, oid: GIT_OID_NONE };
       if (props.side === "untracked") flags |= GIT_DIFF_UNTRACKED;
     }
-    h.patch(oldEp, newEp, { path: rel(), flags })
+    let restart = false;
+    const path = rel(h);
+    h.patch(oldEp, newEp, {
+      path,
+      flags,
+      signal,
+    })
       .then((res) => {
+        if (signal.aborted) return;
         setDiffError(null);
         // Only swap in new records when the diff actually changed, so an
         // unrelated worktree change elsewhere doesn't rebuild this pane.
-        setRecords((prev) => reuseRecords(prev, res.records));
+        const selected = patchForPath(res.records, path);
+        setRecords((prev) => reuseRecords(prev ?? [], selected));
       })
       .catch((e: unknown) => {
         // A reset mid-request re-acquires the repo and refetches; showing
         // the transport's own message would just flash a dead end.
-        if (isTransientConnError(e)) return;
+        if (signal.aborted || isTransientConnError(e)) return;
+        // A mutable file can change between fragments. Restart from its
+        // current contents once, even if the watch has already settled.
+        if (
+          retryConflict &&
+          e instanceof GitStatusError &&
+          e.status === GIT_STATUS_CONFLICT
+        ) {
+          restart = true;
+          return;
+        }
         setDiffError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (signal.aborted) return;
+        activePatch = undefined;
+        if (restart) runPatch(h, false);
+        else if (refetchPending && canFetch()) runPatch(h);
       });
   };
 
   // Refetch pacing: the shared repo notifier fans every worktree settle out
-  // to every diff tile, so re-running patch() is debounced (trailing) and
-  // deferred while the tile is off-screen or the document hidden — one
-  // refetch runs on becoming visible instead.
-  const REFETCH_DEBOUNCE_MS = 200;
+  // to every diff tile. Coalesce from the first notification so a stream
+  // of changes cannot postpone a refresh forever. Hidden tiles defer until
+  // they become visible.
+  const REFETCH_WINDOW_MS = 200;
   let refetchTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearRefetchTimer = () => {
+    if (refetchTimer !== null) clearTimeout(refetchTimer);
+    refetchTimer = null;
+  };
   let refetchPending = false;
   let fetchedHandle: YasNativeGitRepoHandle | null = null;
   let rootEl!: HTMLDivElement;
@@ -415,7 +438,8 @@ export function YasDiff(props: {
     };
   });
   onCleanup(() => {
-    if (refetchTimer) clearTimeout(refetchTimer);
+    activePatch?.abort();
+    clearRefetchTimer();
   });
   const canFetch = () => tileVisible() && !docHidden();
 
@@ -423,35 +447,30 @@ export function YasDiff(props: {
   createEffect(
     () => [repo.handle(), repo.version()] as const,
     ([h]) => {
-      if (refetchTimer) {
-        clearTimeout(refetchTimer);
-        refetchTimer = null;
-      }
-      if (!h) {
-        fetchedHandle = null;
-        refetchPending = false;
-        setRecords([]);
-        return;
-      }
       if (h !== fetchedHandle) {
+        clearRefetchTimer();
+        activePatch?.abort();
+        activePatch = undefined;
+        fetchedHandle = h;
+        refetchPending = false;
+        setRecords(null);
+        setDiffError(null);
         // A freshly (re)acquired handle fetches immediately — first paint
         // must not wait on visibility (embedded panes can be permanently
         // hidden documents); only refetches defer while unseen.
-        fetchedHandle = h;
-        refetchPending = false;
-        runPatch(h);
+        if (h) runPatch(h);
         return;
       }
+      if (!h || refetchPending || refetchTimer !== null) return;
       if (!untrack(canFetch)) {
         refetchPending = true;
         return;
       }
-      refetchPending = false;
       refetchTimer = setTimeout(() => {
         refetchTimer = null;
         if (canFetch()) runPatch(h);
         else refetchPending = true;
-      }, REFETCH_DEBOUNCE_MS);
+      }, REFETCH_WINDOW_MS);
     },
   );
 
@@ -460,7 +479,6 @@ export function YasDiff(props: {
     if (!visible || !refetchPending) return;
     const h = untrack(() => repo.handle());
     if (!h) return;
-    refetchPending = false;
     runPatch(h);
   });
 
@@ -488,15 +506,11 @@ export function YasDiff(props: {
   // over the tail of a descender, so the bottom of a `g` went missing.
   const cell = createMemo(() => measureCell(props.fontFamily, props.fontSize));
   const rowH = () => `${cell().h}px`;
-  const numCol: JSX.CSSProperties = {
+  const numCol = createMemo<JSX.CSSProperties>(() => ({
     width: "38px",
-    "flex-shrink": 0,
-    "text-align": "right",
-    padding: "0 6px",
+    ...patchGutter,
     color: props.theme.dimFg,
-    "font-variant-numeric": "tabular-nums",
-    "user-select": "none",
-  };
+  }));
   // Follows the editor's shared soft-wrap preference (./editorPrefs), so
   // one toggle covers every code pane. Wrapped rows grow past one line —
   // hence min-height rather than height on the rows, and `break-word` so
@@ -505,9 +519,10 @@ export function YasDiff(props: {
     flex: 1,
     "min-width": 0,
     padding: "0 6px",
-    "white-space": lineWrap() ? "pre-wrap" : "pre",
+    "white-space": lineWrap() ? "break-spaces" : "pre",
     "overflow-wrap": lineWrap() ? "break-word" : "normal",
-    overflow: lineWrap() ? "visible" : "hidden",
+    "overflow-x": lineWrap() ? "visible" : "auto",
+    "overflow-y": lineWrap() ? "visible" : "hidden",
   });
 
   return (
@@ -556,7 +571,7 @@ export function YasDiff(props: {
           }
         >
           <Show
-            when={records().length > 0}
+            when={!emptyMessage()}
             fallback={
               <div
                 style={{
@@ -564,186 +579,189 @@ export function YasDiff(props: {
                   color: props.theme.dimFg,
                 }}
               >
-                {repo.handle() ? t("diff.noChanges") : t("common.opening")}
+                {emptyMessage()}
               </div>
             }
           >
-            <Show
-              when={viewMode() === "split"}
-              fallback={
-                <For each={unifiedRows()}>
-                  {(e) => {
-                    if (e.kind === "gap") {
+            <PatchWindow
+              files={files()}
+              cell={cell()}
+              split={viewMode() === "split"}
+            >
+              {(_, rows) => (
+                <Show
+                  when={viewMode() === "split"}
+                  fallback={
+                    <UnifiedRows rows={rows}>
+                      {(e) => {
+                        if (e.kind === "gap") {
+                          return (
+                            <div
+                              style={{
+                                padding: `0 ${props.scale.panelPadding}px`,
+                                color: props.theme.dimFg,
+                                background: props.theme.hoverBg,
+                                "font-size": `${props.scale.xs}px`,
+                              }}
+                            >
+                              {"⋯"}
+                            </div>
+                          );
+                        }
+                        const bg = () =>
+                          e.sign === "+"
+                            ? addBg()
+                            : e.sign === "-"
+                              ? delBg()
+                              : "transparent";
+                        const spanBg = () =>
+                          e.sign === "+"
+                            ? addSpan()
+                            : e.sign === "-"
+                              ? delSpan()
+                              : "transparent";
+                        return (
+                          <div
+                            style={{
+                              display: "flex",
+                              "min-height": rowH(),
+                              "line-height": rowH(),
+                              background: bg(),
+                            }}
+                          >
+                            <div
+                              style={{ ...numCol(), cursor: numCursor }}
+                              onClick={numJump(e, "old")}
+                              title={numTitle}
+                            >
+                              {e.oldLine || ""}
+                            </div>
+                            <div
+                              style={{ ...numCol(), cursor: numCursor }}
+                              onClick={numJump(e, "new")}
+                              title={numTitle}
+                            >
+                              {e.newLine || ""}
+                            </div>
+                            <div
+                              style={{
+                                width: "14px",
+                                "flex-shrink": 0,
+                                "text-align": "center",
+                                "user-select": "none",
+                                color:
+                                  e.sign === "+"
+                                    ? props.theme.success
+                                    : e.sign === "-"
+                                      ? props.theme.error
+                                      : props.theme.dimFg,
+                              }}
+                            >
+                              {e.sign.trim()}
+                            </div>
+                            <div
+                              style={{ ...textCol(), "padding-left": "2px" }}
+                            >
+                              {renderHunkText(
+                                e.text,
+                                e.spans,
+                                spanBg,
+                                cellColors,
+                              )}
+                            </div>
+                          </div>
+                        );
+                      }}
+                    </UnifiedRows>
+                  }
+                >
+                  <DiffRows rows={rows}>
+                    {(r) => {
+                      if (r.kind === "file") return null;
+                      if (r.kind === "base") return null;
+                      // A truncated patch ends with a cursor naming where it
+                      // stopped; it is a resume point, not a row to draw.
+                      if (r.kind === "cursor") return null;
+                      if (r.kind === "gap") {
+                        return (
+                          <div
+                            style={{
+                              padding: `0 ${props.scale.panelPadding}px`,
+                              color: props.theme.dimFg,
+                              background: props.theme.hoverBg,
+                              "font-size": `${props.scale.xs}px`,
+                            }}
+                          >
+                            {"⋯"}
+                          </div>
+                        );
+                      }
+                      const added = r.oldLine === 0;
+                      const deleted = r.newLine === 0;
                       return (
                         <div
                           style={{
-                            padding: `0 ${props.scale.panelPadding}px`,
-                            color: props.theme.dimFg,
-                            background: props.theme.hoverBg,
-                            "font-size": `${props.scale.xs}px`,
+                            display: "flex",
+                            "min-height": rowH(),
+                            "line-height": rowH(),
                           }}
                         >
-                          {"⋯"}
+                          <div
+                            style={{
+                              ...numCol(),
+                              cursor: numCursor,
+                              background: deleted ? delBg() : "transparent",
+                            }}
+                            onClick={numJump(r, "old")}
+                            title={numTitle}
+                          >
+                            {r.oldLine || ""}
+                          </div>
+                          <div
+                            style={{
+                              ...textCol(),
+                              background: deleted ? delBg() : "transparent",
+                              "border-right": `1px solid ${props.theme.subtleBorder}`,
+                            }}
+                          >
+                            {renderHunkText(
+                              r.oldText,
+                              r.oldSpans,
+                              delSpan,
+                              cellColors,
+                            )}
+                          </div>
+                          <div
+                            style={{
+                              ...numCol(),
+                              cursor: numCursor,
+                              background: added ? addBg() : "transparent",
+                            }}
+                            onClick={numJump(r, "new")}
+                            title={numTitle}
+                          >
+                            {r.newLine || ""}
+                          </div>
+                          <div
+                            style={{
+                              ...textCol(),
+                              background: added ? addBg() : "transparent",
+                            }}
+                          >
+                            {renderHunkText(
+                              r.newText,
+                              r.newSpans,
+                              addSpan,
+                              cellColors,
+                            )}
+                          </div>
                         </div>
                       );
-                    }
-                    const bg =
-                      e.sign === "+"
-                        ? addBg()
-                        : e.sign === "-"
-                          ? delBg()
-                          : "transparent";
-                    const spanBg =
-                      e.sign === "+"
-                        ? addSpan()
-                        : e.sign === "-"
-                          ? delSpan()
-                          : "transparent";
-                    const colors = cellColors(e.text);
-                    return (
-                      <div
-                        style={{
-                          display: "flex",
-                          "min-height": rowH(),
-                          "line-height": rowH(),
-                          background: bg,
-                        }}
-                      >
-                        <div
-                          style={{ ...numCol, cursor: numCursor }}
-                          onClick={numJump(e.newLine || e.oldLine, e.text)}
-                          title={numTitle}
-                        >
-                          {e.oldLine || ""}
-                        </div>
-                        <div
-                          style={{ ...numCol, cursor: numCursor }}
-                          onClick={numJump(e.newLine || e.oldLine, e.text)}
-                          title={numTitle}
-                        >
-                          {e.newLine || ""}
-                        </div>
-                        <div
-                          style={{
-                            width: "14px",
-                            "flex-shrink": 0,
-                            "text-align": "center",
-                            "user-select": "none",
-                            color:
-                              e.sign === "+"
-                                ? props.theme.success
-                                : e.sign === "-"
-                                  ? props.theme.error
-                                  : props.theme.dimFg,
-                          }}
-                        >
-                          {e.sign.trim()}
-                        </div>
-                        <div style={{ ...textCol(), "padding-left": "2px" }}>
-                          {renderHunkText(e.text, e.spans, spanBg, colors)}
-                        </div>
-                      </div>
-                    );
-                  }}
-                </For>
-              }
-            >
-              <For each={records()}>
-                {(r) => {
-                  if (r.kind === "file") return null;
-                  if (r.kind === "base") return null;
-                  // A truncated patch ends with a cursor naming where it
-                  // stopped; it is a resume point, not a row to draw.
-                  if (r.kind === "cursor") return null;
-                  if (r.kind === "gap") {
-                    return (
-                      <div
-                        style={{
-                          padding: `0 ${props.scale.panelPadding}px`,
-                          color: props.theme.dimFg,
-                          background: props.theme.hoverBg,
-                          "font-size": `${props.scale.xs}px`,
-                        }}
-                      >
-                        {"⋯"}
-                      </div>
-                    );
-                  }
-                  const added = r.oldLine === 0;
-                  const deleted = r.newLine === 0;
-                  const oldColors = cellColors(r.oldText);
-                  // An unchanged context row shows identical text on both
-                  // sides — parse it once, not twice.
-                  const newColors =
-                    r.oldSpans.length === 0 &&
-                    r.newSpans.length === 0 &&
-                    bytesEqual(r.oldText, r.newText)
-                      ? oldColors
-                      : cellColors(r.newText);
-                  const jumpText = r.newLine ? r.newText : r.oldText;
-                  const jumpLine = r.newLine || r.oldLine;
-                  return (
-                    <div
-                      style={{
-                        display: "flex",
-                        "min-height": rowH(),
-                        "line-height": rowH(),
-                      }}
-                    >
-                      <div
-                        style={{
-                          ...numCol,
-                          cursor: numCursor,
-                          background: deleted ? delBg() : "transparent",
-                        }}
-                        onClick={numJump(jumpLine, jumpText)}
-                        title={numTitle}
-                      >
-                        {r.oldLine || ""}
-                      </div>
-                      <div
-                        style={{
-                          ...textCol(),
-                          background: deleted ? delBg() : "transparent",
-                          "border-right": `1px solid ${props.theme.subtleBorder}`,
-                        }}
-                      >
-                        {renderHunkText(
-                          r.oldText,
-                          r.oldSpans,
-                          delSpan(),
-                          oldColors,
-                        )}
-                      </div>
-                      <div
-                        style={{
-                          ...numCol,
-                          cursor: numCursor,
-                          background: added ? addBg() : "transparent",
-                        }}
-                        onClick={numJump(jumpLine, jumpText)}
-                        title={numTitle}
-                      >
-                        {r.newLine || ""}
-                      </div>
-                      <div
-                        style={{
-                          ...textCol(),
-                          background: added ? addBg() : "transparent",
-                        }}
-                      >
-                        {renderHunkText(
-                          r.newText,
-                          r.newSpans,
-                          addSpan(),
-                          newColors,
-                        )}
-                      </div>
-                    </div>
-                  );
-                }}
-              </For>
-            </Show>
+                    }}
+                  </DiffRows>
+                </Show>
+              )}
+            </PatchWindow>
           </Show>
         </Show>
       </div>

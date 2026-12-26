@@ -1,16 +1,15 @@
 /**
  * Cache of a commit's message and patch, keyed by connection + repo + oid.
  *
- * A commit is immutable: its oid names its message, its author, and its patch
- * against its first parent, for as long as the object exists. The git family
- * is built on that ("oid-addressed, cache forever" — docs/design/git.md), and
- * this is where a tile takes it up.
+ * A commit's message, author and patch against its first parent are
+ * immutable. In a shallow checkout Git can hide that parent. Keep the
+ * corresponding empty-tree comparison separate so a deeper checkout
+ * can show the change against the newly visible parent.
  *
  * Without it, moving a commit tile to the dock and back refetched a log page
  * and the commit's whole patch over the wire on every move, because the tile
  * unmounts and remounts (YasTile keys on the assignment string) and its load
- * effect starts from nothing. A commit view is also the one tile whose content
- * cannot go stale, so there is nothing to trade away.
+ * effect starts from nothing.
  *
  * Bounded by rows, retained bytes, and entries: one merge across a generated
  * file can outweigh a hundred ordinary commits, while a peer can also rotate
@@ -38,6 +37,7 @@ export interface CommitInfo {
 }
 
 export interface FileDiff {
+  flags?: number;
   newPath: string;
   oldPath: string;
   rows: GitPatchRecord[];
@@ -131,10 +131,12 @@ export function commitCacheKey(
   connectionId: string,
   repoPath: string,
   oid: string,
+  shallowBoundary = false,
 ): string {
   // NUL-separated, like every other composite key here: a repo path can
   // contain anything a filesystem allows except this byte.
-  return `${connectionId}\0${repoPath}\0${oid}`;
+  const key = `${connectionId}\0${repoPath}\0${oid}`;
+  return shallowBoundary ? `${key}\0shallow` : key;
 }
 
 /** A cached commit, promoted to most-recently-used, or undefined. */

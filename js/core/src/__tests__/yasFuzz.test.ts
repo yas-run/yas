@@ -27,6 +27,8 @@ import {
   decodeFontFamily,
   decodeFsOpen,
   decodeGitOpen,
+  decodeGitPatchRowFragmentRecord,
+  decodeGitQueryCursor,
   decodeKvOpen,
   decodeLspOpen,
   decodeMediaPortalClose,
@@ -172,6 +174,29 @@ describe("YAS deterministic decoder fuzz corpus", () => {
     for (const fuzzTarget of familyTargets) {
       for (const bytes of corpus) exercise(fuzzTarget, bytes);
     }
+  });
+
+  it("exercises patch fragments and Git continuation cursors", () => {
+    const targets = [
+      target(
+        "Git patch fragment",
+        decodeGitPatchRowFragmentRecord,
+        "git.patch_row_fragment.payload",
+      ),
+      target(
+        "Git patch fragment cursor",
+        decodeGitQueryCursor,
+        "git.patch_fragment_cursor.payload",
+      ),
+      target(
+        "Git log follow cursor",
+        decodeGitQueryCursor,
+        "git.log_follow_cursor.payload",
+      ),
+    ];
+    const corpus = deterministicCorpus(targets.map(({ valid }) => valid));
+    for (const item of targets)
+      for (const bytes of corpus) exercise(item, bytes);
   });
 
   it("accepts every packed codec seed", () => {

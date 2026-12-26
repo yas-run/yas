@@ -4,18 +4,18 @@
 //! session dispatcher owns request ids, State subscriptions, Transfer credit,
 //! and frame emission. Git work remains on the semantic `yas-git` engine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use yas_wire::codec::Extensions;
+use yas_wire::codec::{Encode, Extensions};
 use yas_wire::core::{RuntimeState, Status};
 use yas_wire::fs as fs_wire;
 use yas_wire::git as wire;
 
-use super::{AppState, resolve_term_cwd, yas_fs};
+use super::{AppState, terminal_cwd, yas_fs};
 
 #[derive(Clone)]
 pub(crate) struct Runtime {
@@ -37,8 +37,26 @@ pub(crate) struct Session {
 
 struct SessionInner {
     runtime: Runtime,
-    repositories: Mutex<HashMap<u64, Repository>>,
+    repositories: Mutex<HashMap<u64, Arc<Repository>>>,
     closed: AtomicBool,
+}
+
+/// An OPEN is published by the dispatcher only after it wins against CANCEL.
+pub(crate) struct Opened {
+    result: wire::OpenResult,
+    repository: Repository,
+}
+
+pub(crate) struct PreparedFetch {
+    pub(crate) request: wire::Fetch,
+    repository: Arc<Repository>,
+}
+
+/// One-shot reads retain only the repository they depended on at dispatch.
+/// A later CLOSE removes it from the session before a worker may first run.
+pub(crate) struct PreparedRead<T> {
+    pub(crate) request: T,
+    repository: Option<Arc<Repository>>,
 }
 
 struct Repository {
@@ -46,6 +64,7 @@ struct Repository {
     object_algorithm: u8,
     revision: AtomicU64,
     diagnostic_path: Vec<u8>,
+    log_cursors: Arc<LogCursors>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +72,44 @@ pub(crate) struct QueryData {
     pub(crate) records: Vec<QueryItem>,
     pub(crate) next_cursor: wire::QueryCursor,
     pub(crate) total_hint: u64,
+}
+
+impl QueryData {
+    /// A watch cannot fall back to a Transfer. Keep encoding failures in
+    /// the same recoverable error path as a failed query reevaluation.
+    pub(crate) fn encode_watched(self, body_limit: usize) -> Result<Vec<u8>, Error> {
+        let mut records = Vec::with_capacity(self.records.len());
+        for item in self.records {
+            let QueryItem::Record(record) = item else {
+                return Err(Error::new(
+                    Status::Internal,
+                    "Git watch expected inline content",
+                ));
+            };
+            records.push(
+                record
+                    .encode_typed()
+                    .map_err(|error| Error::new(Status::Internal, error.to_string()))?,
+            );
+        }
+        let flags = if matches!(self.next_cursor, wire::QueryCursor::Start) {
+            0
+        } else {
+            yas_wire::schema::git::QUERY_PAGE_MORE as u16
+        };
+        let value = wire::WatchedQueryValue {
+            status: Status::Ok,
+            detail: String::new(),
+            page: Some(wire::QueryPage {
+                next_cursor: self.next_cursor,
+                total_hint: self.total_hint,
+                flags,
+                delivery: wire::PageDelivery::Inline(records),
+                extensions: Extensions::default(),
+            }),
+        };
+        encode_single_result(&value, body_limit)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,13 +135,81 @@ pub(crate) enum ContentKind {
     Patch,
 }
 
+// A request can be cancelled after dispatch while another Git or FS job
+// occupies the blocking pool. Check again on the worker, including for
+// operations such as OPEN, watch attachment and BLOB with no engine token.
+async fn git_worker<T: Send + 'static>(
+    cancel: yas_git::Cancel,
+    work: impl FnOnce(&yas_git::Cancel) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(move || {
+        if cancel.is_cancelled() {
+            return Err(Error::new(Status::Cancelled, "Git request cancelled"));
+        }
+        work(&cancel)
+    })
+    .await
+    .map_err(|_| Error::new(Status::Internal, "Git worker failed"))?
+}
+
+/// Attach, ACK and detach can all wait for space in the repository
+/// engine's bounded inbox. Keep those waits off the async workers, including
+/// when a watch task is aborted by UNWATCH or connection teardown.
+struct StateSubscription {
+    handle: Option<Arc<yas_git::StateHandle>>,
+    receiver: tokio::sync::mpsc::Receiver<yas_git::native::StateEvent>,
+}
+
+impl StateSubscription {
+    async fn start(
+        repository: yas_git::RepoHandle,
+        options: yas_git::StateOptions,
+        cancel: yas_git::Cancel,
+    ) -> Result<Self, Error> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        let handle = git_worker(cancel, move |_| {
+            Ok(repository.start_native_state(
+                options,
+                Box::new(move |event| sender.try_send(event).is_ok()),
+            ))
+        })
+        .await?;
+        Ok(Self {
+            handle: Some(Arc::new(handle)),
+            receiver,
+        })
+    }
+
+    fn observe_events(
+        &self,
+        callback: Box<yas_fssync::backend::EventCallback>,
+    ) -> Option<yas_fssync::backend::EventObserver> {
+        Some(self.handle.as_ref()?.observe_events(callback))
+    }
+
+    async fn acknowledge(&self, state_id: u32) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || handle.ack(state_id)).await;
+    }
+}
+
+impl Drop for StateSubscription {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let handle = self.handle.take();
+            runtime.spawn_blocking(move || drop(handle));
+        }
+    }
+}
+
 pub(crate) struct Watch {
     repository_handle: u64,
     repository_revision: u64,
     datasets: u16,
     object_algorithm: u8,
-    handle: yas_git::StateHandle,
-    receiver: tokio::sync::mpsc::Receiver<yas_git::native::StateEvent>,
+    state: StateSubscription,
 }
 
 /// One live, ref-dependent Git query backed by the repository state
@@ -93,10 +218,11 @@ pub(crate) struct Watch {
 pub(crate) struct QueryWatch {
     object_algorithm: u8,
     repository: yas_git::RepoHandle,
+    log_cursors: Arc<LogCursors>,
     request: wire::Query,
     discover_path: Option<PathBuf>,
-    handle: yas_git::StateHandle,
-    receiver: tokio::sync::mpsc::Receiver<yas_git::native::StateEvent>,
+    cancel: yas_git::Cancel,
+    state: StateSubscription,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +266,21 @@ impl Error {
 
     fn exhausted(detail: impl Into<String>) -> Self {
         Self::new(Status::ResourceExhausted, detail)
+    }
+}
+
+/// OPEN, FETCH and watched queries have no Transfer delivery. Report
+/// a typed failure if the value exceeds the codec or negotiated limit.
+pub(crate) fn encode_single_result(
+    value: &impl Encode,
+    body_limit: usize,
+) -> Result<Vec<u8>, Error> {
+    match value.encode() {
+        Ok(body) if body.len() <= body_limit => Ok(body),
+        Ok(_) | Err(yas_wire::codec::Error::LimitExceeded { .. }) => {
+            Err(Error::exhausted("Git result exceeds delivery limits"))
+        }
+        Err(error) => Err(Error::new(Status::Internal, error.to_string())),
     }
 }
 
@@ -247,11 +388,41 @@ fn query_watch_state_options(
 }
 
 impl Session {
+    /// Freeze a terminal-relative OPEN or DISCOVER source before the
+    /// terminal can be closed. Keep filesystem-root resolution and the
+    /// actual repository walk under normal worker admission.
+    pub(crate) async fn capture_terminal_source(
+        &self,
+        source: &mut wire::RepositorySource,
+    ) -> Result<(), Error> {
+        debug_assert!(matches!(source, wire::RepositorySource::TerminalCwd { .. }));
+        let path = self.resolve_source(source, None).await?;
+        *source = wire::RepositorySource::PlatformPath(platform_path_bytes(&path)?);
+        Ok(())
+    }
+
+    pub(crate) fn prepare_open(
+        &self,
+        request: wire::Open,
+    ) -> Result<PreparedRead<wire::Open>, Error> {
+        let repository = match &request.source {
+            wire::RepositorySource::Submodule {
+                parent_repository, ..
+            } => Some(self.repository(*parent_repository)?),
+            _ => None,
+        };
+        Ok(PreparedRead {
+            request,
+            repository,
+        })
+    }
+
     pub(crate) async fn open(
         &self,
-        request: &wire::Open,
-        fs: Option<&yas_fs::Session>,
-    ) -> Result<wire::OpenResult, Error> {
+        prepared: PreparedRead<wire::Open>,
+        fs: Option<&yas_fs::OpenedRoots>,
+        cancel: yas_git::Cancel,
+    ) -> Result<Opened, Error> {
         self.ensure_open()?;
         if self.inner.repositories.lock().unwrap().len()
             >= wire::Limits::HARD.max_repositories_per_session as usize
@@ -259,27 +430,26 @@ impl Session {
             return Err(Error::exhausted("Git repository limit reached"));
         }
 
-        let opened = match &request.source {
-            wire::RepositorySource::Submodule {
-                parent_repository,
-                path,
-            } => {
-                let parent = self.repository(*parent_repository)?.handle.clone();
+        let opened = match &prepared.request.source {
+            wire::RepositorySource::Submodule { path, .. } => {
+                let parent = prepared
+                    .repository
+                    .ok_or_else(|| Error::invalid("missing parent repository"))?;
                 let path = relative_path(path)?;
-                tokio::task::spawn_blocking(move || {
-                    yas_git::native::open_submodule_path(&parent, &path)
+                git_worker(cancel, move |_| {
+                    yas_git::native::open_submodule_path(&parent.handle, &path)
+                        .map_err(native_error)
                 })
-                .await
-                .map_err(|_| Error::new(Status::Internal, "Git open task failed"))?
+                .await?
             }
             source => {
                 let path = self.resolve_source(source, fs).await?;
-                tokio::task::spawn_blocking(move || yas_git::native::open_path(&path))
-                    .await
-                    .map_err(|_| Error::new(Status::Internal, "Git open task failed"))?
+                git_worker(cancel, move |_| {
+                    yas_git::native::open_path(&path).map_err(native_error)
+                })
+                .await?
             }
-        }
-        .map_err(native_error)?;
+        };
 
         let (handle, info) = opened;
         let repository_handle = self.next_repository_handle()?;
@@ -308,20 +478,18 @@ impl Session {
             .unwrap_or_default();
         let canonical_git_dir = platform_path_bytes(&info.git_dir)?;
         let revision = 1;
-        self.inner.repositories.lock().unwrap().insert(
-            repository_handle,
-            Repository {
-                handle,
-                object_algorithm,
-                revision: AtomicU64::new(revision),
-                diagnostic_path: if canonical_worktree_path.is_empty() {
-                    canonical_git_dir.clone()
-                } else {
-                    canonical_worktree_path.clone()
-                },
+        let repository = Repository {
+            handle,
+            object_algorithm,
+            revision: AtomicU64::new(revision),
+            log_cursors: Arc::default(),
+            diagnostic_path: if canonical_worktree_path.is_empty() {
+                canonical_git_dir.clone()
+            } else {
+                canonical_worktree_path.clone()
             },
-        );
-        Ok(wire::OpenResult {
+        };
+        let result = wire::OpenResult {
             repository_handle,
             repository_revision: revision,
             object_algorithm,
@@ -329,7 +497,22 @@ impl Session {
             canonical_worktree_path,
             canonical_git_dir,
             extensions: Extensions::default(),
-        })
+        };
+        Ok(Opened { result, repository })
+    }
+
+    pub(crate) fn publish_open(&self, opened: Opened, body_limit: usize) -> Result<Vec<u8>, Error> {
+        self.ensure_open()?;
+        // Validate both canonical paths before committing a handle the peer
+        // would have no way to close.
+        let body = encode_single_result(&opened.result, body_limit)?;
+        let mut repositories = self.inner.repositories.lock().unwrap();
+        // Other OPENs can finish between admission and publication.
+        if repositories.len() >= wire::Limits::HARD.max_repositories_per_session as usize {
+            return Err(Error::exhausted("Git repository limit reached"));
+        }
+        repositories.insert(opened.result.repository_handle, Arc::new(opened.repository));
+        Ok(body)
     }
 
     pub(crate) fn close(&self, repository_handle: u64) -> Result<(), Error> {
@@ -358,11 +541,12 @@ impl Session {
         yas_git::Cancel::default()
     }
 
-    pub(crate) fn watch(
+    pub(crate) async fn watch(
         &self,
         repository_handle: u64,
         datasets: u16,
         options: &wire::WatchOptions,
+        cancel: yas_git::Cancel,
     ) -> Result<Watch, Error> {
         self.ensure_open()?;
         if datasets == 0 || datasets & !(yas_wire::schema::git::WATCH_DATASETS as u16) != 0 {
@@ -394,17 +578,14 @@ impl Session {
             refs_latency: std::time::Duration::from_millis(u64::from(refs_ms)),
             status_latency: std::time::Duration::from_millis(u64::from(status_ms)),
         };
-        let (sender, receiver) = tokio::sync::mpsc::channel(8);
-        let outbox: yas_git::native::StateSink =
-            Box::new(move |event| sender.try_send(event).is_ok());
-        let handle = repository.handle.start_native_state(state_options, outbox);
+        let state =
+            StateSubscription::start(repository.handle.clone(), state_options, cancel).await?;
         Ok(Watch {
             repository_handle,
             repository_revision: repository.revision.load(Ordering::Acquire).max(1),
             datasets,
             object_algorithm: repository.object_algorithm,
-            handle,
-            receiver,
+            state,
         })
     }
 
@@ -416,12 +597,17 @@ impl Session {
     pub(crate) async fn watch_query(
         &self,
         request: &wire::WatchQuery,
-        fs: Option<&yas_fs::Session>,
+        fs: Option<&yas_fs::OpenedRoots>,
+        cancel: yas_git::Cancel,
     ) -> Result<QueryWatch, Error> {
         self.ensure_open()?;
-        let (object_algorithm, repository_handle) = {
+        let (object_algorithm, repository_handle, log_cursors) = {
             let repository = self.repository(request.repository_handle)?;
-            (repository.object_algorithm, repository.handle.clone())
+            (
+                repository.object_algorithm,
+                repository.handle.clone(),
+                repository.log_cursors.clone(),
+            )
         };
         let discover_path = if let wire::QueryBody::Discover { source, .. } = &request.body {
             Some(self.resolve_source(source, fs).await?)
@@ -436,78 +622,105 @@ impl Session {
             // the complete event, so this value is deliberately unused.
             initial_receive_credit: 0,
             body: request.body.clone(),
-            extensions: Extensions::default(),
+            extensions: if request.supports_log_tokens() {
+                Extensions(vec![wire::log_token_extension()])
+            } else if request.supports_patch_fragments() {
+                Extensions(vec![wire::patch_fragment_extension()])
+            } else {
+                Extensions::default()
+            },
         };
-        let (sender, receiver) = tokio::sync::mpsc::channel(8);
-        let outbox: yas_git::native::StateSink =
-            Box::new(move |event| sender.try_send(event).is_ok());
         let options = request
             .options()
             .map_err(|_| Error::invalid("invalid Git query watch timing"))?;
-        let handle = repository_handle
-            .start_native_state(query_watch_state_options(&request.body, &options), outbox);
+        let state = StateSubscription::start(
+            repository_handle.clone(),
+            query_watch_state_options(&request.body, &options),
+            cancel.clone(),
+        )
+        .await?;
         Ok(QueryWatch {
             object_algorithm,
             repository: repository_handle,
+            log_cursors,
             request: query,
             discover_path,
-            handle,
-            receiver,
+            cancel,
+            state,
+        })
+    }
+
+    pub(crate) fn prepare_query(
+        &self,
+        request: wire::Query,
+    ) -> Result<PreparedRead<wire::Query>, Error> {
+        let repository = if request.repository_handle == 0 {
+            if !matches!(request.body, wire::QueryBody::Discover { .. }) {
+                return Err(Error::invalid("Git query requires a repository"));
+            }
+            None
+        } else {
+            Some(self.repository(request.repository_handle)?)
+        };
+        Ok(PreparedRead {
+            request,
+            repository,
         })
     }
 
     pub(crate) async fn query(
         &self,
-        request: &wire::Query,
-        fs: Option<&yas_fs::Session>,
+        prepared: PreparedRead<wire::Query>,
+        fs: Option<&yas_fs::OpenedRoots>,
+        delivery: yas_git::native::QueryDelivery,
         cancel: yas_git::Cancel,
     ) -> Result<QueryData, Error> {
         self.ensure_open()?;
-        let (handle, object_algorithm) = if request.repository_handle == 0 {
-            if !matches!(request.body, wire::QueryBody::Discover { .. }) {
-                return Err(Error::invalid("Git query requires a repository"));
-            }
-            (None, yas_wire::schema::git::OBJECT_SHA1 as u8)
-        } else {
-            let repository = self.repository(request.repository_handle)?;
-            (Some(repository.handle.clone()), repository.object_algorithm)
-        };
+        let PreparedRead {
+            request,
+            repository,
+        } = prepared;
         let discover_path = if let wire::QueryBody::Discover { source, .. } = &request.body {
             Some(self.resolve_source(source, fs).await?)
         } else {
             None
         };
-        let request = request.clone();
-        tokio::task::spawn_blocking(move || {
-            run_query(
-                handle.as_ref(),
-                object_algorithm,
+        git_worker(cancel, move |cancel| {
+            let repo = repository.as_deref();
+            run_query_with_cursors(
+                repo.map(|repo| &repo.handle),
+                repo.map_or(yas_wire::schema::git::OBJECT_SHA1 as u8, |repo| {
+                    repo.object_algorithm
+                }),
                 &request,
                 discover_path.as_deref(),
-                &cancel,
+                delivery,
+                cancel,
+                repo.map(|repo| repo.log_cursors.as_ref()),
             )
         })
         .await
-        .map_err(|_| Error::new(Status::Internal, "Git query task failed"))?
     }
 
-    pub(crate) async fn fetch(
-        &self,
-        request: &wire::Fetch,
-        cancel: yas_git::Cancel,
-    ) -> Result<wire::FetchResult, Error> {
+    pub(crate) fn prepare_fetch(&self, request: wire::Fetch) -> Result<PreparedFetch, Error> {
         self.ensure_open()?;
-        if !yas_git::native::fetch_available() {
-            return Err(Error::new(Status::Unavailable, "Git fetch is disabled"));
-        }
-        let (handle, object_algorithm, revision) = {
-            let repository = self.repository(request.repository_handle)?;
-            (
-                repository.handle.clone(),
-                repository.object_algorithm,
-                repository.revision.load(Ordering::Acquire).max(1),
-            )
-        };
+        // A pipelined CLOSE can run before the first poll of the worker.
+        let repository = self.repository(request.repository_handle)?;
+        Ok(PreparedFetch {
+            request,
+            repository,
+        })
+    }
+}
+
+impl PreparedFetch {
+    pub(crate) async fn run(&self, cancel: yas_git::Cancel) -> Result<wire::FetchResult, Error> {
+        let Self {
+            request,
+            repository,
+        } = self;
+        let object_algorithm = repository.object_algorithm;
+        let handle = repository.handle.clone();
         let remote = std::str::from_utf8(&request.remote)
             .map_err(|_| Error::invalid("Git remote is not UTF-8"))?
             .to_owned();
@@ -522,12 +735,12 @@ impl Session {
             .collect::<Result<Vec<_>, _>>()?;
         let flags = map_u16_flags(request.flags, yas_wire::schema::git::FETCH_FLAGS, "FETCH")?;
         let timeout_ms = request.timeout_ms;
-        let response = tokio::task::spawn_blocking(move || {
-            handle.native_fetch(&remote, &refspecs, flags, timeout_ms, &cancel)
+        let response = git_worker(cancel, move |cancel| {
+            handle
+                .native_fetch(&remote, &refspecs, flags, timeout_ms, cancel)
+                .map_err(native_error)
         })
-        .await
-        .map_err(|_| Error::new(Status::Internal, "Git fetch task failed"))?
-        .map_err(native_error)?;
+        .await?;
         let mut refs = Vec::new();
         for record in response.refs {
             let yas_git::native::FetchRef {
@@ -550,42 +763,40 @@ impl Session {
                 detail,
             });
         }
-        let repository_revision = {
-            let repository = self.repository(request.repository_handle)?;
-            repository
-                .revision
-                .fetch_add(1, Ordering::AcqRel)
-                .max(revision)
-                .saturating_add(1)
-        };
+        let repository_revision = repository
+            .revision
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         Ok(wire::FetchResult {
             repository_revision,
             refs,
             extensions: Extensions::default(),
         })
     }
+}
 
-    fn repository(&self, repository_handle: u64) -> Result<RepositoryRef<'_>, Error> {
-        let repositories = self.inner.repositories.lock().unwrap();
-        if !repositories.contains_key(&repository_handle) {
-            return Err(Error::new(Status::NotFound, "unknown Git repository"));
-        }
-        Ok(RepositoryRef {
-            repositories,
-            repository_handle,
-        })
+impl Session {
+    fn repository(&self, repository_handle: u64) -> Result<Arc<Repository>, Error> {
+        self.inner
+            .repositories
+            .lock()
+            .unwrap()
+            .get(&repository_handle)
+            .cloned()
+            .ok_or_else(|| Error::new(Status::NotFound, "unknown Git repository"))
     }
 
     async fn resolve_source(
         &self,
         source: &wire::RepositorySource,
-        fs: Option<&yas_fs::Session>,
+        fs: Option<&yas_fs::OpenedRoots>,
     ) -> Result<PathBuf, Error> {
         match source {
             wire::RepositorySource::PlatformPath(path) => platform_path(path),
             wire::RepositorySource::Fs { root_handle, path } => fs
                 .ok_or_else(|| Error::new(Status::NotFound, "unknown FS session"))?
                 .resolved_path(*root_handle, path)
+                .await
                 .map_err(|error| Error::new(Status::NotFound, error.to_string())),
             wire::RepositorySource::Submodule { .. } => {
                 Err(Error::invalid("nested Git submodule source"))
@@ -594,19 +805,11 @@ impl Session {
                 terminal_handle,
                 suffix,
             } => {
-                let session = self.inner.runtime.inner.app.session.lock().await;
-                let pty_id = session
-                    .terminal_backend(*terminal_handle)
-                    .ok_or_else(|| Error::new(Status::NotFound, "unknown terminal"))?;
-                let pty = session
-                    .ptys
-                    .get(&pty_id)
-                    .ok_or_else(|| Error::new(Status::NotFound, "unknown terminal"))?;
-                let cwd =
-                    resolve_term_cwd(pty.osc7_cwd.as_deref(), || super::pty::pty_cwd(&pty.handle))
-                        .ok_or_else(|| {
-                            Error::new(Status::NotFound, "terminal has no working directory")
-                        })?;
+                let cwd = terminal_cwd(&self.inner.runtime.inner.app, *terminal_handle)
+                    .await
+                    .ok_or_else(|| {
+                        Error::new(Status::NotFound, "terminal has no working directory")
+                    })?;
                 let mut path = PathBuf::from(cwd);
                 append_path(&mut path, suffix)?;
                 Ok(path)
@@ -641,11 +844,11 @@ impl Watch {
         &self,
         callback: Box<yas_fssync::backend::EventCallback>,
     ) -> Option<yas_fssync::backend::EventObserver> {
-        Some(self.handle.observe_events(callback))
+        self.state.observe_events(callback)
     }
 
     pub(crate) async fn next(&mut self) -> Option<Result<WatchEvent, Error>> {
-        match self.receiver.recv().await? {
+        match self.state.receiver.recv().await? {
             yas_git::native::StateEvent::Snapshot { state_id, records } => Some(
                 convert_state_snapshot(self.datasets, self.object_algorithm, state_id, records)
                     .map(|records| WatchEvent::Snapshot { state_id, records }),
@@ -661,8 +864,8 @@ impl Watch {
         }
     }
 
-    pub(crate) fn acknowledge(&self, state_id: u32) {
-        self.handle.ack(state_id);
+    pub(crate) async fn acknowledge(&self, state_id: u32) {
+        self.state.acknowledge(state_id).await;
     }
 }
 
@@ -671,11 +874,12 @@ impl QueryWatch {
         &self,
         callback: Box<yas_fssync::backend::EventCallback>,
     ) -> Option<yas_fssync::backend::EventObserver> {
-        Some(self.handle.observe_events(callback))
+        self.state.observe_events(callback)
     }
 
-    pub(crate) async fn next(&mut self) -> Option<QueryWatchUpdate> {
-        let yas_git::native::StateEvent::Snapshot { state_id, .. } = self.receiver.recv().await?
+    pub(crate) async fn next(&mut self, inline_bytes: usize) -> Option<QueryWatchUpdate> {
+        let yas_git::native::StateEvent::Snapshot { state_id, .. } =
+            self.state.receiver.recv().await?
         else {
             return None;
         };
@@ -683,22 +887,22 @@ impl QueryWatch {
         let object_algorithm = self.object_algorithm;
         let request = self.request.clone();
         let discover_path = self.discover_path.clone();
-        let converted = tokio::task::spawn_blocking(move || {
-            run_query(
+        let log_cursors = self.log_cursors.clone();
+        let converted = git_worker(self.cancel.clone(), move |cancel| {
+            run_query_with_cursors(
                 Some(&repository),
                 object_algorithm,
                 &request,
                 discover_path.as_deref(),
-                &yas_git::Cancel::default(),
+                yas_git::native::QueryDelivery {
+                    inline_bytes,
+                    transfer_bytes: 0,
+                },
+                cancel,
+                Some(&log_cursors),
             )
         })
         .await
-        .unwrap_or_else(|_| {
-            Err(Error::new(
-                Status::Internal,
-                "Git watched query task failed",
-            ))
-        })
         .and_then(inline_watched_content);
         Some(QueryWatchUpdate {
             update_id: state_id,
@@ -706,12 +910,15 @@ impl QueryWatch {
         })
     }
 
-    pub(crate) fn acknowledge(&self, update_id: u32) {
-        self.handle.ack(update_id);
+    pub(crate) async fn acknowledge(&self, update_id: u32) {
+        self.state.acknowledge(update_id).await;
     }
+}
 
-    pub(crate) fn stop(&self) {
-        self.handle.stop();
+impl Drop for QueryWatch {
+    fn drop(&mut self) {
+        // Aborting the watch task alone detaches any blocking reevaluation.
+        self.cancel.cancel();
     }
 }
 
@@ -752,29 +959,10 @@ fn inline_watched_content(mut data: QueryData) -> Result<QueryData, Error> {
     Ok(data)
 }
 
-impl Drop for QueryWatch {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 impl Drop for SessionInner {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         self.repositories.lock().unwrap().clear();
-    }
-}
-
-struct RepositoryRef<'a> {
-    repositories: std::sync::MutexGuard<'a, HashMap<u64, Repository>>,
-    repository_handle: u64,
-}
-
-impl std::ops::Deref for RepositoryRef<'_> {
-    type Target = Repository;
-
-    fn deref(&self) -> &Self::Target {
-        &self.repositories[&self.repository_handle]
     }
 }
 
@@ -811,14 +999,56 @@ fn native_status(status: yas_git::native::Status) -> Status {
     }
 }
 
+#[cfg(test)]
 fn run_query(
     repository: Option<&yas_git::RepoHandle>,
     object_algorithm: u8,
     request: &wire::Query,
     discover_path: Option<&Path>,
+    delivery: yas_git::native::QueryDelivery,
     cancel: &yas_git::Cancel,
 ) -> Result<QueryData, Error> {
+    run_query_with_cursors(
+        repository,
+        object_algorithm,
+        request,
+        discover_path,
+        delivery,
+        cancel,
+        None,
+    )
+}
+
+fn run_query_with_cursors(
+    repository: Option<&yas_git::RepoHandle>,
+    object_algorithm: u8,
+    request: &wire::Query,
+    discover_path: Option<&Path>,
+    delivery: yas_git::native::QueryDelivery,
+    cancel: &yas_git::Cancel,
+    log_cursors: Option<&LogCursors>,
+) -> Result<QueryData, Error> {
     use wire::QueryBody;
+
+    let max_records = match request.max_records {
+        0 => wire::MAX_QUERY_RECORDS,
+        limit => usize::from(limit).min(wire::MAX_QUERY_RECORDS),
+    };
+    let delivery = yas_git::native::QueryDelivery {
+        inline_bytes: delivery.inline_bytes.min(wire::MAX_QUERY_BYTES),
+        transfer_bytes: delivery.transfer_bytes.min(wire::MAX_QUERY_BYTES),
+    };
+    let listing = yas_git::native::ListingLimits {
+        max_records,
+        can_encode_path: |path| {
+            fs_wire::Path::validate_components(path.split(|&byte| byte == b'/')).is_ok()
+        },
+        max_cursor_bytes: wire::MAX_CURSOR_BYTES,
+        // Only a MESSAGE page replaces the inline count and reserved
+        // u16s with a sensitive descriptor (42 fixed + 4 length + 8 extension).
+        transfer_cursor_bytes: delivery.inline_bytes.saturating_sub(54 - 4),
+        delivery,
+    };
 
     match &request.body {
         QueryBody::Resolve { spec } => {
@@ -869,54 +1099,14 @@ fn run_query(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(query_page(records, wire::QueryCursor::Start))
         }
-        QueryBody::Log {
-            spec,
-            tips,
-            hides,
-            path,
-            flags,
-        } => {
-            let repository = repository.ok_or_else(|| Error::invalid("missing repository"))?;
-            let mut resolved_tips = tips.iter().map(engine_oid).collect::<Result<Vec<_>, _>>()?;
-            let resolved_hides = hides
-                .iter()
-                .map(engine_oid)
-                .collect::<Result<Vec<_>, _>>()?;
-            if !spec.is_empty() {
-                let spec = std::str::from_utf8(spec)
-                    .map_err(|_| Error::invalid("Git revision specification is not UTF-8"))?;
-                let response = repository
-                    .native_resolve(spec, cancel)
-                    .map_err(native_error)?;
-                resolved_tips = response.tips;
-                if !response.hides.is_empty() {
-                    return run_log(
-                        repository,
-                        object_algorithm,
-                        request,
-                        LogInputs {
-                            tips: resolved_tips,
-                            hides: response.hides,
-                            path,
-                            flags: *flags,
-                        },
-                        cancel,
-                    );
-                }
-            }
-            run_log(
-                repository,
-                object_algorithm,
-                request,
-                LogInputs {
-                    tips: resolved_tips,
-                    hides: resolved_hides,
-                    path,
-                    flags: *flags,
-                },
-                cancel,
-            )
-        }
+        QueryBody::Log { .. } => run_log(
+            repository.ok_or_else(|| Error::invalid("missing repository"))?,
+            object_algorithm,
+            request,
+            listing,
+            cancel,
+            log_cursors.filter(|_| request.supports_log_tokens()),
+        ),
         QueryBody::Tree { tree, path } => {
             let repository = repository.ok_or_else(|| Error::invalid("missing repository"))?;
             let after = match &request.cursor {
@@ -925,7 +1115,13 @@ fn run_query(
                 _ => return Err(Error::invalid("invalid Git TREE cursor")),
             };
             let response = repository
-                .native_tree(engine_oid(tree)?, &path.components, &after, cancel)
+                .native_tree_for_delivery(
+                    engine_oid(tree)?,
+                    &path.components,
+                    &after,
+                    listing,
+                    cancel,
+                )
                 .map_err(native_error)?;
             let mut out = Vec::new();
             let mut next = wire::QueryCursor::Start;
@@ -991,7 +1187,7 @@ fn run_query(
                 _ => return Err(Error::invalid("invalid Git DIFF cursor")),
             };
             let response = repository
-                .native_diff(
+                .native_diff_for_delivery(
                     &yas_git::native::DiffRequest {
                         flags: map_u16_flags(*flags, yas_wire::schema::git::DIFF_FLAGS, "DIFF")?,
                         rename_threshold: *rename_threshold,
@@ -1003,6 +1199,7 @@ fn run_query(
                             .unwrap_or_default(),
                         after,
                     },
+                    listing,
                     cancel,
                 )
                 .map_err(native_error)?;
@@ -1042,6 +1239,10 @@ fn run_query(
                     )?),
                     yas_git::native::DiffRecord::Cursor(after) => {
                         next = wire::QueryCursor::Path(fs_wire::Path { components: after });
+                        if !matches!(next.encode(), Ok(bytes) if bytes.len() <= wire::MAX_CURSOR_BYTES)
+                        {
+                            return Err(Error::exhausted("Git diff cursor exceeds page limits"));
+                        }
                     }
                 }
             }
@@ -1057,13 +1258,21 @@ fn run_query(
             flags,
         } => {
             let repository = repository.ok_or_else(|| Error::invalid("missing repository"))?;
-            let (after, after_pos) = match &request.cursor {
-                wire::QueryCursor::Start => (Vec::new(), 0),
-                wire::QueryCursor::Patch { path, position } => (path.components.clone(), *position),
+            let (after, after_position, after_offset, after_snapshot) = match &request.cursor {
+                wire::QueryCursor::Start => (Vec::new(), 0, 0, 0),
+                wire::QueryCursor::Patch { path, position } => {
+                    (path.components.clone(), *position, 0, 0)
+                }
+                wire::QueryCursor::PatchFragment {
+                    path,
+                    position,
+                    offset,
+                    snapshot,
+                } => (path.components.clone(), *position, *offset, *snapshot),
                 _ => return Err(Error::invalid("invalid Git PATCH cursor")),
             };
             let response = repository
-                .native_patch(
+                .native_patch_with_limits(
                     &yas_git::native::PatchRequest {
                         flags: *flags,
                         context_lines: *context_lines,
@@ -1076,8 +1285,12 @@ fn run_query(
                             .unwrap_or_default(),
                         max_bytes: *max_bytes,
                         after,
-                        after_position: after_pos,
+                        after_position,
+                        after_offset,
+                        after_snapshot,
                     },
+                    listing,
+                    wire::MAX_QUERY_BYTES,
                     cancel,
                 )
                 .map_err(native_error)?;
@@ -1124,22 +1337,31 @@ fn run_query(
                         },
                     ))),
                     yas_git::native::PatchRecord::Row {
+                        fragment,
                         old_line,
                         new_line,
                         old_text,
                         new_text,
                         old_spans,
                         new_spans,
-                    } => out.push(QueryItem::Record(wire::QueryRecord::PatchRow(
-                        wire::PatchRowRecord {
+                    } => {
+                        let row = wire::PatchRowRecord {
                             old_line,
                             new_line,
                             old_text,
                             new_text,
                             old_spans: patch_spans(old_spans),
                             new_spans: patch_spans(new_spans),
-                        },
-                    ))),
+                        };
+                        let record =
+                            match fragment {
+                                Some((offset, more)) => wire::QueryRecord::PatchRowFragment(
+                                    wire::PatchRowFragmentRecord { offset, more, row },
+                                ),
+                                None => wire::QueryRecord::PatchRow(row),
+                            };
+                        out.push(QueryItem::Record(record));
+                    }
                     yas_git::native::PatchRecord::Gap { old_line, new_line } => {
                         out.push(QueryItem::Record(wire::QueryRecord::PatchGap(
                             wire::PatchGapRecord { old_line, new_line },
@@ -1150,13 +1372,51 @@ fn run_query(
                             object: required_oid(object_algorithm, object)?,
                         }),
                     )),
-                    yas_git::native::PatchRecord::Cursor { after, position } => {
-                        next = wire::QueryCursor::Patch {
-                            path: fs_wire::Path { components: after },
-                            position,
+                    yas_git::native::PatchRecord::Cursor {
+                        after,
+                        position,
+                        offset,
+                        snapshot,
+                    } => {
+                        let path = fs_wire::Path { components: after };
+                        next = if offset == 0 {
+                            wire::QueryCursor::Patch { path, position }
+                        } else {
+                            wire::QueryCursor::PatchFragment {
+                                path,
+                                position,
+                                offset,
+                                snapshot,
+                            }
                         };
+                        let cleanup = repository.pending_patch_cleanup();
+                        // A valid Git path may exceed the smaller cursor limit.
+                        if !matches!(next.encode(), Ok(bytes) if bytes.len() <= wire::MAX_CURSOR_BYTES)
+                        {
+                            cleanup();
+                            return Err(Error::exhausted("Git patch cursor exceeds page limits"));
+                        }
+                        if cancel.is_cancelled() {
+                            cleanup();
+                            return Err(Error::new(Status::Cancelled, "Git query cancelled"));
+                        }
+                        // A client may stop reading before the final page.
+                        // Evict idle blobs without invalidating the cursor.
+                        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                            runtime.spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                                cleanup();
+                            });
+                        }
                     }
                 }
+            }
+            // The first fragment always has a continuation. A final
+            // fragment is reachable only by replaying that cursor.
+            if matches!(next, wire::QueryCursor::PatchFragment { .. })
+                && !request.supports_patch_fragments()
+            {
+                return Err(Error::exhausted("Git patch row requires fragment support"));
             }
             Ok(query_page(out, next))
         }
@@ -1176,11 +1436,12 @@ fn run_query(
                 _ => return Err(Error::invalid("invalid Git INDEX cursor")),
             };
             let response = repository
-                .native_index(
+                .native_index_for_delivery(
                     path.as_ref()
                         .map(|path| path.components.as_slice())
                         .unwrap_or_default(),
                     &after,
+                    listing,
                     cancel,
                 )
                 .map_err(native_error)?;
@@ -1275,7 +1536,7 @@ fn run_query(
                     }
                 }
             }
-            Ok(query_page(out, next))
+            bounded_listing_page(out, next, listing, 0)
         }
         QueryBody::Blame {
             object,
@@ -1285,19 +1546,31 @@ fn run_query(
             flags,
         } => {
             let repository = repository.ok_or_else(|| Error::invalid("missing repository"))?;
+            let first_line = (*start_line).max(1);
             let start_line = match request.cursor {
-                wire::QueryCursor::Start => *start_line,
+                wire::QueryCursor::Start => first_line,
                 wire::QueryCursor::Position(position) => u32::try_from(position)
                     .unwrap_or(u32::MAX)
                     .saturating_add(1),
                 _ => return Err(Error::invalid("invalid Git BLAME cursor")),
+            };
+            // A continuation must end where the original range did.
+            let line_count = match *line_count {
+                0 => 0,
+                count => {
+                    let left = first_line.saturating_add(count).saturating_sub(start_line);
+                    if left == 0 {
+                        return Ok(query_page(Vec::new(), wire::QueryCursor::Start));
+                    }
+                    left.min(count)
+                }
             };
             let response = repository
                 .native_blame(
                     engine_oid(object)?,
                     &path.components,
                     start_line,
-                    *line_count,
+                    line_count,
                     map_u16_flags(*flags, yas_wire::schema::git::BLAME_FLAGS, "BLAME")?,
                     cancel,
                 )
@@ -1306,6 +1579,12 @@ fn run_query(
             let mut next = wire::QueryCursor::Start;
             for record in response.records {
                 match record {
+                    yas_git::native::BlameRecord::Range { start_line, .. }
+                        if out.len() == max_records =>
+                    {
+                        next = wire::QueryCursor::Position(u64::from(start_line) - 1);
+                        break;
+                    }
                     yas_git::native::BlameRecord::Range {
                         flags,
                         commit,
@@ -1331,7 +1610,7 @@ fn run_query(
                     }
                 }
             }
-            Ok(query_page(out, next))
+            bounded_listing_page(out, next, listing, 0)
         }
         QueryBody::Reflog { name, flags } => {
             let repository = repository.ok_or_else(|| Error::invalid("missing repository"))?;
@@ -1346,7 +1625,7 @@ fn run_query(
                 .native_reflog(
                     name,
                     map_u16_flags(*flags, yas_wire::schema::git::REFLOG_FLAGS, "REFLOG")?,
-                    request.max_records,
+                    max_records as u16,
                     after_pos,
                     cancel,
                 )
@@ -1383,7 +1662,7 @@ fn run_query(
                     }
                 }
             }
-            Ok(query_page(out, next))
+            bounded_listing_page(out, next, listing, after_pos)
         }
         QueryBody::Worktrees => {
             let repository = repository.ok_or_else(|| Error::invalid("missing repository"))?;
@@ -1421,7 +1700,8 @@ fn run_query(
                                 .transpose()?
                                 .unwrap_or_default(),
                             head: optional_oid(object_algorithm, head)?,
-                            branch,
+                            // A bare HEAD can be symbolic, but it has no checked-out branch.
+                            branch: if bare { Vec::new() } else { branch },
                             lock_reason,
                         },
                     ))),
@@ -1430,55 +1710,274 @@ fn run_query(
                     }
                 }
             }
-            Ok(query_page(out, next))
+            bounded_listing_page(out, next, listing, after_pos)
         }
     }
 }
 
-struct LogInputs<'a> {
+// These readers cap their own work before the adapter knows the encoded
+// sizes. Keep the last complete page that also leaves room for its cursor.
+// The final record can fit even when a preceding cursor did not.
+fn bounded_listing_page(
+    mut records: Vec<QueryItem>,
+    next: wire::QueryCursor,
+    limits: yas_git::native::ListingLimits,
+    after_pos: u64,
+) -> Result<QueryData, Error> {
+    if records.is_empty() {
+        return Ok(query_page(records, next));
+    }
+    let mut bytes = 0;
+    let mut boundary = None;
+    for (i, item) in records.iter().take(limits.max_records).enumerate() {
+        let QueryItem::Record(record) = item else {
+            unreachable!()
+        };
+        // Native fields can exceed their wire limits. Preserve earlier
+        // records and report exhaustion only when the oversized entry
+        // is first on its page.
+        let oversized = match record {
+            wire::QueryRecord::Blame(range) => range.original_path.as_ref().is_some_and(|path| {
+                fs_wire::Path::validate_components(path.components.iter().map(Vec::as_slice))
+                    .is_err()
+            }),
+            wire::QueryRecord::Discovery(entry) => {
+                entry.worktree_path.len().max(entry.git_dir.len())
+                    > yas_wire::schema::git::MAX_PATH_BYTES as usize
+            }
+            wire::QueryRecord::Reflog(entry) => {
+                entry.message.len() > yas_wire::schema::git::MAX_MESSAGE_BYTES as usize
+            }
+            wire::QueryRecord::Worktree(entry) => {
+                entry.lock_reason.len() > yas_wire::schema::git::MAX_SUMMARY_BYTES as usize
+                    || entry.branch.len() > wire::MAX_SPEC_BYTES
+                    || entry.path.len() > yas_wire::schema::git::MAX_PATH_BYTES as usize
+            }
+            _ => false,
+        };
+        if oversized {
+            break;
+        }
+        let typed = record
+            .encode_typed()
+            .map_err(|error| Error::new(Status::Internal, error.to_string()))?;
+        bytes += 8 + typed.body.len();
+        if !limits.fits_with_cursor(bytes, 0) {
+            break;
+        }
+        let count = i + 1;
+        let cursor = if count == records.len() {
+            next.clone()
+        } else {
+            match record {
+                wire::QueryRecord::Blame(range) => {
+                    wire::QueryCursor::Position(u64::from(range.end_line - 1))
+                }
+                wire::QueryRecord::Reflog(_) | wire::QueryRecord::Worktree(_) => {
+                    wire::QueryCursor::Position(after_pos + count as u64)
+                }
+                wire::QueryRecord::Discovery(repo) => {
+                    wire::QueryCursor::PlatformPath(if repo.worktree_path.is_empty() {
+                        repo.git_dir.clone()
+                    } else {
+                        repo.worktree_path.clone()
+                    })
+                }
+                _ => unreachable!(),
+            }
+        };
+        if let Ok(encoded) = cursor.encode()
+            && limits.fits_with_cursor(bytes, encoded.len())
+        {
+            boundary = Some((count, cursor));
+        }
+    }
+    let Some((count, cursor)) = boundary else {
+        return Err(Error::exhausted("Git listing entry exceeds page limits"));
+    };
+    records.truncate(count);
+    Ok(query_page(records, cursor))
+}
+
+// A token is only meaningful on the OPEN that issued it. Never reuse
+// IDs across opens, even if an old continuation outlives a CLOSE.
+static NEXT_LOG_TOKEN: AtomicU64 = AtomicU64::new(1);
+const LOG_TOKEN_BYTES: usize = 12;
+const MAX_LOG_CURSORS: usize = 32;
+const MAX_LOG_CURSOR_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct LogCursors {
+    entries: Mutex<VecDeque<(u64, Arc<LogResume>)>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct LogResume {
+    body: Vec<u8>,
     tips: Vec<yas_git::native::Oid>,
     hides: Vec<yas_git::native::Oid>,
-    path: &'a Option<fs_wire::Path>,
-    flags: u16,
+    follow_path: Option<yas_git::native::RepoPath>,
+}
+
+impl LogResume {
+    fn retained_bytes(&self) -> usize {
+        self.body.capacity()
+            + (self.tips.capacity() + self.hides.capacity()) * size_of::<yas_git::native::Oid>()
+            + self.follow_path.as_ref().map_or(0, |path| {
+                path.capacity() * size_of::<Vec<u8>>()
+                    + path.iter().map(Vec::capacity).sum::<usize>()
+            })
+    }
+}
+
+impl LogCursors {
+    fn load(&self, id: u64, body: &wire::QueryBody) -> Result<Arc<LogResume>, Error> {
+        let body = body
+            .encode()
+            .map_err(|_| Error::invalid("invalid Git LOG body"))?;
+        let mut entries = self.entries.lock().unwrap();
+        let index = entries
+            .iter()
+            .position(|(key, _)| *key == id)
+            .ok_or_else(|| Error::new(Status::Stale, "expired Git log cursor"))?;
+        if entries[index].1.body != body {
+            return Err(Error::invalid("Git log cursor does not match query"));
+        }
+        let (_, resume) = entries.remove(index).unwrap();
+        entries.push_back((id, resume.clone()));
+        Ok(resume)
+    }
+
+    fn save(&self, resume: LogResume) -> Result<u64, Error> {
+        let mut bytes = resume.retained_bytes();
+        if bytes > MAX_LOG_CURSOR_BYTES {
+            return Err(Error::exhausted("Git log frontier exceeds cache budget"));
+        }
+        let mut entries = self.entries.lock().unwrap();
+        // Re-evaluating an unchanged watch or retrying a page must not
+        // change its cursor or displace other walks.
+        if let Some(index) = entries.iter().position(|(_, saved)| **saved == resume) {
+            let entry = entries.remove(index).unwrap();
+            let id = entry.0;
+            entries.push_back(entry);
+            return Ok(id);
+        }
+        let id = NEXT_LOG_TOKEN
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| Error::exhausted("Git log cursor IDs exhausted"))?;
+        bytes += entries
+            .iter()
+            .map(|(_, saved)| saved.retained_bytes())
+            .sum::<usize>();
+        while entries.len() >= MAX_LOG_CURSORS || bytes > MAX_LOG_CURSOR_BYTES {
+            bytes -= entries.pop_front().unwrap().1.retained_bytes();
+        }
+        entries.push_back((id, Arc::new(resume)));
+        Ok(id)
+    }
 }
 
 fn run_log(
     repository: &yas_git::RepoHandle,
     object_algorithm: u8,
     request: &wire::Query,
-    inputs: LogInputs<'_>,
+    limits: yas_git::native::ListingLimits,
     cancel: &yas_git::Cancel,
+    cursors: Option<&LogCursors>,
 ) -> Result<QueryData, Error> {
-    let LogInputs {
-        mut tips,
+    let wire::QueryBody::Log {
+        spec,
+        tips,
         hides,
         path,
         flags,
-    } = inputs;
-    if let wire::QueryCursor::LogFrontier(frontier) = &request.cursor {
-        tips = frontier
-            .iter()
-            .map(engine_oid)
-            .collect::<Result<Vec<_>, _>>()?;
-    } else if !matches!(request.cursor, wire::QueryCursor::Start) {
-        return Err(Error::invalid("invalid Git LOG cursor"));
-    }
-    let page = repository
-        .native_log(
-            &yas_git::native::LogRequest {
-                flags: map_log_flags(flags)?,
-                limit: request.max_records,
-                path: path
-                    .as_ref()
-                    .map(|path| path.components.clone())
-                    .unwrap_or_default(),
-                tips,
-                hides,
+    } = &request.body
+    else {
+        unreachable!()
+    };
+    let flags = *flags;
+    let objects =
+        |ids: &[wire::ObjectId]| ids.iter().map(engine_oid).collect::<Result<Vec<_>, _>>();
+    let (tips, hides, follow_path) = if let wire::QueryCursor::LogToken(id) = request.cursor {
+        let saved = cursors
+            .ok_or_else(|| Error::new(Status::Stale, "expired Git log cursor"))?
+            .load(id, &request.body)?;
+        (
+            saved.tips.clone(),
+            saved.hides.clone(),
+            saved.follow_path.clone(),
+        )
+    } else {
+        let (tips, hides) = if spec.is_empty() {
+            (objects(tips)?, objects(hides)?)
+        } else {
+            let spec = std::str::from_utf8(spec)
+                .map_err(|_| Error::invalid("Git revision specification is not UTF-8"))?;
+            let response = repository
+                .native_resolve(spec, cancel)
+                .map_err(native_error)?;
+            (response.tips, response.hides)
+        };
+        match &request.cursor {
+            wire::QueryCursor::Start => (tips, hides, None),
+            wire::QueryCursor::LogFrontier(ids) => (objects(ids)?, hides, None),
+            wire::QueryCursor::LogFollow { objects: ids, path } => {
+                (objects(ids)?, hides, Some(path.components.clone()))
+            }
+            _ => return Err(Error::invalid("invalid Git LOG cursor")),
+        }
+    };
+    // A path lookup can emit a second record for every commit. Keep
+    // the pair on one page, even at the protocol's maximum commit count.
+    let limit = if path.is_some() && flags & yas_wire::schema::git::LOG_PATH_OIDS as u16 != 0 {
+        request
+            .max_records
+            .min((wire::MAX_QUERY_RECORDS / 2) as u16)
+    } else {
+        request.max_records
+    };
+    let log = yas_git::native::LogRequest {
+        flags: map_log_flags(flags)?,
+        limit,
+        path: path
+            .as_ref()
+            .map(|path| path.components.clone())
+            .unwrap_or_default(),
+        tips,
+        hides,
+    };
+    let mut page = repository
+        .native_log_with_limits(
+            &log,
+            follow_path.as_deref(),
+            yas_git::native::LogLimits {
+                listing: limits,
+                compact_cursor_bytes: cursors.map(|_| LOG_TOKEN_BYTES),
+                allow_follow_cursor: request.supports_log_tokens(),
+                max_parents: yas_wire::schema::git::MAX_COMMIT_PARENTS as usize,
+                max_identity_bytes: yas_wire::schema::git::MAX_IDENTITY_BYTES as usize,
+                max_message_bytes: yas_wire::schema::git::MAX_MESSAGE_BYTES as usize,
             },
             cancel,
         )
         .map_err(native_error)?;
-    convert_log_records(object_algorithm, page)
+    if !page.compact_cursor {
+        return convert_log_records(object_algorithm, page);
+    }
+    let saved = LogResume {
+        body: request
+            .body
+            .encode()
+            .map_err(|_| Error::invalid("invalid Git LOG body"))?,
+        tips: std::mem::take(&mut page.frontier),
+        hides: log.hides,
+        follow_path: page.follow_path.take(),
+    };
+    page.more = false;
+    let mut data = convert_log_records(object_algorithm, page)?;
+    let id = cursors.expect("compact cursor enabled").save(saved)?;
+    data.next_cursor = wire::QueryCursor::LogToken(id);
+    Ok(data)
 }
 
 fn convert_log_records(
@@ -1488,6 +1987,13 @@ fn convert_log_records(
     let mut records = Vec::new();
     for record in page.records {
         match record {
+            yas_git::native::LogRecord::Commit { message, .. }
+                if message.len() > yas_wire::schema::git::MAX_MESSAGE_BYTES as usize =>
+            {
+                return Err(Error::exhausted(
+                    "Git commit message exceeds the wire limit",
+                ));
+            }
             yas_git::native::LogRecord::Commit {
                 lossy_encoding,
                 object,
@@ -1531,23 +2037,41 @@ fn convert_log_records(
                 mode,
                 object,
                 path,
-            } => records.push(QueryItem::Record(wire::QueryRecord::LogPath(
-                wire::LogPathRecord {
-                    entry_kind: tree_kind(kind),
-                    mode,
-                    object: optional_oid(object_algorithm, object)?,
-                    path: fs_wire::Path { components: path },
-                },
-            ))),
+            } => {
+                let path = fs_wire::Path { components: path };
+                // LOG_PATH_OIDS needs the name in the record itself.
+                path.encode()
+                    .map_err(|_| Error::exhausted("Git log path exceeds wire limits"))?;
+                records.push(QueryItem::Record(wire::QueryRecord::LogPath(
+                    wire::LogPathRecord {
+                        entry_kind: tree_kind(kind),
+                        mode,
+                        object: optional_oid(object_algorithm, object)?,
+                        path,
+                    },
+                )));
+            }
         }
     }
     let next = if page.more {
-        wire::QueryCursor::LogFrontier(
-            page.frontier
-                .into_iter()
-                .map(|object| required_oid(object_algorithm, object))
-                .collect::<Result<Vec<_>, _>>()?,
-        )
+        let objects = page
+            .frontier
+            .into_iter()
+            .map(|object| required_oid(object_algorithm, object))
+            .collect::<Result<Vec<_>, _>>()?;
+        let cursor = match page.follow_path {
+            Some(components) => wire::QueryCursor::LogFollow {
+                objects,
+                path: fs_wire::Path { components },
+            },
+            None => wire::QueryCursor::LogFrontier(objects),
+        };
+        // A legal set of input tips or merge parents can be too large
+        // for the smaller cursor field. Never drop branches to make it fit.
+        if !matches!(cursor.encode(), Ok(bytes) if bytes.len() <= wire::MAX_CURSOR_BYTES) {
+            return Err(Error::exhausted("Git log frontier exceeds cursor limits"));
+        }
+        cursor
     } else {
         wire::QueryCursor::Start
     };
@@ -2111,6 +2635,11 @@ fn platform_path_bytes(path: &Path) -> Result<Vec<u8>, Error> {
 mod tests {
     use super::*;
 
+    const FULL_PAGE: yas_git::native::QueryDelivery = yas_git::native::QueryDelivery {
+        inline_bytes: wire::MAX_CURSOR_BYTES + 50,
+        transfer_bytes: wire::MAX_QUERY_BYTES,
+    };
+
     fn git(path: &Path, args: &[&str]) {
         let status = std::process::Command::new("git")
             .current_dir(path)
@@ -2183,6 +2712,1393 @@ mod tests {
     }
 
     #[test]
+    fn log_frontier_reports_the_cursor_limit_without_dropping_tips() {
+        for (algorithm, width) in [
+            (yas_wire::schema::git::OBJECT_SHA1, 20),
+            (yas_wire::schema::git::OBJECT_SHA256, 32),
+        ] {
+            let count = (wire::MAX_CURSOR_BYTES - 8) / (4 + width);
+            let convert = |n: usize| {
+                let frontier = (1..=n)
+                    .map(|i| {
+                        let mut id = [0; 32];
+                        id[..width].fill(i as u8);
+                        id
+                    })
+                    .collect();
+                convert_log_records(
+                    algorithm as u8,
+                    yas_git::native::LogPage {
+                        more: true,
+                        compact_cursor: false,
+                        frontier,
+                        follow_path: None,
+                        records: Vec::new(),
+                    },
+                )
+            };
+            assert!(matches!(convert(count).unwrap().next_cursor,
+                wire::QueryCursor::LogFrontier(ids) if ids.len() == count));
+            assert_eq!(
+                convert(count + 1).unwrap_err().status,
+                Status::ResourceExhausted
+            );
+        }
+    }
+
+    #[test]
+    fn log_pages_can_cross_a_temporarily_oversized_frontier() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q", "-b", "main"]);
+        // A tip, a merge, then 171 independent roots. The immediate
+        // frontier of the merge has one more SHA-1 ID than fits in 4 KiB.
+        let mut import = Command::new("git")
+            .current_dir(path)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = import.stdin.take().unwrap();
+        let commit = "commit refs/heads/main";
+        let who = "committer Test <test@example.org>";
+        for id in 1..=171 {
+            writeln!(input, "reset refs/heads/main\n\n{commit}\nmark :{id}\n{who} 1700000000 +0000\ndata 3\n{id:03}\n").unwrap();
+        }
+        writeln!(input, "{commit}\n{who} 1700000001 +0000\ndata 5\nmerge").unwrap();
+        for id in 1..171 {
+            writeln!(input, "merge :{id}").unwrap();
+        }
+        writeln!(input, "\n{commit}\n{who} 1700000002 +0000\ndata 3\ntip\n").unwrap();
+        drop(input);
+        assert!(import.wait().unwrap().success());
+
+        let (repository, _) = yas_git::native::open_path(path).unwrap();
+        let mut request = query(wire::QueryBody::Log {
+            spec: b"HEAD".to_vec(),
+            tips: vec![],
+            hides: vec![],
+            path: None,
+            flags: 0,
+        });
+        let cursors = LogCursors::default();
+        let read = |request: &wire::Query| {
+            run_query_with_cursors(
+                Some(&repository),
+                yas_wire::schema::git::OBJECT_SHA1 as u8,
+                request,
+                None,
+                yas_git::native::QueryDelivery {
+                    inline_bytes: 8192,
+                    transfer_bytes: wire::MAX_QUERY_BYTES,
+                },
+                &yas_git::Cancel::default(),
+                Some(&cursors),
+            )
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for (limit, count) in [(2, 1), (2, 2), (256, 170)] {
+            request.max_records = limit;
+            let page = read(&request).unwrap();
+            assert_eq!(page.records.len(), count);
+            for item in page.records {
+                let QueryItem::Record(wire::QueryRecord::Commit(commit)) = item else {
+                    panic!()
+                };
+                assert!(seen.insert(commit.object));
+            }
+            assert!(page.next_cursor.encode().unwrap().len() <= wire::MAX_CURSOR_BYTES);
+            request.cursor = page.next_cursor;
+            if seen.len() == 1 {
+                // A one-commit page cannot cross the merge. Never return
+                // an empty page with the same cursor or drop a branch.
+                request.max_records = 1;
+                assert_eq!(
+                    read(&request).unwrap_err().status,
+                    Status::ResourceExhausted
+                );
+            }
+        }
+        assert_eq!(seen.len(), 173);
+        assert_eq!(request.cursor, wire::QueryCursor::Start);
+
+        request.max_records = 1;
+        request.extensions = Extensions(vec![wire::log_token_extension()]);
+        request.cursor = read(&request).unwrap().next_cursor;
+        assert!(matches!(request.cursor, wire::QueryCursor::LogFrontier(_)));
+        let merge = read(&request).unwrap();
+        assert_eq!(merge.records.len(), 1);
+        assert_eq!(read(&request).unwrap(), merge);
+        let wire::QueryCursor::LogToken(id) = merge.next_cursor else {
+            panic!("wide merge needs a token");
+        };
+        assert_eq!(merge.next_cursor.encode().unwrap().len(), LOG_TOKEN_BYTES);
+        assert!(matches!(LogCursors::default().load(id, &request.body),
+            Err(error) if error.status == Status::Stale));
+
+        // Replay implies support, and a narrower frontier becomes stateless.
+        request.extensions = Extensions::default();
+        request.cursor = merge.next_cursor;
+        let root = read(&request).unwrap();
+        assert_eq!(root.records.len(), 1);
+        assert_eq!(read(&request).unwrap(), root);
+        assert!(
+            matches!(root.next_cursor, wire::QueryCursor::LogFrontier(ids) if ids.len() == 170)
+        );
+        request.max_records = 256;
+        assert_eq!(read(&request).unwrap().records.len(), 171);
+        if let wire::QueryBody::Log { flags, .. } = &mut request.body {
+            *flags = yas_wire::schema::git::LOG_FIRST_PARENT as u16;
+        }
+        assert_eq!(read(&request).unwrap_err().status, Status::Invalid);
+    }
+
+    #[test]
+    fn log_token_cache_bounds_retained_bytes_and_evicts_the_least_recently_used() {
+        let cache = LogCursors::default();
+        let body = wire::QueryBody::Log {
+            spec: b"HEAD".to_vec(),
+            tips: vec![],
+            hides: vec![],
+            path: None,
+            flags: 0,
+        };
+        let save = |i, count| {
+            cache.save(LogResume {
+                body: body.encode().unwrap(),
+                tips: vec![[i; 32]; count],
+                hides: vec![[2; 32]],
+                follow_path: Some(vec![b"previous".to_vec()]),
+            })
+        };
+        let first = save(0, 1).unwrap();
+        let second = save(1, 1).unwrap();
+        for i in 2..MAX_LOG_CURSORS {
+            save(i as u8, 1).unwrap();
+        }
+        let resume = cache.load(first, &body).unwrap();
+        assert_eq!(resume.hides, vec![[2; 32]]);
+        assert_eq!(resume.follow_path, Some(vec![b"previous".to_vec()]));
+        save(99, 1).unwrap();
+        assert!(cache.load(first, &body).is_ok());
+        assert!(matches!(cache.load(second, &body), Err(error) if error.status == Status::Stale));
+        let half = MAX_LOG_CURSOR_BYTES / 2 / size_of::<yas_git::native::Oid>();
+        let large = save(100, half).unwrap();
+        save(101, half).unwrap();
+        assert!(matches!(cache.load(large, &body), Err(error) if error.status == Status::Stale));
+        assert_eq!(
+            save(102, 2 * half).unwrap_err().status,
+            Status::ResourceExhausted
+        );
+    }
+
+    #[test]
+    fn log_preserves_the_page_before_an_oversized_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q"]);
+        let limit = yas_wire::schema::git::MAX_IDENTITY_BYTES as usize;
+        for size in [limit + 1, limit] {
+            let author = format!("{} <author@example.org>", "x".repeat(size));
+            git(
+                path,
+                &[
+                    "commit",
+                    "--allow-empty",
+                    "--author",
+                    &author,
+                    "-qm",
+                    "change",
+                ],
+            );
+        }
+        let (repository, _) = yas_git::native::open_path(path).unwrap();
+        let mut request = query(wire::QueryBody::Log {
+            spec: b"HEAD".to_vec(),
+            tips: vec![],
+            hides: vec![],
+            path: None,
+            flags: 0,
+        });
+        let read = |request: &wire::Query| {
+            run_query(
+                Some(&repository),
+                yas_wire::schema::git::OBJECT_SHA1 as u8,
+                request,
+                None,
+                FULL_PAGE,
+                &yas_git::Cancel::default(),
+            )
+        };
+        let page = read(&request).unwrap();
+        let [QueryItem::Record(wire::QueryRecord::Commit(commit))] = &page.records[..] else {
+            panic!("expected only the commit that fits");
+        };
+        assert_eq!(commit.author_name.len(), limit);
+        assert_eq!(
+            page.next_cursor,
+            wire::QueryCursor::LogFrontier(commit.parents.clone())
+        );
+        request.cursor = page.next_cursor;
+        assert_eq!(
+            read(&request).unwrap_err().status,
+            Status::ResourceExhausted
+        );
+    }
+
+    #[test]
+    fn log_pages_resume_at_the_first_commit_outside_the_byte_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q"]);
+        for letter in *b"abc" {
+            std::fs::write(
+                path.join("message"),
+                vec![letter; wire::MAX_QUERY_BYTES / 2],
+            )
+            .unwrap();
+            git(path, &["commit", "-q", "--allow-empty", "-F", "message"]);
+        }
+        let (repository, _) = yas_git::native::open_path(path).unwrap();
+        let mut request = query(wire::QueryBody::Log {
+            spec: b"HEAD".to_vec(),
+            tips: vec![],
+            hides: vec![],
+            path: None,
+            flags: yas_wire::schema::git::LOG_FULL_MESSAGE as u16,
+        });
+        for letter in *b"cba" {
+            let page = run_query(
+                Some(&repository),
+                yas_wire::schema::git::OBJECT_SHA1 as u8,
+                &request,
+                None,
+                FULL_PAGE,
+                &yas_git::Cancel::default(),
+            )
+            .unwrap();
+            assert_eq!(page.records.len(), 1);
+            let QueryItem::Record(wire::QueryRecord::Commit(commit)) = &page.records[0] else {
+                panic!()
+            };
+            assert_eq!(commit.message[0], letter);
+            assert_eq!(commit.message.len(), wire::MAX_QUERY_BYTES / 2 + 1);
+            if letter == b'a' {
+                assert_eq!(page.next_cursor, wire::QueryCursor::Start);
+            } else {
+                assert_eq!(
+                    page.next_cursor,
+                    wire::QueryCursor::LogFrontier(commit.parents.clone())
+                );
+            }
+            request.cursor = page.next_cursor;
+        }
+    }
+
+    #[test]
+    fn log_follow_can_resume_when_a_merge_parent_has_a_directory_at_the_file_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q", "-b", "main"]);
+        std::fs::write(path.join("item"), "first").unwrap();
+        git(path, &["add", "item"]);
+        git(path, &["commit", "-qm", "base"]);
+        git(path, &["checkout", "-qb", "side"]);
+        git(path, &["rm", "-q", "item"]);
+        std::fs::create_dir(path.join("item")).unwrap();
+        std::fs::write(path.join("item/nested"), "side").unwrap();
+        git(path, &["add", "item/nested"]);
+        git(path, &["commit", "-qm", "directory"]);
+        git(path, &["checkout", "-q", "main"]);
+        git(
+            path,
+            &[
+                "merge", "-q", "--no-ff", "-s", "ours", "-m", "merge", "side",
+            ],
+        );
+
+        // Stop just after the merge whether it is filtered out or emitted.
+        for edited in [false, true] {
+            if edited {
+                std::fs::write(path.join("item"), "merged").unwrap();
+                git(path, &["commit", "--amend", "-qam", "merge"]);
+            }
+            let (mut repository, _) = yas_git::native::open_path(path).unwrap();
+            let mut request = query(wire::QueryBody::Log {
+                spec: b"HEAD".to_vec(),
+                tips: vec![],
+                hides: vec![],
+                path: Some(fs_wire::Path {
+                    components: vec![b"item".to_vec()],
+                }),
+                flags: yas_wire::schema::git::LOG_FOLLOW as u16,
+            });
+            request.extensions = Extensions(vec![wire::log_token_extension()]);
+            let read = |repository: &yas_git::RepoHandle, request: &wire::Query| {
+                run_query(
+                    Some(repository),
+                    yas_wire::schema::git::OBJECT_SHA1 as u8,
+                    request,
+                    None,
+                    FULL_PAGE,
+                    &yas_git::Cancel::default(),
+                )
+                .unwrap()
+            };
+            let whole = read(&repository, &request);
+            let budget = repository.budgets.clone();
+            Arc::make_mut(&mut repository.budgets).walk_max = 1;
+            let first = read(&repository, &request);
+            assert_eq!(first.records.len(), usize::from(edited));
+            request.cursor = first.next_cursor;
+            repository.budgets = budget;
+            let rest = read(&repository, &request);
+            assert_eq!(rest.records, whole.records[first.records.len()..]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_follow_keeps_a_nonportable_historical_name_in_a_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q"]);
+        // A backslash is an ordinary byte in a Unix filename but cannot
+        // occur in the component path of a LOG_FOLLOW cursor.
+        std::fs::write(path.join(r"old\name"), "data").unwrap();
+        git(path, &["add", "-A"]);
+        git(path, &["commit", "-qm", "original"]);
+        std::fs::rename(path.join(r"old\name"), path.join("new")).unwrap();
+        git(path, &["add", "-A"]);
+        git(path, &["commit", "-qm", "rename"]);
+        let (repository, _) = yas_git::native::open_path(path).unwrap();
+        let mut request = query(wire::QueryBody::Log {
+            spec: b"HEAD".to_vec(),
+            tips: vec![],
+            hides: vec![],
+            path: Some(fs_wire::Path {
+                components: vec![b"new".to_vec()],
+            }),
+            flags: yas_wire::schema::git::LOG_FOLLOW as u16,
+        });
+        let cursors = LogCursors::default();
+        let read = |request: &wire::Query| {
+            run_query_with_cursors(
+                Some(&repository),
+                yas_wire::schema::git::OBJECT_SHA1 as u8,
+                request,
+                None,
+                FULL_PAGE,
+                &yas_git::Cancel::default(),
+                Some(&cursors),
+            )
+        };
+        let whole = read(&request).unwrap();
+        assert_eq!(whole.records.len(), 2);
+        request.max_records = 1;
+        assert_eq!(
+            read(&request).unwrap_err().status,
+            Status::ResourceExhausted
+        );
+        request.extensions = Extensions(vec![wire::log_token_extension()]);
+        let first = read(&request).unwrap();
+        assert_eq!(first.records, whole.records[..1]);
+        assert!(matches!(first.next_cursor, wire::QueryCursor::LogToken(_)));
+        request.cursor = first.next_cursor;
+        let rest = read(&request).unwrap();
+        assert_eq!(rest.records, whole.records[1..]);
+        assert_eq!(rest.next_cursor, wire::QueryCursor::Start);
+
+        request.cursor = wire::QueryCursor::Start;
+        if let wire::QueryBody::Log { flags, .. } = &mut request.body {
+            *flags |= yas_wire::schema::git::LOG_PATH_OIDS as u16;
+        }
+        // The second commit cannot be represented, but its name must
+        // not cause the rename and its valid path record to be discarded.
+        request.max_records = 128;
+        let rename = read(&request).unwrap();
+        assert_eq!(rename.records.len(), 2);
+        assert_eq!(rename.records[0], whole.records[0]);
+        assert!(matches!(rename.next_cursor, wire::QueryCursor::LogToken(_)));
+        request.cursor = rename.next_cursor;
+        assert_eq!(
+            read(&request).unwrap_err().status,
+            Status::ResourceExhausted
+        );
+    }
+
+    #[test]
+    fn legacy_log_keeps_the_prefix_before_a_rename_requires_a_follow_cursor() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q"]);
+        std::fs::write(path.join("old"), "data").unwrap();
+        git(path, &["add", "old"]);
+        git(path, &["commit", "-qm", "original"]);
+        git(path, &["mv", "old", "new"]);
+        git(path, &["commit", "-qm", "rename"]);
+        std::fs::write(path.join("new"), "changed").unwrap();
+        git(path, &["commit", "-qam", "edit"]);
+        let (repository, _) = yas_git::native::open_path(path).unwrap();
+        let mut request = query(wire::QueryBody::Log {
+            spec: b"HEAD".to_vec(),
+            tips: vec![],
+            hides: vec![],
+            path: Some(fs_wire::Path {
+                components: vec![b"new".to_vec()],
+            }),
+            flags: yas_wire::schema::git::LOG_FOLLOW as u16,
+        });
+        let read = |request: &wire::Query| {
+            run_query(
+                Some(&repository),
+                yas_wire::schema::git::OBJECT_SHA1 as u8,
+                request,
+                None,
+                FULL_PAGE,
+                &yas_git::Cancel::default(),
+            )
+        };
+        let whole = read(&request).unwrap();
+        assert_eq!(whole.records.len(), 3);
+        request.max_records = 2;
+        let first = read(&request).unwrap();
+        assert_eq!(first.records, whole.records[..1]);
+        assert!(matches!(
+            first.next_cursor,
+            wire::QueryCursor::LogFrontier(_)
+        ));
+        request.cursor = first.next_cursor;
+        let last = read(&request).unwrap();
+        assert_eq!(last.records, whole.records[1..]);
+        assert_eq!(last.next_cursor, wire::QueryCursor::Start);
+    }
+
+    #[test]
+    fn inline_log_budget_includes_path_records_and_the_followed_name_until_the_last_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q"]);
+        for message in ["first", "second"] {
+            std::fs::write(path.join("old-name"), message).unwrap();
+            git(path, &["add", "old-name"]);
+            git(path, &["commit", "-qm", message]);
+        }
+        git(path, &["mv", "old-name", "foo"]);
+        git(path, &["commit", "-qm", "rename"]);
+        let (repository, _) = yas_git::native::open_path(path).unwrap();
+        let mut request = query(wire::QueryBody::Log {
+            spec: b"HEAD".to_vec(),
+            tips: vec![],
+            hides: vec![],
+            path: Some(fs_wire::Path {
+                components: vec![b"foo".to_vec()],
+            }),
+            flags: (yas_wire::schema::git::LOG_PATH_OIDS | yas_wire::schema::git::LOG_FOLLOW)
+                as u16,
+        });
+        let read = |request: &wire::Query, inline_bytes| {
+            run_query(
+                Some(&repository),
+                yas_wire::schema::git::OBJECT_SHA1 as u8,
+                request,
+                None,
+                yas_git::native::QueryDelivery {
+                    inline_bytes,
+                    transfer_bytes: 0,
+                },
+                &yas_git::Cancel::default(),
+            )
+        };
+        request.max_records = 1;
+        assert_eq!(
+            read(&request, 4096).unwrap_err().status,
+            Status::ResourceExhausted
+        );
+        request.extensions = Extensions(vec![wire::log_token_extension()]);
+        for (message, name) in [
+            ("rename", "foo"),
+            ("second", "old-name"),
+            ("first", "old-name"),
+        ] {
+            request.max_records = 1;
+            let expected = read(&request, 4096).unwrap();
+            let [
+                QueryItem::Record(wire::QueryRecord::Commit(commit)),
+                QueryItem::Record(wire::QueryRecord::LogPath(entry)),
+            ] = &expected.records[..]
+            else {
+                panic!("expected commit and path")
+            };
+            assert_eq!(commit.message, message.as_bytes());
+            assert_eq!(entry.path.components, [name.as_bytes()]);
+            if message == "first" {
+                assert_eq!(expected.next_cursor, wire::QueryCursor::Start);
+            } else {
+                assert!(
+                    matches!(&expected.next_cursor, wire::QueryCursor::LogFollow { path, .. } if path.components == [b"old-name"])
+                );
+            }
+            let mut size = expected.next_cursor.encode().unwrap().len();
+            for item in &expected.records {
+                let QueryItem::Record(record) = item else {
+                    panic!()
+                };
+                size += record
+                    .encode_typed()
+                    .unwrap()
+                    .encode_message()
+                    .unwrap()
+                    .len();
+            }
+            request.max_records = 128;
+            assert_eq!(read(&request, size).unwrap(), expected);
+            assert_eq!(
+                read(&request, size - 1).unwrap_err().status,
+                Status::ResourceExhausted
+            );
+            request.cursor = expected.next_cursor;
+        }
+    }
+
+    #[test]
+    fn large_commit_patch_pages_fit_both_wire_limits_and_resume_every_row() {
+        let directory = tempfile::tempdir().unwrap();
+        git(directory.path(), &["init", "-q"]);
+        // Cross the record limit with short rows and the byte limit with
+        // two rows that each fit individually, even in a small record count.
+        let mut contents = b"line\n".repeat(wire::MAX_QUERY_RECORDS);
+        for _ in 0..2 {
+            contents.extend(std::iter::repeat_n(b'x', wire::MAX_QUERY_BYTES / 2));
+            contents.push(b'\n');
+        }
+        std::fs::write(directory.path().join("large"), contents).unwrap();
+        git(directory.path(), &["add", "large"]);
+        git(directory.path(), &["commit", "-qm", "large"]);
+        let (repository, _) = yas_git::native::open_path(directory.path()).unwrap();
+        let algorithm = yas_wire::schema::git::OBJECT_SHA1 as u8;
+        let cancel = yas_git::Cancel::default();
+        let head = repository.native_resolve("HEAD", &cancel).unwrap().tips[0];
+        let mut request = query(wire::QueryBody::Patch {
+            left: wire::QueryEndpoint::Empty,
+            right: wire::QueryEndpoint::Commit(required_oid(algorithm, head).unwrap()),
+            path: None,
+            context_lines: 0,
+            rename_threshold: 0,
+            max_bytes: 0,
+            flags: 0,
+        });
+        request.max_records = 0;
+        let mut rows = 0u32;
+        for expected_count in [wire::MAX_QUERY_RECORDS, 3, 2] {
+            let page = run_query(
+                Some(&repository),
+                algorithm,
+                &request,
+                None,
+                FULL_PAGE,
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(page.records.len(), expected_count);
+            let mut bytes = 0;
+            for (index, item) in page.records.iter().enumerate() {
+                let QueryItem::Record(record) = item else {
+                    panic!("unexpected content")
+                };
+                bytes += record
+                    .encode_typed()
+                    .unwrap()
+                    .encode_message()
+                    .unwrap()
+                    .len();
+                match record {
+                    wire::QueryRecord::PatchFile(_) => assert_eq!(index, 0),
+                    wire::QueryRecord::PatchRow(row) => {
+                        rows += 1;
+                        assert_eq!(row.new_line, rows);
+                    }
+                    _ => panic!("unexpected patch record"),
+                }
+            }
+            assert!(bytes <= wire::MAX_QUERY_BYTES);
+            if let wire::QueryCursor::Patch { position, .. } = &page.next_cursor {
+                assert_eq!(*position, u64::from(rows));
+            }
+            request.cursor = page.next_cursor;
+        }
+        assert_eq!(rows as usize, wire::MAX_QUERY_RECORDS + 2);
+        assert_eq!(request.cursor, wire::QueryCursor::Start);
+    }
+
+    #[test]
+    fn listings_resume_with_record_and_delivery_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let scan = directory.path().join("scan");
+        std::fs::create_dir(&scan).unwrap();
+        git(&scan, &["init", "-q", "--bare", "a-bare-repository"]);
+        git(&scan, &["init", "-q", "b"]);
+        let root = scan.join("b");
+        for contents in ["first\n", "first\nsecond\n"] {
+            std::fs::write(root.join("file"), contents).unwrap();
+            git(&root, &["add", "file"]);
+            git(&root, &["commit", "-qm", "test"]);
+        }
+        git(
+            &root,
+            &["worktree", "add", "-q", "--detach", "../../linked"],
+        );
+        let (repository, _) = yas_git::native::open_path(&root).unwrap();
+        let algorithm = yas_wire::schema::git::OBJECT_SHA1 as u8;
+        let read = |request: &wire::Query, delivery| {
+            run_query(
+                Some(&repository),
+                algorithm,
+                request,
+                Some(&scan),
+                delivery,
+                &yas_git::Cancel::default(),
+            )
+        };
+        for body in [
+            wire::QueryBody::Blame {
+                object: wire::ObjectId {
+                    algorithm,
+                    bytes: vec![0; 20],
+                },
+                path: fs_wire::Path {
+                    components: vec![b"file".to_vec()],
+                },
+                start_line: 1,
+                line_count: 0,
+                flags: 0,
+            },
+            wire::QueryBody::Reflog {
+                name: b"HEAD".to_vec(),
+                flags: 0,
+            },
+            wire::QueryBody::Worktrees,
+            wire::QueryBody::Discover {
+                source: wire::RepositorySource::PlatformPath(platform_path_bytes(&scan).unwrap()),
+                max_depth: 1,
+                flags: yas_wire::schema::git::DISCOVER_BARE as u16,
+            },
+        ] {
+            let mut request = query(body);
+            let all = read(&request, FULL_PAGE).unwrap();
+            assert_eq!(all.records.len(), 2);
+            request.max_records = 1;
+            let first = read(&request, FULL_PAGE).unwrap();
+            assert_eq!(first.records, all.records[..1]);
+            assert_ne!(first.next_cursor, wire::QueryCursor::Start);
+            let QueryItem::Record(record) = &first.records[0] else {
+                panic!()
+            };
+            let bytes = record
+                .encode_typed()
+                .unwrap()
+                .encode_message()
+                .unwrap()
+                .len();
+            let cursor = first.next_cursor.encode().unwrap().len();
+            request.max_records = 0;
+            for delivery in [
+                yas_git::native::QueryDelivery {
+                    inline_bytes: bytes + cursor,
+                    transfer_bytes: 0,
+                },
+                yas_git::native::QueryDelivery {
+                    inline_bytes: 50 + cursor,
+                    transfer_bytes: bytes,
+                },
+            ] {
+                assert_eq!(read(&request, delivery).unwrap(), first);
+                let smaller = yas_git::native::QueryDelivery {
+                    inline_bytes: delivery.inline_bytes - 1,
+                    ..delivery
+                };
+                assert_eq!(
+                    read(&request, smaller).unwrap_err().status,
+                    Status::ResourceExhausted
+                );
+            }
+            request.cursor = first.next_cursor;
+            let last = read(&request, FULL_PAGE).unwrap();
+            assert_eq!(last.records, all.records[1..]);
+            assert_eq!(last.next_cursor, wire::QueryCursor::Start);
+        }
+    }
+
+    #[test]
+    fn discovery_reports_a_missing_cursor_repository() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-q", "--bare", "a"]);
+        git(root, &["init", "-q", "b"]);
+        let mut request = query(wire::QueryBody::Discover {
+            source: wire::RepositorySource::PlatformPath(platform_path_bytes(root).unwrap()),
+            max_depth: 1,
+            flags: yas_wire::schema::git::DISCOVER_BARE as u16,
+        });
+        request.repository_handle = 0;
+        request.max_records = 1;
+        let read = |request: &wire::Query| {
+            run_query(
+                None,
+                yas_wire::schema::git::OBJECT_SHA1 as u8,
+                request,
+                Some(root),
+                FULL_PAGE,
+                &yas_git::Cancel::default(),
+            )
+        };
+        request.cursor = read(&request).unwrap().next_cursor;
+        assert!(matches!(request.cursor, wire::QueryCursor::PlatformPath(_)));
+        assert_eq!(read(&request).unwrap().records.len(), 1);
+        std::fs::rename(root.join("a"), root.join("renamed")).unwrap();
+        assert_eq!(read(&request).unwrap_err().status, Status::Conflict);
+    }
+
+    #[test]
+    fn worktrees_can_encode_a_bare_main_repository() {
+        let directory = tempfile::tempdir().unwrap();
+        git(directory.path(), &["init", "-q", "--bare"]);
+        let (repository, _) = yas_git::native::open_path(directory.path()).unwrap();
+        let page = run_query(
+            Some(&repository),
+            yas_wire::schema::git::OBJECT_SHA1 as u8,
+            &query(wire::QueryBody::Worktrees),
+            None,
+            FULL_PAGE,
+            &yas_git::Cancel::default(),
+        )
+        .unwrap();
+        let [QueryItem::Record(wire::QueryRecord::Worktree(entry))] = &page.records[..] else {
+            panic!("expected a bare worktree");
+        };
+        assert!(entry.path.is_empty() && entry.branch.is_empty());
+        assert_ne!(entry.flags & yas_wire::schema::git::WORKTREE_BARE as u16, 0);
+    }
+
+    #[test]
+    fn worktrees_return_a_valid_prefix_before_an_oversized_lock_reason() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-q"]);
+        git(root, &["commit", "--allow-empty", "-qm", "base"]);
+        git(root, &["worktree", "add", "-q", "--detach", "linked"]);
+        // Avoid platform command-line limits on git worktree lock --reason.
+        let lock = root.join(".git/worktrees/linked/locked");
+        let limit = yas_wire::schema::git::MAX_SUMMARY_BYTES as usize;
+        std::fs::write(&lock, "x".repeat(limit + 1)).unwrap();
+        let (repository, _) = yas_git::native::open_path(root).unwrap();
+        let mut request = query(wire::QueryBody::Worktrees);
+        let read = |request: &wire::Query| {
+            run_query(
+                Some(&repository),
+                yas_wire::schema::git::OBJECT_SHA1 as u8,
+                request,
+                None,
+                FULL_PAGE,
+                &yas_git::Cancel::default(),
+            )
+        };
+        let page = read(&request).unwrap();
+        let [QueryItem::Record(wire::QueryRecord::Worktree(entry))] = &page.records[..] else {
+            panic!("expected the main worktree");
+        };
+        assert_ne!(entry.flags & yas_wire::schema::git::WORKTREE_MAIN as u16, 0);
+        assert_eq!(page.next_cursor, wire::QueryCursor::Position(1));
+        request.cursor = page.next_cursor;
+        assert_eq!(
+            read(&request).unwrap_err().status,
+            Status::ResourceExhausted
+        );
+
+        std::fs::write(&lock, "x".repeat(limit)).unwrap();
+        let page = read(&request).unwrap();
+        let [QueryItem::Record(wire::QueryRecord::Worktree(entry))] = &page.records[..] else {
+            panic!("expected the locked worktree");
+        };
+        assert_eq!(entry.lock_reason.len(), limit);
+        assert_eq!(page.next_cursor, wire::QueryCursor::Start);
+    }
+
+    #[test]
+    fn reflog_returns_a_valid_prefix_before_an_oversized_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-q"]);
+        git(root, &["commit", "--allow-empty", "-qm", "base"]);
+        let log = root.join(".git/logs/HEAD");
+        let line = std::fs::read_to_string(&log).unwrap();
+        let prefix = line.split_once('\t').unwrap().0;
+        let oversized = "x".repeat(yas_wire::schema::git::MAX_MESSAGE_BYTES as usize + 1);
+        std::fs::write(&log, format!("{line}{prefix}\t{oversized}\n")).unwrap();
+        let (repository, _) = yas_git::native::open_path(root).unwrap();
+        let mut request = query(wire::QueryBody::Reflog {
+            name: b"HEAD".to_vec(),
+            flags: yas_wire::schema::git::REFLOG_OLDEST_FIRST as u16,
+        });
+        let read = |request: &wire::Query| {
+            run_query(
+                Some(&repository),
+                yas_wire::schema::git::OBJECT_SHA1 as u8,
+                request,
+                None,
+                FULL_PAGE,
+                &yas_git::Cancel::default(),
+            )
+        };
+        let page = read(&request).unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.next_cursor, wire::QueryCursor::Position(1));
+        request.cursor = page.next_cursor;
+        assert_eq!(
+            read(&request).unwrap_err().status,
+            Status::ResourceExhausted
+        );
+    }
+
+    #[test]
+    fn reflog_pages_keep_indices_and_order_in_both_directions() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-q"]);
+        for n in 0..5 {
+            git(root, &["commit", "--allow-empty", "-qm", &n.to_string()]);
+        }
+        let (repository, _) = yas_git::native::open_path(root).unwrap();
+        for oldest in [false, true] {
+            let mut request = query(wire::QueryBody::Reflog {
+                name: b"HEAD".to_vec(),
+                flags: if oldest {
+                    yas_wire::schema::git::REFLOG_OLDEST_FIRST as u16
+                } else {
+                    0
+                },
+            });
+            request.max_records = 2;
+            let mut index = 0;
+            for count in [2, 2, 1] {
+                let page = run_query(
+                    Some(&repository),
+                    yas_wire::schema::git::OBJECT_SHA1 as u8,
+                    &request,
+                    None,
+                    FULL_PAGE,
+                    &yas_git::Cancel::default(),
+                )
+                .unwrap();
+                assert_eq!(page.records.len(), count);
+                for item in page.records {
+                    let QueryItem::Record(wire::QueryRecord::Reflog(entry)) = item else {
+                        panic!("expected a reflog record");
+                    };
+                    assert_eq!(entry.index, index);
+                    let step = if oldest { index } else { 4 - index };
+                    assert!(entry.message.ends_with(step.to_string().as_bytes()));
+                    index += 1;
+                }
+                request.cursor = page.next_cursor;
+                if index < 5 {
+                    assert_eq!(request.cursor, wire::QueryCursor::Position(index));
+                }
+            }
+            assert_eq!(request.cursor, wire::QueryCursor::Start);
+        }
+    }
+
+    #[test]
+    fn blame_pages_stop_at_the_record_limit_and_the_requested_range() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-q"]);
+        let mut lines = ["base\n"; 8];
+        for (step, line) in [None, Some(1), Some(3), Some(5)].into_iter().enumerate() {
+            if let Some(line) = line {
+                lines[line] = "changed\n";
+            }
+            std::fs::write(root.join("file"), lines.concat()).unwrap();
+            git(root, &["add", "file"]);
+            git(root, &["commit", "-qm", &step.to_string()]);
+        }
+        let (repository, _) = yas_git::native::open_path(root).unwrap();
+        for (line_count, end) in [(0, 9), (5, 7)] {
+            let mut request = query(wire::QueryBody::Blame {
+                object: wire::ObjectId {
+                    algorithm: yas_wire::schema::git::OBJECT_SHA1 as u8,
+                    bytes: vec![0; 20],
+                },
+                path: fs_wire::Path {
+                    components: vec![b"file".to_vec()],
+                },
+                start_line: 2,
+                line_count,
+                flags: 0,
+            });
+            request.max_records = 2;
+            let mut expected = 2;
+            loop {
+                let page = run_query(
+                    Some(&repository),
+                    yas_wire::schema::git::OBJECT_SHA1 as u8,
+                    &request,
+                    None,
+                    FULL_PAGE,
+                    &yas_git::Cancel::default(),
+                )
+                .unwrap();
+                assert!((1..=2).contains(&page.records.len()));
+                for item in &page.records {
+                    let QueryItem::Record(wire::QueryRecord::Blame(range)) = item else {
+                        panic!("expected a blame range");
+                    };
+                    assert_eq!(range.start_line, expected);
+                    expected = range.end_line;
+                }
+                if page.next_cursor == wire::QueryCursor::Start {
+                    break;
+                }
+                request.cursor = page.next_cursor;
+            }
+            assert_eq!(expected, end);
+        }
+    }
+
+    #[test]
+    fn oversized_first_row_round_trips_as_byte_contiguous_messages() {
+        use yas_wire::codec::Decode;
+        let directory = tempfile::tempdir().unwrap();
+        git(directory.path(), &["init", "-q"]);
+        let text = "a🌍".repeat(2 * wire::MAX_QUERY_BYTES / 5 + 1);
+        std::fs::write(directory.path().join("large"), format!("{text}\ntail\n")).unwrap();
+        git(directory.path(), &["add", "large"]);
+        git(directory.path(), &["commit", "-qm", "large"]);
+        let (repository, _) = yas_git::native::open_path(directory.path()).unwrap();
+        let algorithm = yas_wire::schema::git::OBJECT_SHA1 as u8;
+        let cancel = yas_git::Cancel::default();
+        let head = repository.native_resolve("HEAD", &cancel).unwrap().tips[0];
+        let mut request = query(wire::QueryBody::Patch {
+            left: wire::QueryEndpoint::Empty,
+            right: wire::QueryEndpoint::Commit(required_oid(algorithm, head).unwrap()),
+            path: None,
+            context_lines: 0,
+            rename_threshold: 0,
+            max_bytes: 0,
+            flags: 0,
+        });
+        request.initial_receive_credit = wire::MAX_QUERY_BYTES as u64;
+        request.extensions = Extensions(vec![wire::patch_fragment_extension()]);
+        let mut joined = Vec::new();
+        for index in 0..4 {
+            let page = run_query(
+                Some(&repository),
+                algorithm,
+                &request,
+                None,
+                FULL_PAGE,
+                &cancel,
+            )
+            .unwrap();
+            let [
+                QueryItem::Record(header @ wire::QueryRecord::PatchFile(_)),
+                QueryItem::Record(record),
+            ] = page.records.as_slice()
+            else {
+                panic!("expected header and one row or fragment");
+            };
+            let bytes = record.encode_typed().unwrap().encode_message().unwrap();
+            assert!(
+                header
+                    .encode_typed()
+                    .unwrap()
+                    .encode_message()
+                    .unwrap()
+                    .len()
+                    + bytes.len()
+                    <= wire::MAX_QUERY_BYTES
+            );
+            let record = wire::TypedRecord::decode_message(&bytes).unwrap();
+            if index < 3 {
+                assert!(record.required);
+                let Some(wire::QueryRecord::PatchRowFragment(fragment)) =
+                    wire::QueryRecord::decode_typed(&record).unwrap()
+                else {
+                    panic!("expected row fragment");
+                };
+                assert_eq!(fragment.offset, joined.len() as u64);
+                assert_eq!(fragment.more, index < 2);
+                assert_eq!(fragment.row.new_line, 1);
+                assert_eq!(
+                    fragment.row.new_spans,
+                    [wire::PatchSpan {
+                        start: 0,
+                        length: fragment.row.new_text.len() as u32
+                    }]
+                );
+                joined.extend_from_slice(&fragment.row.new_text);
+                if fragment.more {
+                    assert!(
+                        matches!(page.next_cursor, wire::QueryCursor::PatchFragment { position: 0, offset, .. } if offset == joined.len() as u64)
+                    );
+                } else {
+                    assert!(matches!(
+                        page.next_cursor,
+                        wire::QueryCursor::Patch { position: 1, .. }
+                    ));
+                }
+            } else {
+                assert!(matches!(wire::QueryRecord::decode_typed(&record).unwrap(),
+                    Some(wire::QueryRecord::PatchRow(row)) if row.new_line == 2 && row.new_text == b"tail"));
+                assert_eq!(page.next_cursor, wire::QueryCursor::Start);
+            }
+            request.cursor = page.next_cursor;
+            request = wire::Query::decode(&request.encode().unwrap()).unwrap();
+        }
+        assert_eq!(joined, text.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn structured_listings_stop_before_a_name_outside_the_wire_path_format() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q"]);
+        std::fs::write(path.join("a"), "ok\n").unwrap();
+        std::fs::write(path.join(r"z\file"), "first\nsecond\n").unwrap();
+        git(path, &["add", "."]);
+        git(path, &["commit", "-qm", "base"]);
+        // This path is valid in a file record, but its encoded cursor is
+        // over 4 KiB. When z\\file stops the page, resume after a.
+        let long = vec!["b".repeat(214); 19].join("/");
+        let oid = std::process::Command::new("git")
+            .current_dir(path)
+            .args(["rev-parse", ":a"])
+            .output()
+            .unwrap();
+        let oid = String::from_utf8(oid.stdout).unwrap();
+        git(
+            path,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "100644",
+                oid.trim(),
+                &long,
+            ],
+        );
+        let (repository, _) = yas_git::native::open_path(path).unwrap();
+        let cancel = yas_git::Cancel::default();
+        let algorithm = yas_wire::schema::git::OBJECT_SHA1 as u8;
+        let head = || {
+            let id = repository.native_resolve("HEAD", &cancel).unwrap().tips[0];
+            required_oid(algorithm, id).unwrap()
+        };
+        let check = |body, records| {
+            let mut request = query(body);
+            let read = |q: &wire::Query| {
+                run_query(Some(&repository), algorithm, q, None, FULL_PAGE, &cancel)
+            };
+            let first = read(&request).unwrap();
+            assert_eq!(first.records.len(), records, "{:?}", request.body);
+            assert_ne!(first.next_cursor, wire::QueryCursor::Start);
+            first.next_cursor.encode().unwrap();
+            request.cursor = first.next_cursor;
+            assert_eq!(
+                read(&request).unwrap_err().status,
+                Status::ResourceExhausted
+            );
+        };
+        check(
+            wire::QueryBody::Tree {
+                tree: head(),
+                path: fs_wire::Path::default(),
+            },
+            1,
+        );
+        check(
+            wire::QueryBody::Index {
+                path: None,
+                flags: 0,
+            },
+            1,
+        );
+        check(
+            wire::QueryBody::Diff {
+                left: wire::QueryEndpoint::Index,
+                right: wire::QueryEndpoint::Empty,
+                path: None,
+                rename_threshold: 0,
+                flags: 0,
+            },
+            1,
+        );
+        check(
+            wire::QueryBody::Patch {
+                left: wire::QueryEndpoint::Empty,
+                right: wire::QueryEndpoint::Index,
+                path: None,
+                context_lines: 3,
+                rename_threshold: 0,
+                max_bytes: 0,
+                flags: 0,
+            },
+            2,
+        );
+
+        std::fs::rename(path.join(r"z\file"), path.join("new")).unwrap();
+        git(path, &["add", "-A"]);
+        git(path, &["commit", "-qm", "rename"]);
+        std::fs::write(path.join("new"), "changed\nsecond\n").unwrap();
+        git(path, &["commit", "-qam", "edit"]);
+        check(
+            wire::QueryBody::Blame {
+                object: head(),
+                path: fs_wire::Path {
+                    components: vec![b"new".to_vec()],
+                },
+                start_line: 1,
+                line_count: 0,
+                flags: yas_wire::schema::git::BLAME_FOLLOW_RENAMES as u16,
+            },
+            1,
+        );
+    }
+
+    #[test]
+    fn tree_and_index_resume_at_record_and_encoded_byte_limits() {
+        use yas_wire::Decode;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q"]);
+        std::fs::create_dir(path.join("lib")).unwrap();
+        for name in ["lib.rs", "lib/child", "z"] {
+            std::fs::write(path.join(name), name).unwrap();
+        }
+        git(path, &["add", "."]);
+        git(path, &["commit", "-qm", "base"]);
+        let (repository, _) = yas_git::native::open_path(path).unwrap();
+        let cancel = yas_git::Cancel::default();
+        let algorithm = yas_wire::schema::git::OBJECT_SHA1 as u8;
+        let head = repository.native_resolve("HEAD", &cancel).unwrap().tips[0];
+        let tree = wire::QueryBody::Tree {
+            tree: required_oid(algorithm, head).unwrap(),
+            path: fs_wire::Path { components: vec![] },
+        };
+        let index = wire::QueryBody::Index {
+            path: None,
+            flags: 0,
+        };
+        let read = |request: &wire::Query, inline_bytes, transfer_bytes| {
+            let delivery = yas_git::native::QueryDelivery {
+                inline_bytes,
+                transfer_bytes,
+            };
+            run_query(
+                Some(&repository),
+                algorithm,
+                request,
+                None,
+                delivery,
+                &cancel,
+            )
+        };
+        // A tree directory sorts like "lib/" but its cursor must be a valid path.
+        for (body, middle) in [(tree, "lib"), (index, "lib/child")] {
+            let mut request = query(body);
+            for name in ["lib.rs", middle, "z"] {
+                request.max_records = 1;
+                let page = read(&request, 4096, 0).unwrap();
+                let [QueryItem::Record(record)] = &page.records[..] else {
+                    panic!("expected one listing entry, got {:?}", page.records);
+                };
+                let expected = fs_wire::Path {
+                    components: name.split('/').map(|s| s.as_bytes().to_vec()).collect(),
+                };
+                match record {
+                    wire::QueryRecord::TreeEntry(entry) => assert_eq!(entry.name, name.as_bytes()),
+                    wire::QueryRecord::IndexEntry(entry) => assert_eq!(entry.path, expected),
+                    _ => panic!("unexpected listing entry"),
+                }
+                let cursor = if name == "z" {
+                    wire::QueryCursor::Start
+                } else {
+                    wire::QueryCursor::Path(expected)
+                };
+                assert_eq!(page.next_cursor, cursor);
+                let bytes = record
+                    .encode_typed()
+                    .unwrap()
+                    .encode_message()
+                    .unwrap()
+                    .len()
+                    + cursor.encode().unwrap().len();
+                request.max_records = 0;
+                assert_eq!(read(&request, bytes, 0).unwrap(), page);
+                // Offering transfer credit must not shrink a page that
+                // fits inline, even if a descriptor would be larger.
+                assert_eq!(read(&request, bytes, 1).unwrap(), page);
+                assert_eq!(
+                    read(&request, bytes - 1, 0).unwrap_err().status,
+                    Status::ResourceExhausted
+                );
+                request.cursor = cursor;
+                request = wire::Query::decode(&request.encode().unwrap()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn index_path_cursor_keeps_conflict_stages_together() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q"]);
+        std::fs::write(path.join("a"), "first").unwrap();
+        for message in ["base", "ours", "theirs"] {
+            std::fs::write(path.join("file"), message).unwrap();
+            git(path, &["add", "."]);
+            git(path, &["commit", "-qm", message]);
+        }
+        git(path, &["read-tree", "--empty"]);
+        git(path, &["read-tree", "-i", "-m", "HEAD~2", "HEAD~1", "HEAD"]);
+        let (repository, _) = yas_git::native::open_path(path).unwrap();
+        let read = |request: &wire::Query| {
+            run_query(
+                Some(&repository),
+                yas_wire::schema::git::OBJECT_SHA1 as u8,
+                request,
+                None,
+                yas_git::native::QueryDelivery {
+                    inline_bytes: 4096,
+                    transfer_bytes: 0,
+                },
+                &yas_git::Cancel::default(),
+            )
+        };
+        let mut request = query(wire::QueryBody::Index {
+            path: None,
+            flags: 0,
+        });
+        request.max_records = 2;
+        let first = read(&request).unwrap();
+        assert_eq!(first.records.len(), 1);
+        assert!(
+            matches!(&first.next_cursor, wire::QueryCursor::Path(path) if path.components == [b"a"])
+        );
+        request.cursor = first.next_cursor;
+        assert_eq!(
+            read(&request).unwrap_err().status,
+            Status::ResourceExhausted
+        );
+        request.max_records = 3;
+        let last = read(&request).unwrap();
+        assert_eq!(last.next_cursor, wire::QueryCursor::Start);
+        assert_eq!(last.records.len(), 3);
+        for (item, stage) in last.records.iter().zip(1..=3) {
+            assert!(
+                matches!(item, QueryItem::Record(wire::QueryRecord::IndexEntry(entry))
+                if entry.path.components == [b"file"] && entry.stage == stage)
+            );
+        }
+    }
+
+    #[test]
+    fn file_diff_resumes_at_record_and_encoded_byte_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q"]);
+        for name in ["a", "bb", "c"] {
+            std::fs::write(path.join(name), name).unwrap();
+        }
+        git(path, &["add", "."]);
+        let (repository, _) = yas_git::native::open_path(path).unwrap();
+        let mut request = query(wire::QueryBody::Diff {
+            left: wire::QueryEndpoint::Index,
+            right: wire::QueryEndpoint::Empty,
+            path: None,
+            rename_threshold: 0,
+            flags: 0,
+        });
+        let read = |request: &wire::Query, delivery| {
+            run_query(
+                Some(&repository),
+                yas_wire::schema::git::OBJECT_SHA1 as u8,
+                request,
+                None,
+                delivery,
+                &yas_git::Cancel::default(),
+            )
+        };
+        let inline = |inline_bytes| yas_git::native::QueryDelivery {
+            inline_bytes,
+            transfer_bytes: 0,
+        };
+        request.max_records = 1;
+        let first = read(&request, inline(wire::MAX_QUERY_BYTES)).unwrap();
+        let [QueryItem::Record(record @ wire::QueryRecord::Diff(entry))] = &first.records[..]
+        else {
+            panic!("expected a single deletion, got {:?}", first.records);
+        };
+        let file = |name: &[u8]| fs_wire::Path {
+            components: vec![name.to_vec()],
+        };
+        assert_eq!(entry.old_path, Some(file(b"a")));
+        assert_eq!(entry.new_path, None);
+        assert_eq!(first.next_cursor, wire::QueryCursor::Path(file(b"a")));
+        let bytes = record
+            .encode_typed()
+            .unwrap()
+            .encode_message()
+            .unwrap()
+            .len();
+        let cursor = first.next_cursor.encode().unwrap().len();
+        // The second name is one byte too long to use as a cursor
+        // in this Result. Break after the first file, then send both
+        // remaining files in a final page without a cursor.
+        request.max_records = 2;
+        let transfer = yas_git::native::QueryDelivery {
+            inline_bytes: cursor + 50,
+            transfer_bytes: wire::MAX_QUERY_BYTES,
+        };
+        assert_eq!(read(&request, transfer).unwrap(), first);
+        request.cursor = first.next_cursor.clone();
+        let rest = read(&request, transfer).unwrap();
+        assert_eq!(rest.records.len(), 2);
+        assert_eq!(rest.next_cursor, wire::QueryCursor::Start);
+        request.cursor = wire::QueryCursor::Start;
+        request.max_records = 0;
+        assert_eq!(read(&request, inline(bytes + cursor)).unwrap(), first);
+        assert_eq!(
+            read(&request, inline(bytes + cursor - 1))
+                .unwrap_err()
+                .status,
+            Status::ResourceExhausted
+        );
+        request.cursor = first.next_cursor;
+        let second = read(
+            &request,
+            yas_git::native::QueryDelivery {
+                inline_bytes: cursor + 51,
+                transfer_bytes: bytes + 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(second.next_cursor, wire::QueryCursor::Path(file(b"bb")));
+        request.cursor = second.next_cursor;
+        let last = read(&request, inline(bytes)).unwrap();
+        assert_eq!(last.next_cursor, wire::QueryCursor::Start);
+        assert!(
+            matches!(&last.records[..], [QueryItem::Record(wire::QueryRecord::Diff(entry))] if entry.old_path == Some(file(b"c")))
+        );
+    }
+
+    #[test]
     fn structured_patch_of_a_deletion_encodes() {
         let directory = tempfile::tempdir().unwrap();
         git(directory.path(), &["init", "-q"]);
@@ -2203,6 +4119,7 @@ mod tests {
                 flags: 0,
             }),
             None,
+            FULL_PAGE,
             &yas_git::Cancel::default(),
         )
         .unwrap();
@@ -2251,6 +4168,7 @@ mod tests {
                 flags: 0,
             }),
             None,
+            FULL_PAGE,
             &cancel,
         )
         .unwrap();
@@ -2273,6 +4191,7 @@ mod tests {
                 },
             }),
             None,
+            FULL_PAGE,
             &cancel,
         )
         .unwrap();
@@ -2299,6 +4218,7 @@ mod tests {
                 flags: 0,
             }),
             None,
+            FULL_PAGE,
             &cancel,
         )
         .unwrap();
@@ -2321,6 +4241,7 @@ mod tests {
                 flags: 0,
             }),
             None,
+            FULL_PAGE,
             &cancel,
         )
         .unwrap();
@@ -2344,6 +4265,7 @@ mod tests {
                 flags: yas_wire::schema::git::PATCH_TEXT as u16,
             }),
             None,
+            FULL_PAGE,
             &cancel,
         )
         .unwrap();
@@ -2376,8 +4298,15 @@ mod tests {
             },
             wire::QueryBody::Worktrees,
         ] {
-            let page =
-                run_query(Some(&repository), algorithm, &query(body), None, &cancel).unwrap();
+            let page = run_query(
+                Some(&repository),
+                algorithm,
+                &query(body),
+                None,
+                FULL_PAGE,
+                &cancel,
+            )
+            .unwrap();
             assert!(!page.records.is_empty());
         }
     }
@@ -2395,29 +4324,33 @@ mod tests {
             yas_git::native::ObjectFormat::Sha1 => yas_wire::schema::git::OBJECT_SHA1 as u8,
             yas_git::native::ObjectFormat::Sha256 => yas_wire::schema::git::OBJECT_SHA256 as u8,
         };
-        let (sender, receiver) = tokio::sync::mpsc::channel(8);
-        let outbox: yas_git::native::StateSink =
-            Box::new(move |event| sender.try_send(event).is_ok());
         let request = query(wire::QueryBody::Index {
             path: None,
             flags: yas_wire::schema::git::INDEX_STAGED as u16,
         });
-        let handle = repository.start_native_state(
+        let state = StateSubscription::start(
+            repository.clone(),
             query_watch_state_options(&request.body, &wire::WatchOptions::default()),
-            outbox,
-        );
+            yas_git::Cancel::default(),
+        )
+        .await
+        .unwrap();
         let mut watch = QueryWatch {
+            log_cursors: Arc::default(),
             object_algorithm,
             repository,
             request,
             discover_path: None,
-            handle,
-            receiver,
+            cancel: yas_git::Cancel::default(),
+            state,
         };
-        let update = tokio::time::timeout(std::time::Duration::from_secs(5), watch.next())
-            .await
-            .expect("watched log timeout")
-            .expect("watched log closed");
+        let update = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            watch.next(wire::MAX_QUERY_BYTES),
+        )
+        .await
+        .expect("watched log timeout")
+        .expect("watched log closed");
         assert!(update.update_id > 0);
         let page = update.result.expect("watched log result");
         assert!(
@@ -2426,18 +4359,24 @@ mod tests {
                 QueryItem::Record(wire::QueryRecord::IndexEntry(_))
             ))
         );
-        watch.acknowledge(update.update_id);
+        watch.acknowledge(update.update_id).await;
 
         std::fs::write(directory.path().join("hello.txt"), b"changed\n").unwrap();
         git(directory.path(), &["add", "hello.txt"]);
-        let replacement = tokio::time::timeout(std::time::Duration::from_secs(5), watch.next())
-            .await
-            .expect("watched index replacement timeout")
-            .expect("watched index closed");
+        let replacement = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            watch.next(wire::MAX_QUERY_BYTES),
+        )
+        .await
+        .expect("watched index replacement timeout")
+        .expect("watched index closed");
         assert!(replacement.update_id > update.update_id);
         assert!(replacement.result.is_ok());
-        watch.acknowledge(replacement.update_id);
-        watch.stop();
+        watch.acknowledge(replacement.update_id).await;
+        let cancel = watch.cancel.clone();
+        assert!(!cancel.is_cancelled());
+        drop(watch);
+        assert!(cancel.is_cancelled());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2452,9 +4391,6 @@ mod tests {
         std::fs::write(directory.path().join("generated/ignored"), b"ignored\n").unwrap();
 
         let (repository, info) = yas_git::native::open_path(directory.path()).unwrap();
-        let (sender, receiver) = tokio::sync::mpsc::channel(8);
-        let outbox: yas_git::native::StateSink =
-            Box::new(move |event| sender.try_send(event).is_ok());
         let request = query(wire::QueryBody::Log {
             spec: b"HEAD".to_vec(),
             tips: Vec::new(),
@@ -2462,27 +4398,34 @@ mod tests {
             path: None,
             flags: 0,
         });
-        let handle = repository.start_native_state(
+        let state = StateSubscription::start(
+            repository.clone(),
             query_watch_state_options(&request.body, &wire::WatchOptions::default()),
-            outbox,
-        );
+            yas_git::Cancel::default(),
+        )
+        .await
+        .unwrap();
         let mut watch = QueryWatch {
+            log_cursors: Arc::default(),
             object_algorithm: yas_wire::schema::git::OBJECT_SHA1 as u8,
             repository,
             request,
             discover_path: None,
-            handle,
-            receiver,
+            cancel: yas_git::Cancel::default(),
+            state,
         };
-        let update = tokio::time::timeout(std::time::Duration::from_secs(5), watch.next())
-            .await
-            .expect("watched log timeout")
-            .expect("watched log closed");
+        let update = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            watch.next(wire::MAX_QUERY_BYTES),
+        )
+        .await
+        .expect("watched log timeout")
+        .expect("watched log closed");
         assert!(update.result.unwrap().records.iter().any(|record| matches!(
             record,
             QueryItem::Record(wire::QueryRecord::Commit(commit)) if commit.message == b"initial"
         )));
-        watch.acknowledge(update.update_id);
+        watch.acknowledge(update.update_id).await;
         assert_eq!(yas_git::debug_status_recomputes(&info.git_dir), 0);
         assert!(
             yas_git::debug_worktree_watches(&info.git_dir)
@@ -2498,17 +4441,20 @@ mod tests {
         .unwrap();
         git(directory.path(), &["add", "hello.txt"]);
         git(directory.path(), &["commit", "-qm", "updated"]);
-        let replacement = tokio::time::timeout(std::time::Duration::from_secs(5), watch.next())
-            .await
-            .expect("watched log replacement timeout")
-            .expect("watched log closed");
+        let replacement = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            watch.next(wire::MAX_QUERY_BYTES),
+        )
+        .await
+        .expect("watched log replacement timeout")
+        .expect("watched log closed");
         assert!(replacement.update_id > update.update_id);
         assert!(replacement.result.unwrap().records.iter().any(|record| matches!(
             record,
             QueryItem::Record(wire::QueryRecord::Commit(commit)) if commit.message == b"updated"
         )));
         assert_eq!(yas_git::debug_status_recomputes(&info.git_dir), 0);
-        watch.stop();
+        drop(watch);
     }
 
     #[test]

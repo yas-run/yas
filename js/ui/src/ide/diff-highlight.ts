@@ -96,7 +96,7 @@ function makeHighlighter(theme: Theme, palette: TerminalPalette): Highlighter {
 
 /**
  * Per-character syntax colors for one line of text (index i → color or null).
- * Returns all-null when there's no language (plain text) or the line is empty.
+ * An empty array indicates plain text.
  *
  * Cached by (highlighter, language, line content): diffs repeat lines across
  * refetches (and the split view shows a context line twice), so each distinct
@@ -166,16 +166,19 @@ export function resetLineColorCache(): void {
   lineCacheHl = null;
 }
 
+const decoder = new TextDecoder();
+
 export function lineColors(
-  text: string,
+  line: string | Uint8Array,
   lang: LanguageSupport | null,
   hl: Highlighter,
 ): (string | null)[] {
-  if (text.length === 0) return [];
-  if (text.length > LINE_COLOR_MAX_CHARS) return [];
-  if (!lang) {
-    return new Array<string | null>(text.length).fill(null);
-  }
+  if (!lang || !line.length) return [];
+  // A UTF-16 code unit takes at most three UTF-8 bytes, plus a possible
+  // leading BOM. Skip decoding a whole multi-MiB row just to reject it.
+  if (line.length > 3 * LINE_COLOR_MAX_CHARS + 3) return [];
+  const text = typeof line === "string" ? line : decoder.decode(line);
+  if (!text.length || text.length > LINE_COLOR_MAX_CHARS) return [];
   if (hl !== lineCacheHl) {
     clearLineCache();
     lineCacheHl = hl;

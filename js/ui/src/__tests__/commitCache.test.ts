@@ -145,6 +145,30 @@ describe("shared repo registry lingers briefly", () => {
     vi.useRealTimers();
   });
 
+  it("only shares a watch with tiles requesting the same status selection", async () => {
+    vi.useFakeTimers();
+    const openRepo = vi.fn(async () => ({ workdir: "/w", close: vi.fn() }));
+    const ws = { openRepo } as never;
+    const first = await acquireRepo(ws, "c1", "/w/tracked");
+    const other = await acquireRepo(ws, "c1", "/w/new", { untracked: true });
+    const another = await acquireRepo(ws, "c1", "/w/second", {
+      untracked: true,
+    });
+    const last = await acquireRepo(ws, "c1", "/w/tracked");
+    expect(openRepo).toHaveBeenCalledTimes(2);
+    expect(openRepo).toHaveBeenNthCalledWith(
+      2,
+      "c1",
+      "/w/new",
+      expect.objectContaining({ untracked: true }),
+    );
+    for (const handle of [first, other, another, last]) handle.close();
+    vi.advanceTimersByTime(30_000);
+    for (const result of openRepo.mock.results)
+      expect((await result.value).close).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+  });
+
   it("closes it once the linger elapses with no consumer", async () => {
     vi.useFakeTimers();
     const opened = { n: 0 };

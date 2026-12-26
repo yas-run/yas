@@ -294,15 +294,20 @@ pub struct Path {
 
 impl Path {
     fn validate(&self) -> Result<()> {
-        if self.components.len() > MAX_PATH_COMPONENTS {
-            return Err(limit(
-                "FS path components",
-                self.components.len() as u64,
-                MAX_PATH_COMPONENTS as u64,
-            ));
-        }
+        Self::validate_components(self.components.iter().map(Vec::as_slice))
+    }
+
+    /// Check borrowed components without allocating a Path for each candidate.
+    pub fn validate_components<'a>(components: impl IntoIterator<Item = &'a [u8]>) -> Result<()> {
         let mut total = 0usize;
-        for component in &self.components {
+        for (index, component) in components.into_iter().enumerate() {
+            if index == MAX_PATH_COMPONENTS {
+                return Err(limit(
+                    "FS path components",
+                    (index + 1) as u64,
+                    MAX_PATH_COMPONENTS as u64,
+                ));
+            }
             if component.is_empty()
                 || component.len() > MAX_COMPONENT_BYTES
                 || component == b"."
@@ -1846,6 +1851,9 @@ fn decode_query_records(records: &[TypedRecord], complete_page: bool) -> Result<
         let current_category = match &value {
             QueryRecord::Read(_) => Some(0),
             QueryRecord::Path(_) => Some(1),
+            // File indices are page-relative. A batch can start in the
+            // middle of a file whose header was in an earlier MESSAGE.
+            QueryRecord::GrepFile(_) | QueryRecord::GrepMatch(_) if !complete_page => Some(2),
             QueryRecord::GrepFile(file) => {
                 if file.file_index as usize != grep_expected.len() {
                     return Err(Error::Invalid("FS GREP file index order"));
@@ -3356,6 +3364,16 @@ mod tests {
                 QueryRecord::UnknownOptional { .. }
             ));
         }
+        // A MESSAGE may carry a match whose file appeared in an earlier batch.
+        let batch = QueryRecordBatch {
+            first_record_index: 1,
+            records: records[1..].to_vec(),
+        };
+        assert_eq!(
+            QueryRecordBatch::decode(&batch.encode().unwrap()).unwrap(),
+            batch
+        );
+        assert!(decode_query_records(&batch.records, true).is_err());
         let page = QueryPage {
             next_cursor: b"next".to_vec(),
             total_hint: 9,

@@ -8085,15 +8085,41 @@ fn note_osc7_cwd(stored: &mut Option<String>, cwd: Option<String>) -> bool {
 /// "Working directory tracking"): prefer the cwd the shell itself reported
 /// via OSC 7 — it is fresher (re-emitted at every prompt by the interactive
 /// shell, not whatever the kernel tracks for the immediate PTY child) and
-/// costs nothing, while the kernel fallback (`pty::pty_cwd`: /proc readlink
+/// costs nothing, while the kernel fallback (`pty::cwd_lookup`: /proc readlink
 /// on Linux, proc_pidinfo on macOS) is a per-request syscall that only sees
 /// the direct child.  Shells without OSC 7 integration never populate the
 /// report, so the kernel path remains the fallback.
-fn resolve_term_cwd(osc7: Option<&str>, kernel: impl FnOnce() -> Option<String>) -> Option<String> {
+async fn resolve_term_cwd(
+    osc7: Option<String>,
+    kernel: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Option<String> {
     match osc7 {
-        Some(cwd) => Some(cwd.to_owned()),
-        None => kernel(),
+        Some(cwd) => Some(cwd),
+        None => tokio::task::spawn_blocking(kernel).await.ok().flatten(),
     }
+}
+
+async fn terminal_cwd(app: &AppState, terminal_handle: u64) -> Option<String> {
+    let (reported, lookup) = {
+        let session = app.session.lock().await;
+        let pty = session
+            .ptys
+            .get(&session.terminal_backend(terminal_handle)?)?;
+        (pty.osc7_cwd.clone(), pty::cwd_lookup(&pty.handle))
+    };
+    resolve_term_cwd(reported, lookup).await
+}
+
+/// Process launches use the direct child's working directory.
+async fn terminal_kernel_cwd(app: &AppState, terminal_handle: u64) -> Option<String> {
+    let lookup = {
+        let session = app.session.lock().await;
+        let pty = session
+            .ptys
+            .get(&session.terminal_backend(terminal_handle)?)?;
+        pty::cwd_lookup(&pty.handle)
+    };
+    resolve_term_cwd(None, lookup).await
 }
 
 /// The timer state a Terminal Deadline request puts a terminal into: `(deadline,
@@ -19755,19 +19781,22 @@ mod tests {
         assert_eq!(stored.as_deref(), Some("/var"));
     }
 
-    #[test]
-    fn poll_prefers_osc7_over_kernel() {
-        let mut kernel_called = false;
-        let cwd = resolve_term_cwd(Some("/from-osc7"), || {
-            kernel_called = true;
-            Some("/from-kernel".into())
-        });
+    #[tokio::test]
+    async fn poll_prefers_osc7_over_kernel() {
+        let cwd = resolve_term_cwd(Some("/from-osc7".into()), || {
+            panic!("OSC 7 hit must not touch the kernel")
+        })
+        .await;
         assert_eq!(cwd.as_deref(), Some("/from-osc7"));
-        assert!(!kernel_called, "OSC 7 hit must not touch the kernel");
 
-        let cwd = resolve_term_cwd(None, || Some("/from-kernel".into()));
+        let caller = std::thread::current().id();
+        let cwd = resolve_term_cwd(None, move || {
+            assert_ne!(std::thread::current().id(), caller);
+            Some("/from-kernel".into())
+        })
+        .await;
         assert_eq!(cwd.as_deref(), Some("/from-kernel"));
-        assert_eq!(resolve_term_cwd(None, || None), None);
+        assert_eq!(resolve_term_cwd(None, || None).await, None);
     }
 
     // ── client-supplied view sizes ──

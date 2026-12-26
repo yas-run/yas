@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   YAS_FAMILY_FS,
+  YAS_FS_CLOSE,
+  YAS_FS_LIMIT_MAX_CATALOG_ENTRIES,
+  YAS_FS_LIMIT_MAX_ROOTS_PER_SESSION,
   YAS_FAMILY_GIT,
   YAS_FAMILY_LSP,
   YAS_KV_MAX_INLINE_BYTES,
@@ -16,8 +19,11 @@ import {
   YasLspCatalog,
   YasLspClient,
   YasLspWorkspace,
+  YAS_STATE_SNAPSHOT_BEGIN,
+  YAS_STATE_SNAPSHOT_END,
   YasStateSubscription,
   type YasConnection,
+  type YasFsOpenResult,
   type YasInvalidation,
   type YasStateBatch,
   type YasTransfer,
@@ -70,10 +76,12 @@ function testConnection(): TestConnection {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((done, fail) => {
     resolve = done;
+    reject = fail;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 afterEach(() => {
@@ -82,6 +90,186 @@ afterEach(() => {
 });
 
 describe("typed YAS family resource lifecycle", () => {
+  const openDirectory = {
+    flags: 0,
+    source: { kind: "platform-path" as const, path: Uint8Array.of(47) },
+  };
+  const directory: YasFsOpenResult = {
+    rootHandle: 9n,
+    rootRevision: 1n,
+    pathModel: 1,
+    caseBehavior: 1,
+    canonicalPath: Uint8Array.of(47),
+    extensions: [],
+  };
+
+  it("keeps a shared FS root open until its last catalogue closes", async () => {
+    const { connection } = testConnection();
+    Object.assign(connection, {
+      requestDecoded: vi.fn().mockResolvedValue(directory),
+    });
+    const sync = new YasFsClient(connection);
+    const search = new YasFsClient(connection);
+    const live = await sync.open(openDirectory);
+    const temporary = await search.open(openDirectory);
+    expect(temporary.catalog).not.toBe(live.catalog);
+    await temporary.close();
+    await temporary.close();
+    expect(connection.request).not.toHaveBeenCalled();
+    await live.close();
+    expect(connection.request).toHaveBeenCalledExactlyOnceWith(
+      YAS_FAMILY_FS,
+      YAS_FS_CLOSE,
+      expect.any(Uint8Array),
+    );
+    sync.dispose();
+    search.dispose();
+  });
+
+  it.each(["same", "other", "failed"])(
+    "defers the last FS CLOSE while a second OPEN is pending (%s root)",
+    async (result) => {
+      const { connection } = testConnection();
+      const later = deferred<YasFsOpenResult>();
+      Object.assign(connection, {
+        requestDecoded: vi
+          .fn()
+          .mockResolvedValueOnce(directory)
+          .mockReturnValueOnce(later.promise),
+      });
+      const client = new YasFsClient(connection);
+      const first = await client.open(openDirectory);
+      const second = client.open(openDirectory);
+      await first.close();
+      expect(connection.request).not.toHaveBeenCalled();
+      if (result === "failed") {
+        later.reject(new Error("open failed"));
+        await expect(second).rejects.toThrow("open failed");
+      } else {
+        later.resolve(
+          result === "same" ? directory : { ...directory, rootHandle: 10n },
+        );
+        const next = await second;
+        expect(connection.request).toHaveBeenCalledTimes(
+          result === "same" ? 0 : 1,
+        );
+        await next.close();
+      }
+      expect(connection.request).toHaveBeenCalledTimes(
+        result === "other" ? 2 : 1,
+      );
+      client.dispose();
+    },
+  );
+
+  function rootsWithLimit(limit: number) {
+    const { connection, invalidations } = testConnection();
+    const slow = deferred<YasFsOpenResult>();
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce(directory)
+      .mockReturnValueOnce(slow.promise)
+      .mockResolvedValue({ ...directory, rootHandle: 11n });
+    Object.assign(connection, {
+      hello: {},
+      family: () => ({
+        version: 1,
+        limits: [
+          {
+            tag: YAS_FS_LIMIT_MAX_ROOTS_PER_SESSION,
+            value: Uint8Array.of(limit, 0, 0, 0),
+          },
+        ],
+      }),
+      requestDecoded: send,
+    });
+    const client = new YasFsClient(connection);
+    const other = new YasFsClient(connection);
+    return { connection, invalidations, client, other, slow, send };
+  }
+
+  async function overlappingOpens() {
+    const harness = rootsWithLimit(2);
+    const first = await harness.client.open(openDirectory);
+    const pending = harness.client.open(openDirectory);
+    await first.close();
+    const queued = harness.other.open(openDirectory);
+    return { ...harness, pending, queued };
+  }
+
+  it("drains deferred FS closes before overlapping opens exhaust the root limit", async () => {
+    const { connection, client, other, slow, send, pending, queued } =
+      await overlappingOpens();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(connection.request).not.toHaveBeenCalled();
+    slow.resolve({ ...directory, rootHandle: 10n });
+    const second = await pending;
+    const third = await queued;
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(
+      vi.mocked(connection.request).mock.invocationCallOrder[0],
+    ).toBeLessThan(send.mock.invocationCallOrder[2]!);
+    await second.close();
+    await third.close();
+    expect(connection.request).toHaveBeenCalledTimes(3);
+    client.dispose();
+    other.dispose();
+  });
+
+  it("prevents later OPENs from bypassing queued callers when a deferred root is reclaimed", async () => {
+    const { client, other, slow, send } = rootsWithLimit(3);
+    const reclaim = deferred<YasFsOpenResult>();
+    send.mockReturnValueOnce(reclaim.promise);
+    const first = await client.open(openDirectory);
+    const pending = client.open(openDirectory);
+    const reopened = client.open(openDirectory);
+    await first.close();
+    const queued = other.open(openDirectory);
+    reclaim.resolve(directory);
+    const shared = await reopened;
+    const later = client.open(openDirectory);
+    expect(send).toHaveBeenCalledTimes(3);
+    slow.resolve({ ...directory, rootHandle: 10n });
+    const roots = await Promise.all([pending, queued, later]);
+    await Promise.all([shared, ...roots].map((root) => root.close()));
+    client.dispose();
+    other.dispose();
+  });
+
+  it.each(["dispose", "reconnect"])(
+    "drops an FS OPEN waiting for deferred closes on %s",
+    async (reason) => {
+      const {
+        connection,
+        invalidations,
+        client,
+        other,
+        slow,
+        send,
+        pending,
+        queued,
+      } = await overlappingOpens();
+      if (reason === "dispose") other.dispose();
+      else {
+        Object.assign(connection, { hello: {} });
+        for (const invalidate of [...invalidations])
+          invalidate({ error: new Error("lost session") });
+      }
+      await expect(queued).rejects.toThrow(/OPEN was queued/);
+      expect(send).toHaveBeenCalledTimes(2);
+      slow.resolve({ ...directory, rootHandle: 10n });
+      if (reason === "dispose") await (await pending).close();
+      else {
+        await expect(pending).rejects.toThrow(/OPEN was pending/);
+        expect(connection.request).not.toHaveBeenCalled();
+        await (await other.open(openDirectory)).close();
+        expect(connection.request).toHaveBeenCalledOnce();
+      }
+      client.dispose();
+      other.dispose();
+    },
+  );
+
   it("self-closes a late FS OPEN and removes every FS-owned invalidation listener", async () => {
     const harness = testConnection();
     const opened = deferred<unknown>();
@@ -89,20 +277,10 @@ describe("typed YAS family resource lifecycle", () => {
       requestDecoded: vi.fn(async () => opened.promise),
     });
     const client = new YasFsClient(harness.connection);
-    const pending = client.open({
-      flags: 0,
-      source: { kind: "platform-path", path: new Uint8Array([47]) },
-    });
+    const pending = client.open(openDirectory);
 
     client.dispose();
-    opened.resolve({
-      rootHandle: 9n,
-      rootRevision: 1n,
-      pathModel: 1,
-      caseBehavior: 1,
-      canonicalPath: new Uint8Array([47]),
-      extensions: [],
-    });
+    opened.resolve(directory);
 
     await expect(pending).rejects.toThrow(/OPEN was pending/);
     expect(harness.connection.request).toHaveBeenCalledOnce();
@@ -128,6 +306,35 @@ describe("typed YAS family resource lifecycle", () => {
     expect(lspHarness.eventCount(YAS_FAMILY_LSP)).toBe(0);
     expect(lspHarness.invalidations.size).toBe(1);
   });
+
+  it.each([
+    ["Git", YasGitCatalog],
+    ["FS", YasFsCatalog],
+    ["LSP", YasLspCatalog],
+  ] as const)(
+    "shares one %s WATCH when a listener calls watch during startup",
+    async (_, Catalog) => {
+      const { connection } = testConnection();
+      const catalog = new Catalog(connection, 11n);
+      const unwatch = vi.fn(async () => undefined);
+      const watch = vi.spyOn(YasStateSubscription, "watch").mockResolvedValue({
+        active: true,
+        unwatch,
+      } as unknown as YasStateSubscription);
+      let nested: Promise<void> | undefined;
+      let notifications = 0;
+      catalog.subscribe(() => {
+        // The first notification is from subscribe, the next from watch.
+        if (++notifications === 2) nested = catalog.watch();
+      });
+      await catalog.watch();
+      expect(nested).toBeDefined();
+      await nested;
+      await catalog.dispose();
+      expect(watch).toHaveBeenCalledOnce();
+      expect(unwatch).toHaveBeenCalledOnce();
+    },
+  );
 
   it("promptly cancels every catalogue WATCH and later self-unwatches its Result", async () => {
     const factories = [
@@ -164,6 +371,109 @@ describe("typed YAS family resource lifecycle", () => {
       await vi.waitFor(() => expect(unwatch).toHaveBeenCalledOnce());
       spy.mockRestore();
     }
+  });
+
+  it.each([
+    ["Git", YasGitCatalog],
+    ["FS", YasFsCatalog],
+    ["LSP", YasLspCatalog],
+  ] as const)(
+    "ignores a cancelled %s snapshot interleaved with its replacement",
+    async (family, Catalog) => {
+      const { connection } = testConnection();
+      Object.assign(connection, {
+        family: () => ({
+          version: 1,
+          limits: [
+            {
+              tag: YAS_FS_LIMIT_MAX_CATALOG_ENTRIES,
+              value: Uint8Array.of(10, 0, 0, 0),
+            },
+          ],
+        }),
+      });
+      const catalog = new Catalog(connection, 11n);
+      const late = deferred<YasStateSubscription>();
+      const released = deferred<void>();
+      const unwatch = vi.fn(() => released.promise);
+      const spy = vi
+        .spyOn(YasStateSubscription, "watch")
+        .mockReturnValueOnce(late.promise)
+        .mockResolvedValueOnce({
+          active: true,
+          unwatch,
+        } as unknown as YasStateSubscription);
+      const old = catalog.watch();
+      const closing = catalog.unwatch();
+      const next = catalog.firstSnapshot();
+      await closing;
+      await expect(old).rejects.toThrow(/cancelled/);
+      if (family === "LSP") {
+        expect(spy).toHaveBeenCalledOnce();
+      } else {
+        expect(spy).toHaveBeenCalledTimes(2);
+        expect(spy.mock.calls[0]![6].startupSignal?.aborted).toBe(true);
+        expect(spy.mock.calls[1]![6].startupSignal?.aborted).toBe(false);
+      }
+      const push = (index: number, phase: number) => {
+        const revision = BigInt(index + 1);
+        spy.mock.calls[index]![7]({
+          phase,
+          flags: 0,
+          fromRevision: phase === YAS_STATE_SNAPSHOT_BEGIN ? 0n : revision,
+          toRevision: revision,
+          records: [],
+        });
+      };
+
+      // The old Result can beat CANCEL, followed by a snapshot in the
+      // same stream read before the client can send UNWATCH.
+      if (family !== "LSP") push(1, YAS_STATE_SNAPSHOT_BEGIN);
+      late.resolve({
+        active: true,
+        unwatch,
+      } as unknown as YasStateSubscription);
+      push(0, YAS_STATE_SNAPSHOT_BEGIN);
+      push(0, YAS_STATE_SNAPSHOT_END);
+      expect(catalog.snapshot.revision).toBe(0n);
+      if (family === "LSP") {
+        // A second LSP WATCH receives BUSY until the first is released.
+        await vi.waitFor(() => expect(unwatch).toHaveBeenCalledOnce());
+        expect(spy).toHaveBeenCalledOnce();
+      }
+      released.resolve();
+      if (family === "LSP") {
+        await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+        push(1, YAS_STATE_SNAPSHOT_BEGIN);
+      }
+      push(1, YAS_STATE_SNAPSHOT_END);
+      expect((await next).revision).toBe(2n);
+      expect(unwatch).toHaveBeenCalledOnce();
+      await catalog.dispose();
+      expect(unwatch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("skips a cancelled LSP replacement queued behind UNWATCH", async () => {
+    const { connection } = testConnection();
+    const catalog = new YasLspCatalog(connection, 11n);
+    const released = deferred<void>();
+    const spy = vi.spyOn(YasStateSubscription, "watch").mockResolvedValue({
+      active: true,
+      unwatch: () => released.promise,
+    } as unknown as YasStateSubscription);
+    await catalog.watch();
+    const closing = catalog.unwatch();
+    const queued = catalog.watch();
+    await catalog.unwatch();
+    await expect(queued).rejects.toThrow(/cancelled/);
+    const next = catalog.watch();
+    expect(spy).toHaveBeenCalledOnce();
+    released.resolve();
+    await closing;
+    await next;
+    expect(spy).toHaveBeenCalledTimes(2);
+    await catalog.dispose();
   });
 
   it("promptly rejects every first-snapshot wait after WATCH is active", async () => {

@@ -490,7 +490,8 @@ impl RepoHandle {
                                 .ok_or_else(|| Failure::malformed("WORKTREES path"))?,
                         )
                     },
-                    branch: branch.into_bytes(),
+                    branch: crate::decode_path_bytes(&branch)
+                        .ok_or_else(|| Failure::malformed("WORKTREES branch"))?,
                     lock_reason,
                 },
                 engine::OwnedGitWorktreeRecord::Cursor { pos, .. } => WorktreeRecord::Cursor(pos),
@@ -632,6 +633,64 @@ pub struct PatchRequest {
     pub max_bytes: u32,
     pub after: RepoPath,
     pub after_position: u64,
+    /// Bytes consumed in the next row, old side followed by new side.
+    pub after_offset: u64,
+    /// Opaque value from the fragment cursor, zero for other cursors.
+    pub after_snapshot: u64,
+}
+
+/// Space available for structured records. Inline pages share the space
+/// with their continuation cursor. Transfers carry the cursor separately.
+#[derive(Clone, Copy, Debug)]
+pub struct QueryDelivery {
+    pub inline_bytes: usize,
+    pub transfer_bytes: usize,
+}
+
+/// Limits on records and the cursor needed to resume a page.
+#[derive(Clone, Copy, Debug)]
+pub struct ListingLimits {
+    pub max_records: usize,
+    /// Check the caller's path format before accepting a record or cursor.
+    pub can_encode_path: fn(&[u8]) -> bool,
+    pub max_cursor_bytes: usize,
+    /// Space left for the cursor alongside a Transfer descriptor.
+    pub transfer_cursor_bytes: usize,
+    pub delivery: QueryDelivery,
+}
+
+impl ListingLimits {
+    // Direct callers have only the repository's entry and byte limits.
+    const LOCAL: Self = Self {
+        max_records: usize::MAX,
+        can_encode_path: |_| true,
+        max_cursor_bytes: usize::MAX,
+        transfer_cursor_bytes: usize::MAX,
+        delivery: QueryDelivery {
+            inline_bytes: 0,
+            transfer_bytes: usize::MAX,
+        },
+    };
+
+    pub fn fits_with_cursor(self, bytes: usize, cursor: usize) -> bool {
+        cursor <= self.max_cursor_bytes
+            && (bytes + cursor <= self.delivery.inline_bytes
+                || (bytes <= self.delivery.transfer_bytes && cursor <= self.transfer_cursor_bytes))
+    }
+
+    /// Bytes available to records after reserving the cursor in either
+    /// an inline reply or the frame carrying a Transfer descriptor.
+    pub(crate) fn record_capacity(self, cursor: usize) -> usize {
+        if cursor > self.max_cursor_bytes {
+            return 0;
+        }
+        let inline = self.delivery.inline_bytes.saturating_sub(cursor);
+        if cursor <= self.transfer_cursor_bytes {
+            inline.max(self.delivery.transfer_bytes)
+        } else {
+            inline
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -651,6 +710,8 @@ pub enum PatchRecord {
         new_path: Option<RepoPath>,
     },
     Row {
+        /// Byte offset in the unsplit row and whether more fragments follow.
+        fragment: Option<(u64, bool)>,
         old_line: u32,
         new_line: u32,
         old_text: Vec<u8>,
@@ -666,6 +727,8 @@ pub enum PatchRecord {
     Cursor {
         after: RepoPath,
         position: u64,
+        offset: u64,
+        snapshot: u64,
     },
 }
 
@@ -691,6 +754,16 @@ pub enum IndexRecord {
 
 impl RepoHandle {
     pub fn native_diff(&self, request: &DiffRequest, cancel: &Cancel) -> Result<DiffPage, Failure> {
+        self.native_diff_for_delivery(request, ListingLimits::LOCAL, cancel)
+    }
+
+    /// Choose a file boundary whose path can be returned as a cursor.
+    pub fn native_diff_for_delivery(
+        &self,
+        request: &DiffRequest,
+        limits: ListingLimits,
+        cancel: &Cancel,
+    ) -> Result<DiffPage, Failure> {
         let path = encode_path(&request.path)?;
         let after = encode_path(&request.after)?;
         let response = self.diff(
@@ -704,6 +777,7 @@ impl RepoHandle {
                 path: &path,
                 after: &after,
             },
+            limits,
             cancel,
         );
         result_status(response.status)?;
@@ -749,6 +823,62 @@ impl RepoHandle {
         request: &PatchRequest,
         cancel: &Cancel,
     ) -> Result<PatchResult, Failure> {
+        self.native_patch_page(
+            request,
+            self.budgets.entries_max,
+            self.budgets.bytes_max,
+            cancel,
+        )
+    }
+
+    /// Bound structured output while the engine still knows where each
+    /// record resumes. A text patch is delivered as a single content object.
+    pub fn native_patch_page(
+        &self,
+        request: &PatchRequest,
+        max_records: usize,
+        max_bytes: usize,
+        cancel: &Cancel,
+    ) -> Result<PatchResult, Failure> {
+        self.native_patch_page_for_delivery(
+            request,
+            max_records,
+            max_bytes,
+            QueryDelivery {
+                inline_bytes: 0,
+                transfer_bytes: max_bytes,
+            },
+            cancel,
+        )
+    }
+
+    pub fn native_patch_page_for_delivery(
+        &self,
+        request: &PatchRequest,
+        max_records: usize,
+        max_bytes: usize,
+        delivery: QueryDelivery,
+        cancel: &Cancel,
+    ) -> Result<PatchResult, Failure> {
+        self.native_patch_with_limits(
+            request,
+            ListingLimits {
+                max_records,
+                delivery,
+                ..ListingLimits::LOCAL
+            },
+            max_bytes,
+            cancel,
+        )
+    }
+
+    pub fn native_patch_with_limits(
+        &self,
+        request: &PatchRequest,
+        limits: ListingLimits,
+        max_bytes: usize,
+        cancel: &Cancel,
+    ) -> Result<PatchResult, Failure> {
         let path = encode_path(&request.path)?;
         let after = encode_path(&request.after)?;
         let response = self.patch(
@@ -764,7 +894,11 @@ impl RepoHandle {
                 max_len: request.max_bytes,
                 after: &after,
                 after_pos: request.after_position,
+                after_offset: request.after_offset,
+                after_snapshot: request.after_snapshot,
             },
+            limits,
+            max_bytes,
             cancel,
         );
         result_status(response.status)?;
@@ -792,6 +926,7 @@ impl RepoHandle {
                         .ok_or_else(|| Failure::malformed("PATCH new path"))?,
                 },
                 engine::OwnedGitPatchRecord::Row {
+                    fragment,
                     old_line,
                     new_line,
                     old_text,
@@ -799,6 +934,7 @@ impl RepoHandle {
                     old_spans,
                     new_spans,
                 } => PatchRecord::Row {
+                    fragment,
                     old_line,
                     new_line,
                     old_text,
@@ -810,9 +946,16 @@ impl RepoHandle {
                     PatchRecord::Gap { old_line, new_line }
                 }
                 engine::OwnedGitPatchRecord::Base { oid } => PatchRecord::Base(oid),
-                engine::OwnedGitPatchRecord::Cursor { after, pos } => PatchRecord::Cursor {
+                engine::OwnedGitPatchRecord::Cursor {
+                    after,
+                    pos,
+                    offset,
+                    snapshot,
+                } => PatchRecord::Cursor {
                     after: decode_path(&after).ok_or_else(|| Failure::malformed("PATCH cursor"))?,
                     position: pos,
+                    offset,
+                    snapshot,
                 },
             });
         }
@@ -825,6 +968,16 @@ impl RepoHandle {
         after: &[Vec<u8>],
         cancel: &Cancel,
     ) -> Result<IndexPage, Failure> {
+        self.native_index_for_delivery(path, after, ListingLimits::LOCAL, cancel)
+    }
+
+    pub fn native_index_for_delivery(
+        &self,
+        path: &[Vec<u8>],
+        after: &[Vec<u8>],
+        limits: ListingLimits,
+        cancel: &Cancel,
+    ) -> Result<IndexPage, Failure> {
         let path = encode_path(path)?;
         let after = encode_path(after)?;
         let response = self.index(
@@ -835,6 +988,7 @@ impl RepoHandle {
                 path: &path,
                 after: &after,
             },
+            limits,
             cancel,
         );
         result_status(response.status)?;
@@ -869,6 +1023,16 @@ impl RepoHandle {
 }
 
 pub(crate) fn state_records(encoded: Vec<engine::OwnedGitStateRecord>) -> Option<Vec<StateRecord>> {
+    // The engine escapes ref names with the same scheme as paths.
+    // Reuse the string buffer for the common case of an unescaped name.
+    fn ref_bytes(name: String) -> Option<Vec<u8>> {
+        if name.contains('%') {
+            crate::decode_path_bytes(&name)
+        } else {
+            Some(name.into_bytes())
+        }
+    }
+
     let mut records = Vec::new();
     for record in encoded {
         records.push(match record {
@@ -876,7 +1040,7 @@ pub(crate) fn state_records(encoded: Vec<engine::OwnedGitStateRecord>) -> Option
                 detached: flags & engine::GIT_HEAD_DETACHED != 0,
                 unborn: flags & engine::GIT_HEAD_UNBORN != 0,
                 object: oid,
-                symbolic_target: name.into_bytes(),
+                symbolic_target: ref_bytes(name)?,
             },
             engine::OwnedGitStateRecord::Ref {
                 flags,
@@ -889,8 +1053,8 @@ pub(crate) fn state_records(encoded: Vec<engine::OwnedGitStateRecord>) -> Option
                 symbolic: flags & engine::GIT_REF_SYMBOLIC != 0,
                 object: oid,
                 peeled,
-                name: name.into_bytes(),
-                symbolic_target: target.into_bytes(),
+                name: ref_bytes(name)?,
+                symbolic_target: ref_bytes(target)?,
             },
             engine::OwnedGitStateRecord::Op { op, oid, detail } => StateRecord::Operation {
                 kind: op,
@@ -904,6 +1068,7 @@ pub(crate) fn state_records(encoded: Vec<engine::OwnedGitStateRecord>) -> Option
                 oid,
                 old_path,
                 path,
+                identity: _,
             } => StateRecord::Status {
                 index_status: staged,
                 worktree_status: unstaged,
@@ -923,8 +1088,8 @@ pub(crate) fn state_records(encoded: Vec<engine::OwnedGitStateRecord>) -> Option
                 counts_valid: flags & engine::GIT_UPSTREAM_COUNTS_VALID != 0,
                 ahead,
                 behind,
-                name: name.into_bytes(),
-                upstream: upstream.into_bytes(),
+                name: ref_bytes(name)?,
+                upstream: ref_bytes(upstream)?,
             },
             engine::OwnedGitStateRecord::Stash {
                 index,
@@ -1035,10 +1200,26 @@ pub struct LogRequest {
     pub hides: Vec<Oid>,
 }
 
+/// Per-field limits must be checked before advancing the walk, so the
+/// cursor can resume at a commit that does not fit the caller's format.
+#[derive(Clone, Copy, Debug)]
+pub struct LogLimits {
+    pub listing: ListingLimits,
+    pub compact_cursor_bytes: Option<usize>,
+    pub allow_follow_cursor: bool,
+    pub max_parents: usize,
+    pub max_identity_bytes: usize,
+    pub max_message_bytes: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogPage {
     pub more: bool,
+    /// The caller must retain this frontier and return its compact cursor.
+    pub compact_cursor: bool,
     pub frontier: Vec<Oid>,
+    /// Historical path to resume with the frontier after following a rename.
+    pub follow_path: Option<RepoPath>,
     pub records: Vec<LogRecord>,
 }
 
@@ -1108,7 +1289,51 @@ impl RepoHandle {
     }
 
     pub fn native_log(&self, request: &LogRequest, cancel: &Cancel) -> Result<LogPage, Failure> {
+        self.native_log_for_delivery(
+            request,
+            None,
+            QueryDelivery {
+                inline_bytes: 0,
+                transfer_bytes: self.budgets.bytes_max,
+            },
+            cancel,
+        )
+    }
+
+    pub fn native_log_for_delivery(
+        &self,
+        request: &LogRequest,
+        follow_path: Option<&[Vec<u8>]>,
+        delivery: QueryDelivery,
+        cancel: &Cancel,
+    ) -> Result<LogPage, Failure> {
+        self.native_log_with_limits(
+            request,
+            follow_path,
+            LogLimits {
+                listing: ListingLimits {
+                    delivery,
+                    ..ListingLimits::LOCAL
+                },
+                compact_cursor_bytes: None,
+                allow_follow_cursor: true,
+                max_parents: usize::MAX,
+                max_identity_bytes: usize::MAX,
+                max_message_bytes: usize::MAX,
+            },
+            cancel,
+        )
+    }
+
+    pub fn native_log_with_limits(
+        &self,
+        request: &LogRequest,
+        follow_path: Option<&[Vec<u8>]>,
+        limits: LogLimits,
+        cancel: &Cancel,
+    ) -> Result<LogPage, Failure> {
         let path = encode_path(&request.path)?;
+        let follow_path = follow_path.map(encode_path).transpose()?;
         let response = self.log(
             &engine::GitLogRequest {
                 nonce: 1,
@@ -1119,6 +1344,8 @@ impl RepoHandle {
                 tips: request.tips.clone(),
                 hides: request.hides.clone(),
             },
+            follow_path.as_deref(),
+            limits,
             cancel,
         );
         result_status(response.status)?;
@@ -1169,7 +1396,13 @@ impl RepoHandle {
         }
         Ok(LogPage {
             more: response.flags & engine::GIT_COMMITS_MORE != 0,
+            compact_cursor: response.compact_cursor,
             frontier: response.frontier,
+            follow_path: response
+                .follow_path
+                .as_deref()
+                .map(|path| decode_path(path).ok_or_else(|| Failure::malformed("LOG follow path")))
+                .transpose()?,
             records,
         })
     }
@@ -1179,6 +1412,17 @@ impl RepoHandle {
         tree: Oid,
         path: &[Vec<u8>],
         after: &[Vec<u8>],
+        cancel: &Cancel,
+    ) -> Result<TreePage, Failure> {
+        self.native_tree_for_delivery(tree, path, after, ListingLimits::LOCAL, cancel)
+    }
+
+    pub fn native_tree_for_delivery(
+        &self,
+        tree: Oid,
+        path: &[Vec<u8>],
+        after: &[Vec<u8>],
+        limits: ListingLimits,
         cancel: &Cancel,
     ) -> Result<TreePage, Failure> {
         let path = encode_path(path)?;
@@ -1192,6 +1436,7 @@ impl RepoHandle {
                 path: &path,
                 after: &after,
             },
+            limits,
             cancel,
         );
         result_status(response.status)?;

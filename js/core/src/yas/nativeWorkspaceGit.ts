@@ -10,6 +10,9 @@ import {
   type YasGitContentRecord,
   type YasGitEntityRecord,
   type YasGitObjectId,
+  type YasGitPatchFileRecord,
+  type YasGitPatchRowFragmentRecord,
+  type YasGitPatchSpan,
   type YasGitQueryCursor,
   type YasGitQueryEndpoint,
   type YasGitQueryRecord,
@@ -18,8 +21,8 @@ import {
   type YasGitSnapshot,
   type YasGitWatchedQuery,
 } from "./git.js";
-import type { YasConnection } from "./session.js";
-import { YasProtocolError, YasResultError } from "./wire.js";
+import { type YasConnection, YasRequestTooLargeError } from "./session.js";
+import { equalBytes, YasProtocolError, YasResultError } from "./wire.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -29,13 +32,27 @@ const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
  * aggregate receive budget to a `git status` that answers in kilobytes, and a
  * workspace with a git panel open alongside a few terminals ran the budget dry
  * -- at which point Terminal and Surface views, which reserve all-or-nothing,
- * stop opening. Transfer replenishes consumed credit as records are read, so a
- * window sized to what the caller actually asked for costs a round trip at
- * worst, never a truncated page.
+ * stop opening. Credit returns after each complete MESSAGE, so allow a full
+ * record for logs that include the commit body.
  */
 const MAX_QUERY_CREDIT = BigInt(g.YAS_GIT_MAX_QUERY_BYTES);
 const MIN_QUERY_CREDIT = 128n * 1024n;
 const QUERY_CREDIT_PER_RECORD = 4096n;
+
+/**
+ * Most patches fit in the first page. Only one that keeps going earns a larger
+ * window, and never enough for a few diffs to use up the session's budget. The
+ * server splits a row that is larger than its page.
+ */
+const MAX_PATCH_CREDIT = 1024n * 1024n;
+
+function patchCredit(pageNumber: number, maxBytes: number): bigint {
+  let credit = MIN_QUERY_CREDIT;
+  for (let page = 1; page < pageNumber && credit < MAX_PATCH_CREDIT; page++)
+    credit *= 2n;
+  const limit = BigInt(maxBytes);
+  return limit > 0n && limit < credit ? limit : credit;
+}
 
 function clampQueryCredit(bytes: bigint): bigint {
   if (bytes < MIN_QUERY_CREDIT) return MIN_QUERY_CREDIT;
@@ -82,10 +99,32 @@ export type YasNativeGitLogRecord =
   | YasNativeGitCommitRecord
   | YasNativeGitLogPathRecord;
 
+interface LogSeeds {
+  tips: YasGitObjectId[];
+  hides: YasGitObjectId[];
+}
+
+type LogCursor = Extract<
+  YasGitQueryCursor,
+  { kind: "log-frontier" | "log-token" }
+> & {
+  /** Resend the watched specification when replaying this cursor. */
+  watchSpec?: string;
+  /** A token can originate from a request with explicitly resolved endpoints. */
+  seeds?: LogSeeds;
+};
+
+interface GitLogOptions extends model.GitRequestOptions {
+  /** Replay the exact cursor with the same log request, including path and hides. */
+  cursor?: LogCursor;
+}
+
 export interface YasNativeGitCommitsPage {
   status: number;
   flags: number;
   frontier: model.GitOid[];
+  /** Use this for pagination. Token-backed pages can have an empty frontier. */
+  nextCursor?: LogCursor;
   records: YasNativeGitLogRecord[];
 }
 
@@ -110,6 +149,37 @@ export interface YasNativeGitOpenOptions extends Omit<
 export type YasNativeGitDiscoverOptions = model.GitDiscoverOptions;
 export type YasNativeGitFoundRepo = model.GitFoundRepo;
 
+type PatchCursor = Extract<YasGitQueryCursor, { kind: "patch" }>;
+
+interface PatchContinuation {
+  base?: YasGitObjectId;
+  file?: YasGitPatchFileRecord;
+  oldLines?: PatchLineSequence;
+  newLines?: PatchLineSequence;
+}
+
+interface GitPatchPage {
+  flags: number;
+  records: model.GitPatchRecord[];
+  text: Uint8Array;
+  /** Pass back as `cursor` to resume even when a path isn't valid UTF-8. */
+  nextCursor?: PatchCursor;
+}
+
+interface GitPatchOptions extends model.GitRequestOptions {
+  flags?: number;
+  context?: number;
+  path?: string;
+  maxLen?: number;
+  rename?: number;
+  after?: string;
+  afterPos?: number;
+  /** Exact continuation returned by a previous call with maxPages. */
+  cursor?: PatchCursor;
+  /** Follow every structured page by default. A limit always finishes the current row. */
+  maxPages?: number;
+}
+
 export interface YasNativeGitRepoHandle {
   readonly repositoryHandle: bigint;
   readonly repositoryRevision: bigint;
@@ -122,25 +192,13 @@ export interface YasNativeGitRepoHandle {
   subscribe(listener: () => void): () => void;
   log(
     request?: Partial<Omit<model.GitLogRequest, "nonce" | "repoId">>,
-    options?: model.GitRequestOptions,
+    options?: GitLogOptions,
   ): Promise<YasNativeGitCommitsPage>;
   patch(
     old: model.GitEndpoint,
     next: model.GitEndpoint,
-    options?: model.GitRequestOptions & {
-      flags?: number;
-      context?: number;
-      path?: string;
-      maxLen?: number;
-      rename?: number;
-      after?: string;
-      afterPos?: number;
-    },
-  ): Promise<{
-    flags: number;
-    records: model.GitPatchRecord[];
-    text: Uint8Array;
-  }>;
+    options?: GitPatchOptions,
+  ): Promise<GitPatchPage>;
   resolve(
     spec: string,
     options?: model.GitRequestOptions,
@@ -211,12 +269,18 @@ export class YasNativeWorkspaceGit {
     this.handles.set(native.handle, handle);
     try {
       await handle.start();
-      return handle;
     } catch (error) {
       this.forget(handle);
       await native.close().catch(() => undefined);
       throw error;
     }
+    // The initial snapshot can call user code that closes the workspace.
+    // A reconnect can even reuse the numeric handle for a new repository.
+    if (this.handles.get(native.handle) !== handle)
+      throw new YasProtocolError(
+        "native Workspace Git changed while OPEN was pending",
+      );
+    return handle;
   }
 
   async discoverRepos(
@@ -238,11 +302,18 @@ export class YasNativeWorkspaceGit {
     let cursor: YasGitQueryCursor = { kind: "start" };
     const found: YasNativeGitFoundRepo[] = [];
     const seen = new Set<string>();
-    for (let pageNumber = 0; pageNumber < maxPages; pageNumber++) {
+    const checkActive = () => {
+      if (this.disposed || generation !== this.generation)
+        throw new YasProtocolError(
+          "native Workspace Git changed while discovery was pending",
+        );
       throwIfAborted(options.signal, "discover");
-      const page = await withAbort(
-        asGitRequest("discover", () =>
-          this.clientForUse().discover(source, {
+    };
+    checkActive();
+    for (let pageNumber = 0; pageNumber < maxPages; pageNumber++) {
+      const { page, records } = await withAbort(
+        asGitRequest("discover", async () => {
+          const page = await this.clientForUse().discover(source, {
             maxDepth: depth,
             flags:
               (options.nested ? g.YAS_GIT_DISCOVER_NESTED : 0) |
@@ -250,17 +321,18 @@ export class YasNativeWorkspaceGit {
             maxRecords: 256,
             cursor,
             initialReceiveCredit: queryCredit(256),
-          }),
-        ),
+            signal: options.signal,
+          });
+          // A successful Result can publish a Transfer even after abort.
+          // Drain it before checking whether the caller still wants the page.
+          return { page, records: await page.records() };
+        }),
         options.signal,
         "discover",
       );
-      if (this.disposed || generation !== this.generation)
-        throw new YasProtocolError(
-          "native Workspace Git changed while discovery was pending",
-        );
+      checkActive();
       const batch: YasNativeGitFoundRepo[] = [];
-      for (const record of await page.records()) {
+      for (const record of records) {
         if (record.kind !== "discovery") continue;
         const gitdir = text(record.gitDir);
         if (seen.has(gitdir)) continue;
@@ -275,6 +347,8 @@ export class YasNativeWorkspaceGit {
       }
       found.push(...batch);
       options.onPage?.(batch);
+      // A callback can cancel or invalidate even the final page.
+      checkActive();
       if (!(page.flags & g.YAS_GIT_QUERY_PAGE_MORE)) return found;
       if (page.nextCursor.kind !== "platform-path")
         throw new YasProtocolError("Git discovery returned the wrong cursor");
@@ -355,6 +429,12 @@ class NativeGitRepository implements YasNativeGitRepoHandle {
   readonly gitdir: string;
   private readonly notifier = new Notifier();
   private readonly watchedLogs = new Set<NativeGitLogSubscription>();
+  // Keep the same continuity checks across maxPages calls without retaining
+  // the patch or extending the lifetime of an abandoned cursor.
+  private readonly patchContinuations = new WeakMap<
+    PatchCursor,
+    PatchContinuation
+  >();
   private removeCatalog: (() => void) | null = null;
   private removeClosed: (() => void) | null = null;
   private lastCatalogRevision = 0n;
@@ -394,7 +474,7 @@ class NativeGitRepository implements YasNativeGitRepoHandle {
           : event.reason,
       ),
     );
-    if (!wantsState(this.options)) return;
+    if (this.closed || !wantsState(this.options)) return;
     const snapshot = await this.native.list({
       datasets: watchDatasets(this.options),
       refsSettleMs: this.options.refsLatencyMs,
@@ -404,6 +484,7 @@ class NativeGitRepository implements YasNativeGitRepoHandle {
     });
     if (this.closed) return;
     this.applySnapshot(snapshot);
+    if (this.closed) return;
     this.removeCatalog = this.native.catalog.subscribe((next) => {
       if (next.revision === 0n || next.revision === this.lastCatalogRevision)
         return;
@@ -413,28 +494,62 @@ class NativeGitRepository implements YasNativeGitRepoHandle {
 
   log(
     request: Partial<Omit<model.GitLogRequest, "nonce" | "repoId">> = {},
-    options: model.GitRequestOptions = {},
+    options: GitLogOptions = {},
+    // Internal replay of a watched page that could not fit one State event.
+    fallbackSpec?: string,
   ): Promise<YasNativeGitCommitsPage> {
     return this.request("log", options.signal, async () => {
-      const page = await this.native.query(
-        {
-          kind: "log",
-          spec: new Uint8Array(),
-          tips: (request.tips ?? []).map((oid) => this.toNativeOid(oid)),
-          hides: (request.hides ?? []).map((oid) => this.toNativeOid(oid)),
-          path: request.path ? wirePath(request.path) : undefined,
-          flags: request.flags ?? 0,
-        },
-        {
-          maxRecords: request.limit ?? 0,
-          initialReceiveCredit: queryCredit(request.limit ?? 0),
-        },
-      );
+      // Explicitly resolved tips and hides take precedence. The protocol
+      // accepts either a spec or resolved endpoints in the LOG body.
+      const seeds =
+        request.tips?.length || request.hides?.length
+          ? {
+              tips: (request.tips ?? []).map((oid) => this.toNativeOid(oid)),
+              hides: (request.hides ?? []).map((oid) => this.toNativeOid(oid)),
+            }
+          : options.cursor?.seeds;
+      const watchSpec = seeds
+        ? undefined
+        : (fallbackSpec ?? options.cursor?.watchSpec);
+      const body = {
+        kind: "log",
+        spec: encoder.encode(watchSpec),
+        tips: seeds?.tips ?? [],
+        hides: seeds?.hides ?? [],
+        path: request.path ? wirePath(request.path) : undefined,
+        flags: request.flags ?? 0,
+      } as const;
+      const maxRecords = request.limit ?? 0;
+      const { cursor, signal } = options;
+      const read = (initialReceiveCredit: bigint) =>
+        this.native.query(body, {
+          maxRecords,
+          cursor,
+          signal,
+          initialReceiveCredit,
+        });
+      // Even without FULL_MESSAGE the subject is one indivisible record.
+      // Keep short requests cheap and give a large subject one full window.
+      const credit =
+        fallbackSpec !== undefined || body.flags & model.GIT_LOG_FULL_MESSAGE
+          ? MAX_QUERY_CREDIT
+          : queryCredit(maxRecords);
+      const page = await read(credit).catch((error) => {
+        if (
+          credit === MAX_QUERY_CREDIT ||
+          signal?.aborted ||
+          !(error instanceof YasResultError) ||
+          error instanceof YasRequestTooLargeError ||
+          error.status !== g.YAS_STATUS_RESOURCE_EXHAUSTED
+        )
+          throw error;
+        return read(MAX_QUERY_CREDIT);
+      });
       return {
         status: model.GIT_STATUS_OK,
         flags:
           page.flags & g.YAS_GIT_QUERY_PAGE_MORE ? model.GIT_COMMITS_MORE : 0,
-        frontier: logFrontier(page.nextCursor),
+        ...logContinuation(page.nextCursor, watchSpec, seeds),
         records: (await page.records()).flatMap(commitRecord),
       };
     });
@@ -443,94 +558,230 @@ class NativeGitRepository implements YasNativeGitRepoHandle {
   patch(
     old: model.GitEndpoint,
     next: model.GitEndpoint,
-    options: model.GitRequestOptions & {
-      flags?: number;
-      context?: number;
-      path?: string;
-      maxLen?: number;
-      rename?: number;
-      after?: string;
-      afterPos?: number;
-    } = {},
-  ): Promise<{
-    flags: number;
-    records: model.GitPatchRecord[];
-    text: Uint8Array;
-  }> {
+    options: GitPatchOptions = {},
+  ): Promise<GitPatchPage> {
     return this.request("patch", options.signal, async () => {
       const textMode = Boolean((options.flags ?? 0) & model.GIT_PATCH_TEXT);
-      const cursor =
-        options.after || options.afterPos
-          ? ({
+      const maxPages = textMode ? 1 : options.maxPages;
+      if (
+        maxPages !== undefined &&
+        (!Number.isSafeInteger(maxPages) || maxPages < 1)
+      )
+        throw new YasProtocolError("Git patch page limit is invalid");
+      if (
+        options.cursor &&
+        (options.after !== undefined || options.afterPos !== undefined)
+      )
+        throw new YasProtocolError(
+          "Git patch cursor conflicts with after or afterPos",
+        );
+      let cursor: YasGitQueryCursor | undefined =
+        options.cursor ??
+        (options.after || options.afterPos
+          ? {
               kind: "patch",
               path: wirePath(options.after ?? ""),
               position: BigInt(options.afterPos ?? 0),
-            } as const)
-          : undefined;
-      const page = await this.native.query(
-        {
-          kind: "patch",
-          left: this.endpoint(old),
-          right: this.endpoint(next),
-          path: options.path ? wirePath(options.path) : undefined,
-          contextLines: options.context ?? 0,
-          renameThreshold: options.rename ?? 0,
-          maxBytes: options.maxLen ?? 0,
-          flags: options.flags ?? 0,
-        },
-        { cursor, initialReceiveCredit: queryCredit() },
-      );
+            }
+          : undefined);
+      const request = {
+        kind: "patch",
+        left: this.endpoint(old),
+        right: this.endpoint(next),
+        path: options.path ? wirePath(options.path) : undefined,
+        contextLines: options.context ?? 0,
+        renameThreshold: options.rename ?? 0,
+        maxBytes: options.maxLen ?? 0,
+        flags: options.flags ?? 0,
+      } as const;
       const records: model.GitPatchRecord[] = [];
+      // Only a mid-file resume may repeat a path. Within that file we
+      // check row positions and fragment offsets, so no cursor set is needed.
+      let lastFileKey =
+        cursor?.position === 0n ? patchPathKey(cursor.path) : undefined;
+      const resume =
+        options.cursor && this.patchContinuations.get(options.cursor);
+      let base = resume?.base;
+      let file: YasGitPatchFileRecord | undefined;
+      let position = cursor?.position ?? 0n;
+      let oldLines = new PatchLineSequence(resume?.oldLines);
+      let newLines = new PatchLineSequence(resume?.newLines);
+
+      let partial: PatchRowFragments | undefined;
       let content: Uint8Array = new Uint8Array();
-      for (const record of await page.records()) {
-        if (record.kind === "patch")
-          content = new Uint8Array(
-            await this.native.content(record, contentCredit(record)),
+      for (let pageNumber = 1; ; pageNumber++) {
+        throwIfAborted(options.signal, "patch");
+        const page = await this.native.query(request, {
+          cursor,
+          maxRecords: g.YAS_GIT_MAX_QUERY_RECORDS,
+          signal: options.signal,
+          initialReceiveCredit: textMode
+            ? queryCredit()
+            : patchCredit(pageNumber, request.maxBytes),
+        });
+        // Drain the current transfer even on abort to return receive credit.
+        const batch = await page.records();
+        if (!textMode) throwIfAborted(options.signal, "patch");
+        // MERGE_BASE against INDEX or WORKTREE resolves relative to HEAD.
+        // Rebuilding an evicted continuation can pick a different base even
+        // if the resumed file header and row numbers still match.
+        const pageBase =
+          batch[0]?.kind === "patch-base" ? batch[0].object : undefined;
+        if (pageNumber === 1 && !resume) base = pageBase;
+        else if (
+          pageBase?.algorithm !== base?.algorithm ||
+          (pageBase && base && !equalBytes(pageBase.bytes, base.bytes))
+        )
+          throw new model.GitStatusError(
+            "patch",
+            model.GIT_STATUS_CONFLICT,
+            "merge base changed during pagination",
           );
-        else if (record.kind === "patch-file")
+        const more = Boolean(page.flags & g.YAS_GIT_QUERY_PAGE_MORE);
+        const first = pageBase ? 1 : 0;
+        if (
+          !textMode &&
+          (pageNumber > 1 || resume || more || batch.length > first) &&
+          batch[first]?.kind !== "patch-file"
+        )
+          throw new YasProtocolError("Git PATCH omitted the file header");
+        const last = batch[batch.length - 1];
+        const start =
+          cursor?.kind === "patch-fragment" ||
+          (cursor?.kind === "patch" && cursor.position > 0n)
+            ? resumedPatchRowIndex(cursor.path, file, batch, resume?.file)
+            : 0;
+        for (let i = start; i < batch.length; i++) {
+          const record = batch[i]!;
+          if (partial && record.kind !== "patch-row-fragment")
+            throw new YasProtocolError("interrupted Git patch row fragment");
+          if (record.kind === "patch")
+            content = await this.native.content(record, contentCredit(record));
+          else if (record.kind === "patch-file") {
+            const key = patchPathKey(record.newPath ?? record.oldPath!);
+            if (lastFileKey && compareBytes(lastFileKey, key) >= 0)
+              throw new YasProtocolError(
+                "Git PATCH file order did not advance",
+              );
+            lastFileKey = key;
+            if (file) {
+              position = 0n;
+              oldLines = new PatchLineSequence();
+              newLines = new PatchLineSequence();
+            }
+            file = record;
+            records.push({
+              kind: "file",
+              st: diffStatus(record.status),
+              similarity: record.similarityPercent,
+              flags: record.flags,
+              oldPath: record.oldPath ? pathText(record.oldPath) : "",
+              newPath: record.newPath ? pathText(record.newPath) : "",
+            });
+          } else if (record.kind === "patch-row-fragment") {
+            if (textMode || !file || record !== last)
+              throw new YasProtocolError("misplaced Git patch row fragment");
+            if (!partial) {
+              const { oldLine, newLine } = record.row;
+              oldLines.append(oldLine);
+              newLines.append(newLine);
+              partial = new PatchRowFragments(oldLine, newLine);
+            }
+            partial.append(record);
+            if (!record.more) {
+              position++;
+              records.push(partial.finish());
+              partial = undefined;
+            }
+          } else if (record.kind === "patch-row") {
+            oldLines.append(record.oldLine);
+            newLines.append(record.newLine);
+            position++;
+            records.push({
+              kind: "row",
+              oldLine: record.oldLine,
+              newLine: record.newLine,
+              // The decoder already owns these byte arrays.
+              oldText: record.oldText,
+              newText: record.newText,
+              oldSpans: record.oldSpans.map(({ start, length }) => [
+                start,
+                length,
+              ]),
+              newSpans: record.newSpans.map(({ start, length }) => [
+                start,
+                length,
+              ]),
+            });
+          } else if (record.kind === "patch-gap") {
+            oldLines.append(record.oldLine, true);
+            newLines.append(record.newLine, true);
+            position++;
+            records.push({
+              kind: "gap",
+              oldLine: record.oldLine,
+              newLine: record.newLine,
+            });
+          } else if (record.kind === "patch-base" && pageNumber === 1)
+            records.push({ kind: "base", oid: nativeOid(record.object) });
+        }
+        const filePath = file?.newPath ?? file?.oldPath;
+        const { nextCursor } = page;
+        if (partial || nextCursor.kind === "patch-fragment") {
+          // A fragment cursor can legally have position zero. It still
+          // continues this file and must never escape as a user cursor.
+          if (
+            !partial ||
+            !more ||
+            last?.kind !== "patch-row-fragment" ||
+            nextCursor.kind !== "patch-fragment" ||
+            !samePatchPath(filePath, nextCursor.path) ||
+            nextCursor.position !== position ||
+            (cursor?.kind === "patch-fragment" &&
+              cursor.snapshot !== nextCursor.snapshot) ||
+            nextCursor.offset !== partial.offset
+          )
+            throw new YasProtocolError(
+              "inconsistent Git patch fragment cursor",
+            );
+          cursor = nextCursor;
+          continue;
+        }
+        if (more) {
+          // A zero position finishes the last file. Any other position
+          // counts exactly the rows and gaps consumed in that file.
+          if (
+            nextCursor.kind !== "patch" ||
+            !samePatchPath(filePath, nextCursor.path) ||
+            (nextCursor.position !== 0n && nextCursor.position !== position)
+          )
+            throw new YasProtocolError("inconsistent Git patch cursor");
+          if (maxPages === undefined || pageNumber < maxPages) {
+            cursor = nextCursor;
+            continue;
+          }
+          this.patchContinuations.set(
+            nextCursor,
+            nextCursor.position === 0n
+              ? { base }
+              : { base, file, oldLines, newLines },
+          );
+          // Keep the legacy display record. Only the wire cursor is lossless.
           records.push({
-            kind: "file",
-            st: diffStatus(record.status),
-            similarity: record.similarityPercent,
-            flags: record.flags,
-            oldPath: record.oldPath ? pathText(record.oldPath) : "",
-            newPath: record.newPath ? pathText(record.newPath) : "",
+            kind: "cursor",
+            after: pathText(nextCursor.path),
+            pos: nextCursor.position,
           });
-        else if (record.kind === "patch-row")
-          records.push({
-            kind: "row",
-            oldLine: record.oldLine,
-            newLine: record.newLine,
-            oldText: new Uint8Array(record.oldText),
-            newText: new Uint8Array(record.newText),
-            oldSpans: record.oldSpans.map(({ start, length }) => [
-              start,
-              length,
-            ]),
-            newSpans: record.newSpans.map(({ start, length }) => [
-              start,
-              length,
-            ]),
-          });
-        else if (record.kind === "patch-gap")
-          records.push({
-            kind: "gap",
-            oldLine: record.oldLine,
-            newLine: record.newLine,
-          });
-        else if (record.kind === "patch-base")
-          records.push({ kind: "base", oid: nativeOid(record.object) });
+        }
+        return {
+          flags:
+            (textMode ? 0 : model.GIT_PATCH_STRUCTURED) |
+            (more ? model.GIT_PATCH_TRUNCATED : 0),
+          records,
+          text: content,
+          ...(more && nextCursor.kind === "patch" ? { nextCursor } : {}),
+        };
       }
-      appendPatchCursor(records, page.flags, page.nextCursor);
-      return {
-        flags:
-          (textMode ? 0 : model.GIT_PATCH_STRUCTURED) |
-          (page.flags & g.YAS_GIT_QUERY_PAGE_MORE
-            ? model.GIT_PATCH_TRUNCATED
-            : 0),
-        records,
-        text: content,
-      };
     });
   }
 
@@ -541,7 +792,7 @@ class NativeGitRepository implements YasNativeGitRepoHandle {
     return this.request("resolve", options.signal, async () => {
       const page = await this.native.query(
         { kind: "resolve", spec: encoder.encode(spec) },
-        { initialReceiveCredit: queryCredit() },
+        { initialReceiveCredit: queryCredit(), signal: options.signal },
       );
       const tips: model.GitOid[] = [];
       const hides: model.GitOid[] = [];
@@ -567,6 +818,7 @@ class NativeGitRepository implements YasNativeGitRepoHandle {
             ? { kind: "position", position: BigInt(options.afterPos) }
             : undefined,
           initialReceiveCredit: queryCredit(),
+          signal: options.signal,
         },
       );
       const output: model.GitWorktreeRecord[] = [];
@@ -684,10 +936,13 @@ class NativeGitRepository implements YasNativeGitRepoHandle {
 }
 
 class NativeGitLogSubscription implements YasNativeGitLogSubscription {
+  private readonly startup = new AbortController();
+  private readonly path?: YasFsPath;
   private native: YasGitWatchedQuery | null = null;
   private closed = false;
   private updateRevision = 0n;
   private delivery = Promise.resolve();
+  private fallback?: AbortController;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryDelayMs = 100;
 
@@ -696,7 +951,9 @@ class NativeGitLogSubscription implements YasNativeGitLogSubscription {
     private readonly spec: string,
     private readonly options: model.GitLogWatchOptions,
     private readonly onUpdate: (page: YasNativeGitLogPage) => void,
-  ) {}
+  ) {
+    if (options.path) this.path = wirePath(options.path);
+  }
 
   start(): void {
     void this.repository.native
@@ -706,14 +963,25 @@ class NativeGitLogSubscription implements YasNativeGitLogSubscription {
           spec: encoder.encode(this.spec),
           tips: [],
           hides: [],
+          path: this.path,
           flags: this.options.flags ?? 0,
         },
         (update) => {
-          this.delivery = this.delivery.then(() => this.deliver(update));
+          // A newer replacement supersedes any pending one-shot read.
+          this.fallback?.abort();
+          this.fallback =
+            update.status === g.YAS_STATUS_RESOURCE_EXHAUSTED
+              ? new AbortController()
+              : undefined;
+          const signal = this.fallback?.signal;
+          this.delivery = this.delivery.then(() =>
+            this.deliver(update, signal),
+          );
         },
         {
-          initialCredit: queryCredit(this.options.limit ?? 0),
+          // WATCH_QUERY needs the default State window regardless of record count.
           maxRecords: this.options.limit ?? 0,
+          signal: this.startup.signal,
           refsSettleMs: this.options.refsLatencyMs,
           statusSettleMs: this.options.statusLatencyMs,
         },
@@ -753,18 +1021,16 @@ class NativeGitLogSubscription implements YasNativeGitLogSubscription {
   }
 
   close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
-    this.retryTimer = null;
-    this.repository.forgetLog(this);
-    void this.native?.close().catch(() => undefined);
-    this.native = null;
+    const native = this.native;
+    this.closeLocal();
+    void native?.close().catch(() => undefined);
   }
 
   closeLocal(): void {
     if (this.closed) return;
     this.closed = true;
+    this.startup.abort();
+    this.fallback?.abort();
     if (this.retryTimer !== null) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.repository.forgetLog(this);
@@ -773,8 +1039,30 @@ class NativeGitLogSubscription implements YasNativeGitLogSubscription {
 
   private async deliver(
     update: import("./git.js").YasGitWatchedQueryUpdate,
+    signal?: AbortSignal,
   ): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || signal?.aborted) return;
+    if (signal) {
+      // State requires inline delivery. QUERY can use a MESSAGE Transfer.
+      const page = await this.repository
+        .log(this.options, { signal }, this.spec)
+        .catch(
+          (error): YasNativeGitCommitsPage => ({
+            status:
+              error instanceof model.GitStatusError
+                ? error.status
+                : model.GIT_STATUS_OTHER,
+            flags: 0,
+            frontier: [],
+            records: [],
+          }),
+        );
+      if (this.closed || signal.aborted) return;
+      invokeLifecycleCallback(() =>
+        this.onUpdate({ ...page, updateRevision: ++this.updateRevision }),
+      );
+      return;
+    }
     if (!update.page) {
       invokeLifecycleCallback(() =>
         this.onUpdate({
@@ -796,7 +1084,7 @@ class NativeGitLogSubscription implements YasNativeGitLogSubscription {
         status: model.GIT_STATUS_OK,
         flags:
           page.flags & g.YAS_GIT_QUERY_PAGE_MORE ? model.GIT_COMMITS_MORE : 0,
-        frontier: logFrontier(page.nextCursor),
+        ...logContinuation(page.nextCursor, this.spec),
         records,
       }),
     );
@@ -806,6 +1094,7 @@ class NativeGitLogSubscription implements YasNativeGitLogSubscription {
 export function isTransientGitWatchStartError(error: unknown): boolean {
   return (
     error instanceof YasResultError &&
+    !(error instanceof YasRequestTooLargeError) &&
     (error.status === g.YAS_STATUS_RESOURCE_EXHAUSTED ||
       error.status === g.YAS_STATUS_UNAVAILABLE ||
       error.status === g.YAS_STATUS_CANCELLED)
@@ -1089,23 +1378,187 @@ function worktreeFlags(flags: number): number {
   );
 }
 
-function logFrontier(cursor: YasGitQueryCursor): model.GitOid[] {
-  return cursor.kind === "log-frontier" ? cursor.objects.map(nativeOid) : [];
+function logContinuation(
+  cursor: YasGitQueryCursor,
+  spec?: string,
+  seeds?: LogSeeds,
+) {
+  // Tokens bind to the original LOG body, even for a single watched ref.
+  if (cursor.kind === "log-token")
+    return { frontier: [], nextCursor: { ...cursor, watchSpec: spec, seeds } };
+  if (cursor.kind !== "log-frontier") return { frontier: [] };
+  // The frontier replaces the tips. Only ranges and caret forms can
+  // also hide commits, so plain refs never need resolving again.
+  const nextCursor =
+    spec?.includes("..") || spec?.includes("^")
+      ? { ...cursor, watchSpec: spec }
+      : cursor;
+  return { frontier: cursor.objects.map(nativeOid), nextCursor };
 }
 
-function appendPatchCursor(
-  output: model.GitPatchRecord[],
-  flags: number,
-  cursor: YasGitQueryCursor,
-): void {
-  if (!(flags & g.YAS_GIT_QUERY_PAGE_MORE)) return;
-  if (cursor.kind !== "patch")
-    throw new YasProtocolError("Git PATCH returned the wrong cursor");
-  output.push({
-    kind: "cursor",
-    after: pathText(cursor.path),
-    pos: cursor.position,
-  });
+// Match the engine's raw byte sort. Compare with separators because
+// "a.txt" sorts before "a/child" even though "a" sorts before "a.txt".
+function patchPathKey({ components }: YasFsPath): Uint8Array {
+  const key = new Uint8Array(
+    components.reduce((length, part) => length + part.length + 1, 0),
+  );
+  let offset = 0;
+  for (const part of components) {
+    key[offset++] = 0x2f;
+    key.set(part, offset);
+    offset += part.length;
+  }
+  return key;
+}
+
+function samePatchPath(
+  left: YasFsPath | undefined,
+  right: YasFsPath | undefined,
+): boolean {
+  if (!left || !right) return left === right;
+  return (
+    left.components.length === right.components.length &&
+    left.components.every((part, i) => equalBytes(part, right.components[i]!))
+  );
+}
+
+/** Check the repeated header before appending rows to a partial file. */
+function resumedPatchRowIndex(
+  path: YasFsPath,
+  file: YasGitPatchFileRecord | undefined,
+  batch: readonly YasGitQueryRecord[],
+  previousFile?: YasGitPatchFileRecord,
+): number {
+  const index = batch[0]?.kind === "patch-base" ? 1 : 0;
+  const header = batch[index];
+  if (
+    header?.kind !== "patch-file" ||
+    !samePatchPath(path, header.newPath ?? header.oldPath)
+  )
+    throw new YasProtocolError("Git PATCH resumed a different file");
+  const next = batch[index + 1];
+  if (
+    next?.kind !== "patch-row" &&
+    next?.kind !== "patch-row-fragment" &&
+    next?.kind !== "patch-gap"
+  )
+    throw new YasProtocolError("Git PATCH omitted the resumed row");
+  // A regular row cursor has no snapshot. After cache eviction a changed
+  // index can yield a new comparison at the same path.
+  const previous = file ?? previousFile;
+  if (
+    previous &&
+    (previous.status !== header.status ||
+      previous.flags !== header.flags ||
+      previous.similarityPercent !== header.similarityPercent ||
+      !samePatchPath(previous.oldPath, header.oldPath))
+  )
+    throw new model.GitStatusError(
+      "patch",
+      model.GIT_STATUS_CONFLICT,
+      "file header changed during pagination",
+    );
+  // A page returned by a new patch() call needs its own header.
+  return file ? index + 1 : 0;
+}
+
+// A worktree edit can shift a row cursor in either direction. On each
+// side, only a gap can skip lines. Insertions and deletions leave the
+// opposite side absent (line zero), sometimes for entire pages.
+class PatchLineSequence {
+  private last: number;
+  private afterGap: boolean;
+
+  // A caller can retry the same cursor. Never advance its saved position.
+  constructor(previous?: PatchLineSequence) {
+    this.last = previous?.last ?? 0;
+    this.afterGap = previous?.afterGap ?? false;
+  }
+
+  append(line: number, gap = false): void {
+    if (line) {
+      if (
+        line <= this.last ||
+        (this.last && !gap && !this.afterGap && line !== this.last + 1)
+      )
+        throw new model.GitStatusError(
+          "patch",
+          model.GIT_STATUS_CONFLICT,
+          "lines overlap or skip within a patch hunk",
+        );
+      this.last = line;
+    }
+    if (line || gap) this.afterGap = gap;
+  }
+}
+
+/** Hold only the individual chunks until the final byte count is known. */
+class PatchSide {
+  private readonly chunks: Uint8Array[] = [];
+  readonly spans: Array<[number, number]> = [];
+  length = 0;
+
+  append(text: Uint8Array, spans: readonly YasGitPatchSpan[]): void {
+    if (!text.length) return;
+    this.chunks.push(text);
+    for (const { start, length } of spans) {
+      const previous = this.spans[this.spans.length - 1];
+      // A span crossing the page boundary is clipped on both pages.
+      if (start === 0 && previous && previous[0] + previous[1] === this.length)
+        previous[1] += length;
+      else this.spans.push([this.length + start, length]);
+    }
+    this.length += text.length;
+  }
+
+  finish(): Uint8Array {
+    if (this.chunks.length === 1) return this.chunks[0]!;
+    const text = new Uint8Array(this.length);
+    let offset = 0;
+    for (const chunk of this.chunks) {
+      text.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return text;
+  }
+}
+
+class PatchRowFragments {
+  private readonly old = new PatchSide();
+  private readonly next = new PatchSide();
+
+  constructor(
+    private readonly oldLine: number,
+    private readonly newLine: number,
+  ) {}
+
+  get offset(): bigint {
+    return BigInt(this.old.length + this.next.length);
+  }
+
+  append({ offset, row }: YasGitPatchRowFragmentRecord): void {
+    if (
+      offset !== this.offset ||
+      row.oldLine !== this.oldLine ||
+      row.newLine !== this.newLine ||
+      (this.next.length > 0 && row.oldText.length > 0)
+    )
+      throw new YasProtocolError("discontinuous Git patch row fragment");
+    this.old.append(row.oldText, row.oldSpans);
+    this.next.append(row.newText, row.newSpans);
+  }
+
+  finish(): model.GitPatchRecord {
+    return {
+      kind: "row",
+      oldLine: this.oldLine,
+      newLine: this.newLine,
+      oldText: this.old.finish(),
+      newText: this.next.finish(),
+      oldSpans: this.old.spans,
+      newSpans: this.next.spans,
+    };
+  }
 }
 
 function appendPositionCursor(
@@ -1143,6 +1596,7 @@ function coreStatusToGit(status: number): number {
   if (status === g.YAS_STATUS_RESOURCE_EXHAUSTED)
     return model.GIT_STATUS_BUDGET;
   if (status === g.YAS_STATUS_CONFLICT) return model.GIT_STATUS_CONFLICT;
+  if (status === g.YAS_STATUS_STALE) return model.GIT_STATUS_STALE;
   return model.GIT_STATUS_OTHER;
 }
 
@@ -1152,14 +1606,11 @@ function withAbort<T>(
   op: string,
 ): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted)
-    return Promise.reject(
-      new model.GitStatusError(op, model.GIT_STATUS_CANCELLED),
-    );
   return new Promise<T>((resolve, reject) => {
     const abort = () =>
       reject(new model.GitStatusError(op, model.GIT_STATUS_CANCELLED));
-    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
     promise.then(
       (value) => {
         signal.removeEventListener("abort", abort);

@@ -33,6 +33,7 @@ import type {
   YasNativeFsNode,
   FsGrepOptions,
   FsGrepResult,
+  YasNativeGitCommitsPage,
   YasNativeGitRepoHandle,
   GitStateMirror,
   GitOid,
@@ -43,13 +44,17 @@ import {
   FS_ENTRY_DIR,
   FS_ENTRY_SYMLINK,
   FS_ENTRY_LINK_DIR,
+  equalBytes,
   GitStatusError,
+  YasProtocolError,
   gitStatusText,
   gitOidHex,
   GIT_LOG_TOPO,
   GIT_COMMITS_MORE,
   GIT_STATUS_NOT_FOUND,
   GIT_STATUS_OK,
+  GIT_STATUS_STALE,
+  YAS_GIT_MAX_QUERY_ENDPOINTS,
   GIT_CLOSED_CLIENT_REQUEST,
   GIT_CLOSED_CONNECTION_LOST,
   GIT_CLOSED_PERMISSION_LOST,
@@ -240,7 +245,9 @@ export interface IdeSession {
   commits: Accessor<IdeCommitRow[]>;
   /** More history is available past the loaded pages. */
   hasMoreLog: Accessor<boolean>;
-  /** Fetch and append the next page of older commits (frontier pagination). */
+  /** Failed continuation, retried explicitly from the end of the list. */
+  logPageError: Accessor<string | null>;
+  /** Fetch and append the next page of older commits. */
   loadMoreLog(): void;
   /** The revision spec the log walks — whitespace-separated expressions,
    *  merged like `git rev-list` args (`base..a b ^c`); empty = HEAD
@@ -525,7 +532,9 @@ function buildSession(
     return () => {
       localDisposed = true;
       if (retryTimer) clearTimeout(retryTimer);
-      rootFs()?.stop();
+      // These effects publish their own handles. Tracking a handle in
+      // cleanup reopens it again as soon as its replacement lands.
+      untrack(rootFs)?.stop();
       stopChildren();
       setRootFs(null);
     };
@@ -730,6 +739,7 @@ function buildSession(
     null,
   );
   const [gitVersion, setGitVersion] = createSignal(0);
+  let lastGitdir: string | undefined;
   // Why there is no repo, when that is a failure rather than "still opening".
   // Without it every git panel has to guess, and the commit log's guess was
   // "loading" — forever, for a page no one is coming to send.
@@ -749,25 +759,32 @@ function buildSession(
       gitReady: gitReady(),
     }),
   );
-  // Commit log with frontier pagination: a live head page (watchLog, updates
-  // as refs move) plus statically fetched older pages appended on demand.
+  // A live head page (watchLog, updates as refs move) plus statically
+  // fetched older pages appended on demand. A large frontier can be
+  // represented by an opaque server cursor instead of explicit tips.
   const LOG_PAGE = 1000;
   const [headRows, setHeadRows] = createSignal<IdeCommitRow[]>([]);
   const [tailRows, setTailRows] = createSignal<IdeCommitRow[]>([]);
-  const [logFrontier, setLogFrontier] = createSignal<GitOid[]>([]);
+  type LogCursor = Pick<YasNativeGitCommitsPage, "frontier" | "nextCursor">;
+  let firstCursor: LogCursor | undefined;
+  let logCursor: LogCursor | undefined;
+  const [watchRetry, setWatchRetry] = createSignal(0);
   const [hasMoreLog, setHasMoreLog] = createSignal(false);
+  const [logPageError, setLogPageError] = createSignal<string | null>(null);
   // The revision spec the log walks (empty = HEAD), its resolved hides
   // (pagination must re-issue the SAME hides with the frontier tips,
   // docs/design/git.md `GIT_LOG`), and the last resolution failure.
   const [logSpec, setLogSpec] = createSignal("");
-  const [logHides, setLogHides] = createSignal<GitOid[]>([]);
+  let logHides: GitOid[] | undefined;
+  let pendingHides:
+    | { controller: AbortController; done: Promise<void> }
+    | undefined;
   const [logSpecError, setLogSpecError] = createSignal<string | null>(null);
   // A page for the current spec has arrived — before that the log is
   // loading, which is not the same as a genuinely empty log.
   const [logLoaded, setLogLoaded] = createSignal(false);
   let watchedSpec: string | null = null;
-  let headTop: string | null = null;
-  let loadingMore = false;
+  let loadingMore: AbortController | undefined;
   // Held by the Log panel while it is mounted (see the watch effect below).
   const { wanted: logWanted, acquire: ensureLog } = createLease();
 
@@ -839,30 +856,158 @@ function buildSession(
     return out;
   });
 
+  function stopPagination() {
+    pendingHides?.controller.abort();
+    pendingHides = undefined;
+    loadingMore?.abort();
+    loadingMore = undefined;
+    logCursor = undefined;
+    logHides = undefined;
+    setLogPageError(null);
+    setHasMoreLog(false);
+  }
+
+  function clearLogRows() {
+    setHeadRows([]);
+    setTailRows([]);
+    setLogLoaded(false);
+    setLogSpecError(null);
+  }
+
+  function continuation({
+    flags,
+    frontier,
+    nextCursor,
+  }: YasNativeGitCommitsPage): LogCursor {
+    return flags & GIT_COMMITS_MORE
+      ? { frontier, nextCursor }
+      : { frontier: [] };
+  }
+
+  function advancePagination(cursor: LogCursor) {
+    logCursor = cursor;
+    setHasMoreLog(
+      cursor.nextCursor?.kind === "log-token" || cursor.frontier.length > 0,
+    );
+  }
+
+  function restartPagination(cursor: LogCursor) {
+    stopPagination();
+    setTailRows([]);
+    advancePagination(cursor);
+  }
+
+  const sameOids = (a: GitOid[], b: GitOid[]) =>
+    a.length === b.length && a.every((oid, i) => equalBytes(oid, b[i]));
+
+  const sameCursor = (a: LogCursor, b: LogCursor) => {
+    if (a.nextCursor?.kind === "log-token")
+      return (
+        b.nextCursor?.kind === "log-token" &&
+        a.nextCursor.token === b.nextCursor.token
+      );
+    return (
+      b.nextCursor?.kind !== "log-token" && sameOids(a.frontier, b.frontier)
+    );
+  };
+
+  function resolveLogHides(
+    h: YasNativeGitRepoHandle,
+    spec: string,
+    start: LogCursor,
+  ) {
+    pendingHides?.controller.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const done = h.resolve(spec, { signal }).then(
+      ({ hides }) => {
+        if (signal.aborted) return;
+        pendingHides = undefined;
+        if (logHides && !sameOids(logHides, hides)) restartPagination(start);
+        logHides = hides;
+      },
+      (error: unknown) => {
+        if (signal.aborted) return;
+        // The old tail is unverified. Let the next load retry from page one.
+        pendingHides = undefined;
+        restartPagination(start);
+        setLogPageError(error instanceof Error ? error.message : String(error));
+      },
+    );
+    pendingHides = { controller, done };
+  }
+
   async function loadMoreLog(): Promise<void> {
     const h = gitHandle();
-    if (!h || loadingMore || !hasMoreLog()) return;
-    const tips = logFrontier();
-    if (tips.length === 0) {
-      setHasMoreLog(false);
+    const spec = watchedSpec;
+    const cursor = logCursor;
+    if (!h || !spec || !cursor || !firstCursor || loadingMore || !hasMoreLog())
       return;
-    }
-    loadingMore = true;
+    loadingMore = new AbortController();
+    const { signal } = loadingMore;
     try {
-      const page = await h.log({
-        flags: GIT_LOG_TOPO,
-        limit: LOG_PAGE,
-        tips,
-        hides: logHides(),
-      });
+      // Only explicit frontiers need separately resolved exclusions. A
+      // token carries the original query and may return another frontier.
+      if (
+        cursor.nextCursor?.kind !== "log-token" &&
+        !logHides &&
+        !pendingHides &&
+        (spec.includes("..") || spec.includes("^"))
+      )
+        resolveLogHides(h, spec, firstCursor);
+      while (pendingHides && !signal.aborted) await pendingHides.done;
+      if (signal.aborted) return;
+      const request = { flags: GIT_LOG_TOPO, limit: LOG_PAGE };
+      const hides = logHides ?? [];
+      // Multiple ^ref or merge^! terms can exclude hundreds of commits.
+      // Replay the spec and frontier if the resolved exclusions cannot
+      // fit in a LOG endpoint list.
+      const wire = cursor.nextCursor;
+      const page =
+        wire?.kind === "log-token" ||
+        (wire?.watchSpec && hides.length > YAS_GIT_MAX_QUERY_ENDPOINTS)
+          ? await h.log(request, { cursor: wire, signal })
+          : await h.log(
+              { ...request, tips: cursor.frontier, hides },
+              { signal },
+            );
+      // A watch refresh may have started while this page was in flight.
+      while (pendingHides && !signal.aborted) await pendingHides.done;
+      if (signal.aborted) return;
       setTailRows((prev) => [...prev, ...buildCommitRows(page.records, h)]);
-      setLogFrontier(page.frontier);
-      setHasMoreLog(page.frontier.length > 0);
-    } catch {
-      setHasMoreLog(false);
+      setLogPageError(null);
+      advancePagination(continuation(page));
+    } catch (error) {
+      if (signal.aborted) return;
+      // Reopen the watch to obtain a fresh first cursor. Keep the existing
+      // rows visible until the replacement arrives.
+      if (
+        cursor.nextCursor?.kind === "log-token" &&
+        error instanceof GitStatusError &&
+        error.status === GIT_STATUS_STALE
+      ) {
+        setHasMoreLog(false);
+        setWatchRetry((n) => n + 1);
+      } else {
+        // A failed read says nothing about the end of the walk. Keep
+        // the cursor so the reader can retry from the same boundary.
+        setLogPageError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      loadingMore = false;
+      if (!signal.aborted) loadingMore = undefined;
     }
+  }
+
+  // A follow-terminal session can reopen in another checkout or outside
+  // Git altogether. Only reuse pages and errors for the same checkout.
+  function setCheckout(repo: YasNativeGitRepoHandle | null) {
+    const workdir = repo?.workdir ?? null;
+    if (lastGitdir === repo?.gitdir && gitWorkdir() === workdir) return;
+    lastGitdir = repo?.gitdir;
+    setGitWorkdir(workdir);
+    clearLogRows();
+    setWorktrees([]);
+    setWorktreesError(null);
   }
 
   // Repo open — gated on git readiness, re-opened on reset. The log
@@ -884,7 +1029,9 @@ function buildSession(
         untracked: true,
         tracking: true,
         fromSessionId: fromSessionId(),
-        onState: () => setGitVersion((v) => v + 1),
+        onState: () => {
+          if (!disposed && !localDisposed) setGitVersion((v) => v + 1);
+        },
         // Reflect a close/connection-loss in the reactive graph too. A
         // server-side close (the watch hit a resource limit, the repo went
         // away) is terminal for this handle: drop it and say why, or every
@@ -896,8 +1043,11 @@ function buildSession(
         // not one that was never there, so the sections stay open to say so
         // instead of folding away over the commits still on screen.
         onClosed: (reason: number) => {
+          // A superseded OPEN can finish after the next checkout is
+          // live. Closing that old handle calls this callback too.
+          if (disposed || localDisposed) return;
           setGitVersion((v) => v + 1);
-          if (reason === GIT_CLOSED_CONNECTION_LOST || disposed) return;
+          if (reason === GIT_CLOSED_CONNECTION_LOST) return;
           setGitHandle(null);
           setGitError(
             tp("ide.repositoryWatchClosed", { reason: gitClosedText(reason) }),
@@ -910,11 +1060,10 @@ function buildSession(
           return;
         }
         gitRetries = 0;
+        setCheckout(h);
         setGitError(null);
         setHadRepo(true);
         setGitHandle(h);
-        // Reveal the repo root so a tile-anchored fs tree can re-root at it.
-        setGitWorkdir(h.workdir);
         setGitSettled(true);
       })
       .catch((e: unknown) => {
@@ -939,6 +1088,7 @@ function buildSession(
           // This root has no repo, whatever an earlier generation opened here
           // (a follow-terminal dock re-resolves its root at every open, so the
           // cwd may have moved out of the worktree). The sections may fold.
+          setCheckout(null);
           setHadRepo(false);
           setGitSettled(true);
         }
@@ -946,16 +1096,15 @@ function buildSession(
     return () => {
       localDisposed = true;
       if (retryTimer) clearTimeout(retryTimer);
-      gitHandle()?.close();
+      untrack(gitHandle)?.close();
       setGitHandle(null);
     };
   });
 
   // Log watch — its own effect so changing the spec re-subscribes without
   // reopening the repo. The subscription streams the head page and re-walks
-  // whenever the resolved endpoints move. Cached rows are cleared only on
-  // a SPEC change (a different range is a different log) — a handle
-  // recycle (re-establish) keeps showing them until the fresh page lands,
+  // whenever the resolved endpoints move. With the same checkout and
+  // spec, a reconnect keeps showing cached rows until the fresh page lands,
   // so the panel never flashes "No commits." over a populated log.
   createTrackedEffect(() => {
     // A log watch re-walks whenever the resolved endpoints move, so a folded
@@ -963,31 +1112,15 @@ function buildSession(
     // gap; re-leasing opens a fresh watch, which is also how the panel
     // recovers a page it may have missed while closed.
     if (!logWanted()) return;
+    watchRetry();
     const h = gitHandle();
     const spec =
       logSpec().trim() || ["HEAD", opRefTips()].filter(Boolean).join(" ");
     if (spec !== watchedSpec) {
       watchedSpec = spec;
-      setHeadRows([]);
-      setTailRows([]);
-      setLogFrontier([]);
-      setHasMoreLog(false);
-      setLogLoaded(false);
-      setLogSpecError(null);
-      setLogHides([]);
+      clearLogRows();
     }
     if (!h) return; // keep cached rows while the repo re-attaches
-    // A fresh subscription restarts pagination once its first page lands
-    // (the old frontier belonged to the previous walk).
-    headTop = null;
-    // Pagination needs the spec's hides alongside the frontier tips; a
-    // plain HEAD log hides nothing.
-    if (spec !== "HEAD") {
-      h.resolve(spec).then(
-        (r) => setLogHides(r.hides),
-        () => {},
-      );
-    }
     const sub = h.watchLog(
       spec,
       // Topological order (not first-parent) so merges keep all parents —
@@ -996,6 +1129,8 @@ function buildSession(
       (page) => {
         setLogLoaded(true);
         if (page.status !== GIT_STATUS_OK) {
+          stopPagination();
+          firstCursor = undefined;
           setLogSpecError(
             page.status === GIT_STATUS_NOT_FOUND
               ? tp("log.cannotResolve", { spec })
@@ -1006,19 +1141,32 @@ function buildSession(
           return;
         }
         setLogSpecError(null);
-        const rows = buildCommitRows(page.records, h);
-        setHeadRows((prev) => reuseCommitRows(prev, rows));
-        const top = rows[0]?.oid ?? null;
-        if (top !== headTop) {
-          // The head moved — restart pagination from the fresh frontier.
-          headTop = top;
-          setTailRows([]);
-          setLogFrontier(page.frontier);
-          setHasMoreLog((page.flags & GIT_COMMITS_MORE) !== 0);
+        const previous = untrack(headRows);
+        const rows = reuseCommitRows(
+          previous,
+          buildCommitRows(page.records, h),
+        );
+        setHeadRows(rows);
+        const cursor = continuation(page);
+        if (
+          rows === previous &&
+          firstCursor &&
+          sameCursor(firstCursor, cursor)
+        ) {
+          // In base..topic, base can move within the tail without changing
+          // the watched page. Recheck only if pagination has used exclusions.
+          if (logHides || pendingHides) resolveLogHides(h, spec, firstCursor);
+          return;
         }
+        firstCursor = cursor;
+        restartPagination(cursor);
       },
     );
-    return () => sub.close();
+    return () => {
+      stopPagination();
+      firstCursor = undefined;
+      sub.close();
+    };
   });
 
   // `equals: false` — the mirror is mutated in place, so each push returns the
@@ -1080,23 +1228,41 @@ function buildSession(
     if (!handle) return;
     worktreeGen(); // refetch when the set changes
     const abort = new AbortController();
-    handle
-      .worktrees({ signal: abort.signal })
-      .then((records) => {
+    // Keep the last complete generation visible while fetching the next.
+    const load = async () => {
+      const rows: WorktreeRow[] = [];
+      let afterPos = 0;
+      for (;;) {
+        const records = await handle.worktrees({
+          signal: abort.signal,
+          afterPos,
+        });
         if (disposed || abort.signal.aborted) return;
-        setWorktrees(worktreeRows(records));
-        setWorktreesError(null);
-      })
-      .catch((e: unknown) => {
-        if (disposed || abort.signal.aborted) return;
-        // A cancelled request is this effect being superseded, not a
-        // failure: reporting it would flash an error on every worktree
-        // change. Anything else is worth saying — a server too old for the
-        // request answers, and the panel should say so rather than sit on
-        // an empty list that looks like "no worktrees".
-        if (e instanceof GitStatusError && e.cancelled) return;
-        setWorktreesError(e instanceof Error ? e.message : String(e));
-      });
+        rows.push(...worktreeRows(records));
+        const cursor = records.at(-1);
+        if (cursor?.kind !== "cursor") break;
+        const next = Number(cursor.pos);
+        if (
+          records.length === 1 ||
+          !Number.isSafeInteger(next) ||
+          next <= afterPos
+        )
+          throw new YasProtocolError("invalid Git WORKTREES cursor");
+        afterPos = next;
+      }
+      setWorktrees(rows);
+      setWorktreesError(null);
+    };
+    load().catch((e: unknown) => {
+      if (disposed || abort.signal.aborted) return;
+      // A cancelled request is this effect being superseded, not a
+      // failure: reporting it would flash an error on every worktree
+      // change. Anything else is worth saying — a server too old for the
+      // request answers, and the panel should say so rather than sit on
+      // an empty list that looks like "no worktrees".
+      if (e instanceof GitStatusError && e.cancelled) return;
+      setWorktreesError(e instanceof Error ? e.message : String(e));
+    });
     return () => abort.abort();
   });
 
@@ -1156,7 +1322,7 @@ function buildSession(
     return () => {
       localDisposed = true;
       unsub?.();
-      lspHandle()?.close();
+      untrack(lspHandle)?.close();
       setLspHandle(null);
     };
   });
@@ -1196,6 +1362,7 @@ function buildSession(
     ensureWorktrees,
     commits,
     hasMoreLog,
+    logPageError,
     loadMoreLog,
     logSpec,
     setLogSpec,

@@ -316,6 +316,10 @@ export class YasNativeWorkspaceLsp {
     this.handles.add(handle);
     try {
       await handle.start();
+      if (!this.handles.has(handle))
+        throw new YasProtocolError(
+          "native Workspace LSP changed while OPEN was pending",
+        );
       return handle;
     } catch (error) {
       this.handles.delete(handle);
@@ -416,7 +420,8 @@ class NativeLspHandle implements YasNativeLspHandle {
           : event.reason,
       );
     });
-    if (!this.options.watch && !this.options.diagnostics) return;
+    if (this.closed || (!this.options.watch && !this.options.diagnostics))
+      return;
     this.removeCatalog = this.native.catalog.subscribe((snapshot) =>
       this.applySnapshot(snapshot),
     );

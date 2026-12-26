@@ -247,8 +247,9 @@ const MAX_GIT_QUERY_STATE_DETAIL_BYTES: usize = 4096;
 const NATIVE_CATALOGUE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const NATIVE_SURFACE_SCALE_120: u16 = 120;
 const PROCESS_STREAM_QUEUE: usize = 64;
-/// A session's stdin windows leave 1/4 of its receive budget to other frames.
-const PROCESS_STDIN_RESERVE_DIVISOR: u64 = 4;
+/// Leave a quarter of the receive budget for requests and control frames
+/// when granting Process stdin and FS upload windows.
+const INBOUND_WINDOW_RESERVE_DIVISOR: u64 = 4;
 /// The smallest stdin window a process gets while the budget allows.
 const PROCESS_STDIN_MIN_WINDOW: u64 = 4 * 1024;
 // Process admissions scale with the server's configured ProcessMaxima; these
@@ -2400,7 +2401,14 @@ async fn serve_registered<S>(
     {
         match services.app_state.clone() {
             Some(state) => {
-                let catalogue = terminal_catalogue_snapshot(&state).await;
+                let catalogue = if negotiated.selected.contains(&family::TERMINAL) {
+                    terminal_catalogue_snapshot(&state, TerminalCwds::Initial).await
+                } else {
+                    TerminalCatalogue {
+                        revision: 1,
+                        records: HashMap::new(),
+                    }
+                };
                 let surface_catalogue = surface_catalogue_snapshot(&state).await;
                 Some(NativeRuntime {
                     state,
@@ -2589,8 +2597,16 @@ async fn serve_registered<S>(
                     Err(_) => terminal_exit_updates = None,
                 },
                 _ = catalogue_tick.tick(), if poll_terminal_catalogue || poll_client_catalogue || poll_desktop_catalogue || poll_media_catalogue => {
-                    if poll_terminal_catalogue && session.refresh_terminal_catalogue().await {
-                        session.publish_terminal_catalogue();
+                    // A terminal without OSC 7 needs a blocking cwd lookup.
+                    // Keep one poll in flight without making input and pings
+                    // wait for a worker busy with Git or filesystem I/O.
+                    if poll_terminal_catalogue && session.terminal_poll.is_none()
+                        && let Some(runtime) = &session.native
+                    {
+                        let state = runtime.state.clone();
+                        session.terminal_poll = Some(tokio::spawn(async move {
+                            terminal_catalogue_snapshot(&state, TerminalCwds::Poll).await
+                        }));
                     }
                     if poll_client_catalogue {
                         session.refresh_client_catalogue().await;
@@ -2602,6 +2618,14 @@ async fn serve_registered<S>(
                     #[cfg(target_os = "linux")]
                     if poll_media_catalogue {
                         let _ = session.refresh_media_backend().await;
+                    }
+                },
+                snapshot = async {
+                    session.terminal_poll.as_mut().expect("guarded Terminal poll").await
+                }, if session.terminal_poll.is_some() => {
+                    session.terminal_poll = None;
+                    if let Ok(snapshot) = snapshot && session.apply_terminal_catalogue(snapshot).await {
+                        session.publish_terminal_catalogue();
                     }
                 },
                 notice = async {
@@ -2798,6 +2822,7 @@ struct Session {
     surface_events: mpsc::Sender<super::yas_surface_backend::Event>,
     transport_rtt_us: Arc<AtomicU64>,
     surface_send: Option<tokio::task::JoinHandle<Result<(), ()>>>,
+    terminal_poll: Option<tokio::task::JoinHandle<TerminalCatalogue>>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     media_audio: mpsc::Sender<NativeAudioFrame>,
     _registration: Option<ConnectionRegistration>,
@@ -2817,6 +2842,7 @@ struct Session {
     relay_transfers: HashMap<u32, RelayTransfer>,
     relay_handles: HashMap<u64, u32>,
     pending_requests: HashMap<u32, PendingRequest>,
+    pending_terminal_cwds: Vec<(u64, oneshot::Receiver<()>)>,
     next_process_semantic_id: u64,
     process_semantic_slots: Arc<Semaphore>,
     process_wait_slots: Arc<Semaphore>,
@@ -2860,6 +2886,7 @@ enum Internal {
     GcUploadStages,
     RelayConnectComplete {
         request_id: u32,
+        task_id: tokio::task::Id,
         route_handle: u64,
         generation: u64,
         initial_receive_credit: u64,
@@ -2881,9 +2908,15 @@ enum Internal {
         body: Vec<u8>,
         persisted: bool,
     },
+    GitComplete {
+        frame: Frame,
+        cancel: yas_git::Cancel,
+        outcome: Box<Result<GitCompletion, Status>>,
+        _slot: OwnedSemaphorePermit,
+    },
     TerminalQueryComplete {
         request_id: u32,
-        kind: u16,
+        task_id: tokio::task::Id,
         outcome: Result<
             (super::yas_terminal_queries::QueryData, bool),
             super::yas_terminal_queries::Error,
@@ -2912,6 +2945,7 @@ enum Internal {
     },
     NetOpenComplete {
         request_id: u32,
+        task_id: tokio::task::Id,
         request: yas_net::Open,
         outcome: NetOpenOutcome,
     },
@@ -2988,6 +3022,15 @@ enum Internal {
         stream_handle: u64,
         status: Status,
         detail: String,
+    },
+    LspComplete {
+        frame: Frame,
+        task_id: tokio::task::Id,
+        result: LspOutcome,
+    },
+    FsStageWritten {
+        staging_handle: u64,
+        outcome: Result<u64, Status>,
     },
     FsOperationComplete {
         request_id: u32,
@@ -3083,7 +3126,7 @@ enum ProcessOperationOutcome {
         stderr_receive_credit: u64,
         /// SPAWN_REPORT_EXIT: send the exit to this session as an EXIT event.
         report_exit: bool,
-        outcome: Result<super::yas_process::Attachment, super::yas_process::Error>,
+        outcome: Result<super::yas_process::Attachment, Status>,
     },
     Attach {
         stdout_receive_credit: u64,
@@ -3147,13 +3190,81 @@ struct FsRuntime {
     transfers: HashMap<u32, FsStageTransfer>,
 }
 
+enum GitRequest {
+    Open(super::yas_git_adapter::PreparedRead<yas_git_wire::Open>),
+    Watch(yas_git_wire::Watch),
+    WatchQuery(yas_git_wire::WatchQuery),
+    Query(super::yas_git_adapter::PreparedRead<yas_git_wire::Query>),
+    Fetch(Arc<super::yas_git_adapter::PreparedFetch>),
+}
+
+impl GitRequest {
+    fn prepare_read(
+        frame: &Frame,
+        session: &super::yas_git_adapter::Session,
+    ) -> Result<Self, Status> {
+        use yas_git_wire::request_kind::*;
+        fn decode<T: Decode>(frame: &Frame) -> Result<T, Status> {
+            T::decode(&frame.payload).map_err(|_| Status::Invalid)
+        }
+        match frame.header.kind {
+            OPEN => session.prepare_open(decode(frame)?).map(Self::Open),
+            WATCH => Ok(Self::Watch(decode(frame)?)),
+            WATCH_QUERY => Ok(Self::WatchQuery(decode(frame)?)),
+            QUERY => session.prepare_query(decode(frame)?).map(Self::Query),
+            _ => return Err(Status::Unsupported),
+        }
+        .map_err(|error| error.status)
+    }
+
+    fn source(&mut self) -> Option<&mut yas_git_wire::RepositorySource> {
+        let body = match self {
+            Self::Open(open) => return Some(&mut open.request.source),
+            Self::Watch(_) | Self::Fetch(_) => return None,
+            Self::Query(query) => &mut query.request.body,
+            Self::WatchQuery(query) => &mut query.body,
+        };
+        match body {
+            yas_git_wire::QueryBody::Discover { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+enum GitCompletion {
+    Open(super::yas_git_adapter::Opened),
+    Watch(yas_git_wire::Watch, super::yas_git_adapter::Watch),
+    WatchQuery(Box<(yas_git_wire::WatchQuery, super::yas_git_adapter::QueryWatch)>),
+    Query {
+        initial_receive_credit: u64,
+        data: super::yas_git_adapter::QueryData,
+    },
+    Fetch {
+        operation_id: [u8; 16],
+        outcome: Result<yas_git_wire::FetchResult, super::yas_git_adapter::Error>,
+    },
+}
+
 struct GitRuntime {
     session: super::yas_git_adapter::Session,
+    setup_slots: Arc<Semaphore>,
+    query_slots: Arc<Semaphore>,
+    fetch_slots: Arc<Semaphore>,
     watch_repositories: HashMap<u32, u64>,
     query_watch_repositories: HashMap<u32, u64>,
 }
 
+enum LspOutcome {
+    Open(Result<super::yas_lsp_adapter::PreparedOpen, super::yas_lsp_adapter::Error>),
+    Query(
+        u64,
+        super::yas_lsp_adapter::QuerySnapshot,
+        Result<super::yas_lsp_adapter::QueryData, super::yas_lsp_adapter::Error>,
+    ),
+}
+
 struct LspRuntime {
+    slots: Arc<Semaphore>,
     session: super::yas_lsp_adapter::Session,
     watch_workspaces: HashMap<u32, u64>,
     /// Coalesced buffer-state invalidations. A watcher blocked on State
@@ -3211,18 +3322,35 @@ struct ExtensionStageTransfer {
 
 struct FsStageTransfer {
     staging_handle: u64,
+    written: u64,
     byte_len: u64,
     received: u64,
     granted: u64,
     target_window: u64,
     sealed: bool,
     expires_server_ns: u64,
-    receive_credit: CreditLease,
+    receive_credit: Arc<CreditLease>,
+}
+
+impl Drop for FsStageTransfer {
+    fn drop(&mut self) {
+        // RESET, expiry and root CLOSE revoke the unused window immediately.
+        // A worker still writing a batch owns the remaining reservation.
+        self.receive_credit.consume(self.granted - self.received);
+    }
 }
 
 enum FsOperationOutcome {
-    Open(Result<yas_fs_wire::OpenResult, super::yas_fs::Error>),
+    StageWrite {
+        opened: super::yas_fs::OpenedRoot,
+        initial_receive_credit: u64,
+        outcome: Result<super::yas_fs::PreparedStage, super::yas_fs::Error>,
+        // Bound the temporary files waiting for publication.
+        _slot: OwnedSemaphorePermit,
+    },
+    Open(Result<super::yas_fs::OpenedRoot, super::yas_fs::Error>),
     Watch {
+        opened: super::yas_fs::OpenedRoot,
         initial_credit: u64,
         request: yas_fs_wire::Watch,
         outcome: Result<super::yas_fs::Watch, super::yas_fs::Error>,
@@ -3260,6 +3388,7 @@ fn is_fs_semantic_operation(kind: u16) -> bool {
             | yas_wire::schema::fs::request::SEARCH
             | yas_wire::schema::fs::request::INDEX
             | yas_wire::schema::fs::request::GREP
+            | yas_wire::schema::fs::request::STAGE_WRITE
             | yas_wire::schema::fs::request::COMMIT
             | yas_wire::schema::fs::request::APPLY
             | yas_wire::schema::fs::request::PUBLISH
@@ -3267,24 +3396,24 @@ fn is_fs_semantic_operation(kind: u16) -> bool {
 }
 
 impl FsQueryRequest {
-    fn initial_receive_credit(&self) -> u64 {
+    fn root_and_credit(&self) -> (u64, u64) {
         match self {
-            Self::Read(request) => request.initial_receive_credit,
-            Self::Search(request) => request.initial_receive_credit,
-            Self::Index(request) => request.initial_receive_credit,
-            Self::Grep(request) => request.initial_receive_credit,
+            Self::Read(request) => (request.root_handle, request.initial_receive_credit),
+            Self::Search(request) => (request.root_handle, request.initial_receive_credit),
+            Self::Index(request) => (request.root_handle, request.initial_receive_credit),
+            Self::Grep(request) => (request.root_handle, request.initial_receive_credit),
         }
     }
 
     async fn execute(
         self,
-        session: super::yas_fs::Session,
+        opened: super::yas_fs::OpenedRoot,
     ) -> Result<super::yas_fs::QueryData, super::yas_fs::Error> {
         match self {
-            Self::Read(request) => session.read(&request).await,
-            Self::Search(request) => session.search(&request).await,
-            Self::Index(request) => session.index(&request).await,
-            Self::Grep(request) => session.grep(&request).await,
+            Self::Read(request) => opened.read(request).await,
+            Self::Search(request) => opened.search(request).await,
+            Self::Index(request) => opened.index(request).await,
+            Self::Grep(request) => opened.grep(request).await,
         }
     }
 }
@@ -3709,22 +3838,19 @@ impl SelectionRuntime {
         }
     }
 
-    fn prepare_drag_files(
+    async fn prepare_drag_files(
         &mut self,
         drag_handle: u64,
-        names: &[&str],
+        names: Vec<String>,
     ) -> std::io::Result<Vec<Option<std::path::PathBuf>>> {
         if names.iter().all(|name| name.is_empty()) {
             return Ok(vec![None; names.len()]);
         }
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.drag_files.entry(drag_handle)
-        {
-            entry.insert(super::yas_drag_files::DragFiles::new()?);
-        }
         self.drag_files
-            .get_mut(&drag_handle)
-            .unwrap()
-            .prepare(names)
+            .entry(drag_handle)
+            .or_default()
+            .run(move |files| files.prepare(&names))
+            .await
     }
 
     fn alloc_staging_handle(&mut self) -> Option<u64> {
@@ -4097,7 +4223,7 @@ where
 }
 
 #[cfg(target_os = "linux")]
-fn complete_app_socket_add_submission(
+async fn complete_app_socket_add_submission(
     path: &std::path::Path,
     submission: Result<AppSocketAddSubmission, ()>,
 ) -> Result<(), Status> {
@@ -4108,7 +4234,7 @@ fn complete_app_socket_add_submission(
         }
         Err(()) => Status::Internal,
     };
-    let _ = std::fs::remove_file(path);
+    let _ = tokio::fs::remove_file(path).await;
     Err(status)
 }
 
@@ -5029,7 +5155,16 @@ impl TerminalRuntime {
     }
 }
 
-async fn terminal_catalogue_snapshot(state: &AppState) -> TerminalCatalogue {
+enum TerminalCwds<'a> {
+    Initial,
+    Poll,
+    Cached(&'a TerminalCatalogue),
+}
+
+async fn terminal_catalogue_snapshot(
+    state: &AppState,
+    cwds: TerminalCwds<'_>,
+) -> TerminalCatalogue {
     let mut session = state.session.lock().await;
     let backend_ids = session.ptys.keys().copied().collect::<BTreeSet<_>>();
     session
@@ -5044,7 +5179,8 @@ async fn terminal_catalogue_snapshot(state: &AppState) -> TerminalCatalogue {
                 .map(|handle| (backend_id, handle))
         })
         .collect::<HashMap<_, _>>();
-    let records = session
+    let mut pending_cwds = Vec::new();
+    let mut records = session
         .ptys
         .iter()
         .filter_map(|(&pty_id, pty)| {
@@ -5091,14 +5227,23 @@ async fn terminal_catalogue_snapshot(state: &AppState) -> TerminalCatalogue {
             if !notifications.0.is_empty() {
                 extensions.push(notifications.extension().expect("valid PTY notifications"));
             }
-            if let Some(cwd) = super::resolve_term_cwd(pty.osc7_cwd.as_deref(), || {
-                super::pty::pty_cwd(&pty.handle)
-            }) {
-                extensions.push(Extension {
-                    tag: yas_wire::schema::terminal::STATE_CWD_EXTENSION as u16,
-                    required: false,
-                    value: truncate_utf8(&cwd, MAX_TERMINAL_STATE_CWD_BYTES).into_bytes(),
-                });
+            if let Some(cwd) = &pty.osc7_cwd {
+                extensions.push(terminal_cwd_extension(cwd));
+            } else if !pty.exited {
+                if let TerminalCwds::Cached(catalogue) = cwds {
+                    // Dispatch-time refreshes must not queue behind disk I/O.
+                    // Only carry the last cwd across the same child generation.
+                    if let Some(record) = catalogue.records.get(&terminal_handle)
+                        && u64::from(record.generation) == pty.generation.max(1)
+                        && let Some(cwd) = record.extensions.0.iter().find(|extension| {
+                            extension.tag == yas_wire::schema::terminal::STATE_CWD_EXTENSION as u16
+                        })
+                    {
+                        extensions.push(cwd.clone());
+                    }
+                } else {
+                    pending_cwds.push((terminal_handle, super::pty::cwd_lookup(&pty.handle)));
+                }
             }
             if let Some(command) = &pty.command {
                 extensions.push(Extension {
@@ -5161,7 +5306,6 @@ async fn terminal_catalogue_snapshot(state: &AppState) -> TerminalCatalogue {
                     value: deadline_server_ns.to_le_bytes().to_vec(),
                 });
             }
-            extensions.sort_unstable_by_key(|extension| extension.tag);
             let record = yas_terminal::TerminalRecord {
                 terminal_handle,
                 lifecycle: if pty.exited {
@@ -5177,10 +5321,50 @@ async fn terminal_catalogue_snapshot(state: &AppState) -> TerminalCatalogue {
             };
             Some((record.terminal_handle, record))
         })
-        .collect();
+        .collect::<HashMap<_, _>>();
+    drop(session);
+    if !pending_cwds.is_empty() {
+        // Queue one job per snapshot. Dropping the set also cancels a
+        // superseded poll's job if it hasn't started yet.
+        let mut jobs = tokio::task::JoinSet::new();
+        jobs.spawn_blocking(move || {
+            pending_cwds
+                .into_iter()
+                .filter_map(|(handle, lookup)| Some((handle, lookup()?)))
+                .collect::<Vec<_>>()
+        });
+        // Initial state normally includes kernel cwd for one-shot lists.
+        // If workers are busy, let the next poll fill in this optional
+        // metadata instead of stalling dispatch after HELLO.
+        let resolved = tokio::select! {
+            biased;
+            result = jobs.join_next() => result.and_then(Result::ok).unwrap_or_default(),
+            _ = tokio::time::sleep(NATIVE_CATALOGUE_POLL_INTERVAL),
+                if matches!(cwds, TerminalCwds::Initial) => Vec::new(),
+        };
+        for (handle, cwd) in resolved {
+            if let Some(record) = records.get_mut(&handle) {
+                record.extensions.0.push(terminal_cwd_extension(&cwd));
+            }
+        }
+    }
+    for record in records.values_mut() {
+        record
+            .extensions
+            .0
+            .sort_unstable_by_key(|extension| extension.tag);
+    }
     TerminalCatalogue {
         revision: 1,
         records,
+    }
+}
+
+fn terminal_cwd_extension(cwd: &str) -> Extension {
+    Extension {
+        tag: yas_wire::schema::terminal::STATE_CWD_EXTENSION as u16,
+        required: false,
+        value: truncate_utf8(cwd, MAX_TERMINAL_STATE_CWD_BYTES).into_bytes(),
     }
 }
 
@@ -5906,6 +6090,39 @@ fn prepare_terminal_launch(
     })
 }
 
+#[cfg(unix)]
+async fn lookup_terminal_program(
+    state: &AppState,
+    spec: &super::pty::OwnedChildSpec,
+    session_env: Option<&super::app_env::SessionEnv>,
+) -> Result<super::pty::ProgramLookup, ()> {
+    let state = state.clone();
+    let spec = spec.clone();
+    let session_env = session_env.cloned();
+    tokio::task::spawn_blocking(move || {
+        super::pty::lookup_program(
+            spec.borrowed(&spec.argv_refs()),
+            &state,
+            session_env.as_ref(),
+        )
+    })
+    .await
+    .map_err(|_| ())
+}
+
+// A close on another connection can retire and recycle the PTY slot during
+// launch preparation. Recheck the public handle under the cutover lock.
+fn restart_target(
+    session: &super::Session,
+    terminal_handle: u64,
+    pty_id: u16,
+) -> Option<&super::Pty> {
+    if session.terminal_backend(terminal_handle) != Some(pty_id) {
+        return None;
+    }
+    session.ptys.get(&pty_id)
+}
+
 fn compare_terminal_environment_keys(
     left: &[u8],
     right: &[u8],
@@ -6502,6 +6719,10 @@ struct PendingRequest {
 }
 
 enum PendingOperation {
+    Lsp {
+        task: tokio::task::JoinHandle<()>,
+        cancel: ConnectionCancellation,
+    },
     SurfaceBoundary {
         task: tokio::task::JoinHandle<()>,
     },
@@ -6509,6 +6730,12 @@ enum PendingOperation {
     RelayConnect {
         task: tokio::task::JoinHandle<()>,
         _diagnostics: super::ServerDiagnosticsCountGuard,
+    },
+    Git {
+        cancel: yas_git::Cancel,
+        fetch: Option<Arc<super::yas_git_adapter::PreparedFetch>>,
+        // Dropped with this entry, which stops a query waiting for a slot.
+        _waiting: oneshot::Sender<()>,
     },
     TerminalQuery {
         task: tokio::task::JoinHandle<()>,
@@ -6665,10 +6892,17 @@ enum RelayInput {
     Abort,
 }
 
+struct FlowWindow {
+    limit: u64,
+    requested_limit: u64,
+    sent: u64,
+}
+
 struct FlowControl {
-    limit: AtomicU64,
-    requested_limit: AtomicU64,
-    sent: AtomicU64,
+    max_chunk_bytes: usize,
+    // The session grants credit while the sender spends it. Update the
+    // cumulative offsets and the corresponding lease in one critical section.
+    window: StdMutex<FlowWindow>,
     lease: CreditLease,
     cancelled: AtomicBool,
     changed: Notify,
@@ -6871,22 +7105,30 @@ impl CreditLease {
     }
 
     fn resize_on_grant(&self, requested: u64) -> u64 {
+        self.resize_on_grant_keeping(requested, 0)
+    }
+
+    fn resize_on_grant_keeping(&self, requested: u64, keep: u64) -> u64 {
         let current = self.bytes();
         if requested < current {
             self.bytes.store(requested, Ordering::Release);
             self.budget.release(current - requested);
             requested
         } else {
-            self.grow_to(requested)
+            self.grow_to_keeping(requested, keep)
         }
     }
 
     fn grow_to(&self, requested: u64) -> u64 {
+        self.grow_to_keeping(requested, 0)
+    }
+
+    fn grow_to_keeping(&self, requested: u64, keep: u64) -> u64 {
         let current = self.bytes();
         if requested <= current {
             return current;
         }
-        let allocated = self.budget.reserve(requested - current);
+        let allocated = self.budget.reserve_keeping(requested - current, keep);
         if allocated != 0 {
             self.bytes.fetch_add(allocated, Ordering::AcqRel);
         }
@@ -6970,65 +7212,89 @@ impl FlowControl {
         let lease = budget.lease(requested);
         let limit = lease.bytes();
         Self {
-            limit: AtomicU64::new(limit),
-            requested_limit: AtomicU64::new(limit),
-            sent: AtomicU64::new(0),
+            max_chunk_bytes: TRANSFER_CHUNK,
+            window: StdMutex::new(FlowWindow {
+                limit,
+                requested_limit: limit,
+                sent: 0,
+            }),
             lease,
             cancelled: AtomicBool::new(false),
             changed: Notify::new(),
         }
     }
 
+    fn for_transfer(
+        requested: u64,
+        budget: Arc<CreditBudget>,
+        peer: ReceiveLimits,
+        mode: Mode,
+    ) -> Self {
+        // Sensitive DATA events must fit without compression. Both include
+        // transfer ID and offset. MESSAGE also has sequence and flags.
+        let prefix = match mode {
+            Mode::Byte => 12,
+            Mode::Message => 24,
+        };
+        let frame = peer.max_frame.min(peer.max_decoded) as usize;
+        let payload =
+            frame.saturating_sub(yas_wire::schema::transport::EVENT_HEADER_BYTES + prefix);
+        Self {
+            max_chunk_bytes: TRANSFER_CHUNK.min(payload),
+            ..Self::new(requested, budget)
+        }
+    }
+
     fn initial_limit(&self) -> u64 {
-        self.limit.load(Ordering::Acquire)
+        self.current_limit()
     }
 
     fn current_limit(&self) -> u64 {
-        self.limit.load(Ordering::Acquire)
+        self.window.lock().unwrap().limit
     }
 
     fn grant(&self, cumulative_limit: u64) -> bool {
-        let current = self.requested_limit.load(Ordering::Acquire);
-        if cumulative_limit < current {
+        let mut window = self.window.lock().unwrap();
+        if cumulative_limit < window.requested_limit {
             return false;
         }
-        if cumulative_limit == current {
-            return true;
-        }
-        self.requested_limit
-            .store(cumulative_limit, Ordering::Release);
-        let sent = self.sent.load(Ordering::Acquire);
-        let requested_window = cumulative_limit.saturating_sub(sent);
-        let window = self.lease.resize_on_grant(requested_window);
-        let permitted = sent.saturating_add(window).min(cumulative_limit);
-        let previous = self.limit.fetch_max(permitted, Ordering::AcqRel);
-        if permitted > previous {
-            self.changed.notify_waiters();
-        }
+        window.requested_limit = cumulative_limit;
+        self.refresh_reservation(&mut window);
         true
     }
 
     fn record_sent(&self, cumulative_sent: u64) -> bool {
-        if cumulative_sent > self.limit.load(Ordering::Acquire) {
+        let mut window = self.window.lock().unwrap();
+        if self.is_cancelled() || !(window.sent..=window.limit).contains(&cumulative_sent) {
             return false;
         }
-        let previous = self.sent.fetch_max(cumulative_sent, Ordering::AcqRel);
-        cumulative_sent >= previous && self.lease.consume(cumulative_sent - previous)
+        if !self.lease.consume(cumulative_sent - window.sent) {
+            return false;
+        }
+        window.sent = cumulative_sent;
+        true
     }
 
-    fn refresh_reservation(&self) {
-        let requested = self.requested_limit.load(Ordering::Acquire);
-        let sent = self.sent.load(Ordering::Acquire);
-        let requested_window = requested.saturating_sub(sent);
-        let window = self.lease.grow_to(requested_window);
-        let permitted = sent.saturating_add(window).min(requested);
-        let previous = self.limit.fetch_max(permitted, Ordering::AcqRel);
-        if permitted > previous {
+    fn refresh_reservation(&self, window: &mut FlowWindow) {
+        if self.is_cancelled() || window.limit == window.requested_limit {
+            return;
+        }
+        let reserved = self.lease.grow_to(window.requested_limit - window.sent);
+        let permitted = window.sent + reserved;
+        if permitted > window.limit {
+            window.limit = permitted;
             self.changed.notify_waiters();
         }
     }
 
+    fn refreshed_limit(&self) -> u64 {
+        let mut window = self.window.lock().unwrap();
+        self.refresh_reservation(&mut window);
+        window.limit
+    }
+
     fn cancel(&self) {
+        let _window = self.window.lock().unwrap();
         self.cancelled.store(true, Ordering::Release);
         self.lease.release();
         self.changed.notify_waiters();
@@ -7040,11 +7306,12 @@ impl FlowControl {
 
     async fn cancelled(&self, connection: &ConnectionCancellation) {
         loop {
+            let changed = self.changed.notified();
             if self.is_cancelled() || connection.is_cancelled() {
                 return;
             }
             tokio::select! {
-                _ = self.changed.notified() => {}
+                _ = changed => {}
                 _ = connection.cancelled() => return,
             }
         }
@@ -7052,16 +7319,17 @@ impl FlowControl {
 
     async fn wait_through(&self, end: u64, connection: &ConnectionCancellation) -> bool {
         loop {
+            let changed = self.changed.notified();
             if self.cancelled.load(Ordering::Acquire) || connection.is_cancelled() {
                 return false;
             }
-            self.refresh_reservation();
-            if end <= self.limit.load(Ordering::Acquire) {
+            let budget_changed = self.lease.budget.changed.notified();
+            if end <= self.refreshed_limit() {
                 return true;
             }
             tokio::select! {
-                _ = self.changed.notified() => {}
-                _ = self.lease.budget.changed.notified() => {}
+                _ = changed => {}
+                _ = budget_changed => {}
                 _ = connection.cancelled() => return false,
             }
         }
@@ -7075,25 +7343,27 @@ impl FlowControl {
         transfer: &ConnectionCancellation,
     ) -> Option<usize> {
         loop {
+            let changed = self.changed.notified();
             if self.cancelled.load(Ordering::Acquire)
                 || connection.is_cancelled()
                 || transfer.is_cancelled()
             {
                 return None;
             }
-            self.refresh_reservation();
-            let limit = self.limit.load(Ordering::Acquire);
+            let budget_changed = self.lease.budget.changed.notified();
+            let limit = self.refreshed_limit();
             if limit > offset {
                 let available = limit - offset;
                 return Some(
                     usize::try_from(available)
                         .unwrap_or(usize::MAX)
-                        .min(maximum),
+                        .min(maximum)
+                        .min(self.max_chunk_bytes),
                 );
             }
             tokio::select! {
-                _ = self.changed.notified() => {}
-                _ = self.lease.budget.changed.notified() => {}
+                _ = changed => {}
+                _ = budget_changed => {}
                 _ = connection.cancelled() => return None,
                 _ = transfer.cancelled() => return None,
             }
@@ -7172,6 +7442,15 @@ impl Session {
             .and_then(|runtime| runtime.session().ok())
             .map(|session| GitRuntime {
                 session,
+                setup_slots: Arc::new(Semaphore::new(
+                    yas_git_wire::Limits::HARD.max_repositories_per_session as usize,
+                )),
+                query_slots: Arc::new(Semaphore::new(
+                    yas_git_wire::Limits::HARD.max_concurrent_queries as usize,
+                )),
+                fetch_slots: Arc::new(Semaphore::new(
+                    yas_git_wire::Limits::HARD.max_concurrent_fetches as usize,
+                )),
                 watch_repositories: HashMap::new(),
                 query_watch_repositories: HashMap::new(),
             });
@@ -7182,6 +7461,9 @@ impl Session {
             .flatten()
             .and_then(|runtime| runtime.session(negotiated.session_id).ok())
             .map(|session| LspRuntime {
+                slots: Arc::new(Semaphore::new(
+                    yas_lsp_wire::Limits::HARD.max_concurrent_queries as usize,
+                )),
                 session,
                 watch_workspaces: HashMap::new(),
                 watch_updates: HashMap::new(),
@@ -7232,6 +7514,7 @@ impl Session {
             surface_events,
             transport_rtt_us: Arc::default(),
             surface_send: None,
+            terminal_poll: None,
             media_audio,
             _registration: registration,
             shutdown_admission,
@@ -7249,6 +7532,7 @@ impl Session {
             relay_transfers: HashMap::new(),
             relay_handles: HashMap::new(),
             pending_requests: HashMap::new(),
+            pending_terminal_cwds: Vec::new(),
             next_process_semantic_id: 1,
             process_semantic_slots: Arc::new(Semaphore::new(process_maxima.pending_operations)),
             process_wait_slots: Arc::new(Semaphore::new(process_maxima.pending_waits)),
@@ -7966,6 +8250,7 @@ impl Session {
                         PendingOperation::KvDurable { .. }
                             | PendingOperation::SurfaceBoundary { .. }
                             | PendingOperation::EventsOperation { .. }
+                            | PendingOperation::Git { fetch: Some(_), .. }
                             | PendingOperation::Fs {
                                 committed_mutation: true,
                                 ..
@@ -7984,6 +8269,7 @@ impl Session {
                         PendingOperation::SurfaceOpen(mut opening) => opening.release().await,
                         PendingOperation::RelayConnect { task, .. } => task.abort(),
                         PendingOperation::TerminalQuery { task, .. } => task.abort(),
+                        PendingOperation::Git { cancel, .. } => cancel.cancel(),
                         PendingOperation::SelectionDragDrop => {
                             let (pending_get_ids, drop) =
                                 if let Some(selection) = self.selection.as_mut() {
@@ -8051,6 +8337,7 @@ impl Session {
                             drop(task);
                         }
                         PendingOperation::EventsOperation { .. } => unreachable!(),
+                        PendingOperation::Lsp { cancel, .. } => cancel.cancel(),
                         PendingOperation::Fs { task, .. } => {
                             // FS semantic work may be inside spawn_blocking,
                             // which Tokio cannot cancel. Detach so the shared
@@ -8189,7 +8476,7 @@ impl Session {
             family::NET => self.handle_net_request(frame).await,
             family::EVENTS => self.handle_events_request(frame).await,
             family::FS => self.handle_fs_request(frame, inbound_credit).await,
-            family::GIT => self.handle_git_request(frame).await,
+            family::GIT => self.handle_git_request(frame, inbound_credit).await,
             family::LSP => self.handle_lsp_request(frame, inbound_credit).await,
             family::EXTENSION => self.handle_extension_request(frame).await,
             family::PROCESS => self.handle_process_request(frame).await,
@@ -8617,7 +8904,7 @@ impl Session {
             let _ = internal
                 .send(Internal::TerminalQueryComplete {
                     request_id,
-                    kind,
+                    task_id: tokio::task::id(),
                     outcome,
                 })
                 .await;
@@ -9039,17 +9326,23 @@ impl Session {
         };
         let name = format!("yas-app-{instance_id}");
         let path = runtime_dir.join(&name);
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).map_err(|error| {
-            // The client only sees Io; say which socket, and why (a runtime
-            // directory too long for a socket path, typically).
-            eprintln!(
-                "[surface] cannot bind the app socket {} ({} bytes): {error}",
-                path.display(),
-                path.as_os_str().len()
-            );
-            Status::Io
-        })?;
+        let socket_path = path.clone();
+        let listener = tokio::task::spawn_blocking(move || {
+            let path = socket_path;
+            let _ = std::fs::remove_file(&path);
+            UnixListener::bind(&path).map_err(|error| {
+                // The client only sees Io; say which socket, and why (a runtime
+                // directory too long for a socket path, typically).
+                eprintln!(
+                    "[surface] cannot bind the app socket {} ({} bytes): {error}",
+                    path.display(),
+                    path.as_os_str().len()
+                );
+                Status::Io
+            })
+        })
+        .await
+        .map_err(|_| Status::Internal)??;
         let (reply, applied) = std::sync::mpsc::sync_channel(1);
         let submission = submit_app_socket_add_command(
             command_sender,
@@ -9065,7 +9358,7 @@ impl Session {
             applied,
         )
         .await;
-        complete_app_socket_add_submission(&path, submission)?;
+        complete_app_socket_add_submission(&path, submission).await?;
         Ok(SurfaceAppEndpoint {
             application_id,
             instance_id,
@@ -9131,7 +9424,7 @@ impl Session {
             if complete_app_socket_remove_submission(submission).is_err() {
                 return Err(endpoint);
             }
-            let _ = std::fs::remove_file(&endpoint.path);
+            let _ = tokio::fs::remove_file(&endpoint.path).await;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = endpoint;
@@ -11330,7 +11623,7 @@ impl Session {
                     },
                 );
                 let command = if entering {
-                    let (mimes, planned_uri_list) = self.drag_enter_materialization(&record);
+                    let (mimes, planned_uri_list) = self.drag_enter_materialization(&record).await;
                     yas_compositor::CompositorCommand::DragEnter {
                         surface_id,
                         x,
@@ -11543,13 +11836,14 @@ impl Session {
         }
         let names = selected_items
             .iter()
-            .map(|item| item.name.as_str())
+            .map(|item| item.name.clone())
             .collect::<Vec<_>>();
         let staged_paths = match self
             .selection
             .as_mut()
             .ok_or(())?
-            .prepare_drag_files(request.drag_handle, &names)
+            .prepare_drag_files(request.drag_handle, names)
+            .await
         {
             Ok(paths) => paths,
             Err(error) => {
@@ -11601,7 +11895,7 @@ impl Session {
         self.start_next_drag_get(request_id).await
     }
 
-    fn drag_enter_materialization(
+    async fn drag_enter_materialization(
         &mut self,
         record: &yas_selection::DragRecord,
     ) -> (Vec<String>, Option<Vec<u8>>) {
@@ -11613,13 +11907,15 @@ impl Session {
         let names = record
             .items
             .iter()
-            .map(|item| item.name.as_str())
+            .map(|item| item.name.clone())
             .collect::<Vec<_>>();
-        let paths = self.selection.as_mut().and_then(|selection| {
-            selection
-                .prepare_drag_files(record.drag_handle, &names)
-                .ok()
-        });
+        let Some(selection) = self.selection.as_mut() else {
+            return (mimes.into_iter().collect(), None);
+        };
+        let paths = selection
+            .prepare_drag_files(record.drag_handle, names)
+            .await
+            .ok();
         let Some(paths) =
             paths.filter(|paths| !paths.is_empty() && paths.iter().all(Option::is_some))
         else {
@@ -11821,26 +12117,32 @@ impl Session {
             .drag_files
             .get_mut(&pending_drop.drag_handle)
         {
-            for (index, item) in pending_drop.item_data.iter().enumerate() {
-                let Some(item) = item else {
-                    return self
-                        .settle_removed_selection_drag_drop(
-                            pending_drop,
-                            request_id,
-                            Status::Invalid,
-                        )
-                        .await;
-                };
-                if files.write(index, &item.bytes).is_err() {
-                    return self
-                        .settle_removed_selection_drag_drop(
-                            pending_drop,
-                            request_id,
-                            Status::Unavailable,
-                        )
-                        .await;
-                }
+            if pending_drop.item_data.iter().any(Option::is_none) {
+                return self
+                    .settle_removed_selection_drag_drop(pending_drop, request_id, Status::Invalid)
+                    .await;
             }
+            // Move the validated payloads and their credit leases to the
+            // worker together, then reuse the same buffers for the offer.
+            let items = std::mem::take(&mut pending_drop.item_data);
+            let result = files
+                .run(move |files| {
+                    for (index, item) in items.iter().flatten().enumerate() {
+                        files.write(index, &item.bytes)?;
+                    }
+                    Ok(items)
+                })
+                .await;
+            let Ok(items) = result else {
+                return self
+                    .settle_removed_selection_drag_drop(
+                        pending_drop,
+                        request_id,
+                        Status::Unavailable,
+                    )
+                    .await;
+            };
+            pending_drop.item_data = items;
         }
         let mut offers = Vec::new();
         let mut uri_list = Vec::new();
@@ -14559,17 +14861,7 @@ impl Session {
         let state = self.native.as_ref().ok_or(())?.state.clone();
         let resolved_cwd = match request.launch.cwd {
             yas_terminal::Cwd::Terminal(handle) => {
-                let cwd = {
-                    let session = state.session.lock().await;
-                    session.terminal_backend(handle).and_then(|source_id| {
-                        session.ptys.get(&source_id).and_then(|source| {
-                            super::resolve_term_cwd(source.osc7_cwd.as_deref(), || {
-                                super::pty::pty_cwd(&source.handle)
-                            })
-                        })
-                    })
-                };
-                let Some(cwd) = cwd else {
+                let Some(cwd) = super::terminal_cwd(&state, handle).await else {
                     return self
                         .send_sensitive_result(&frame, Status::NotFound, Vec::new())
                         .await;
@@ -14599,10 +14891,18 @@ impl Session {
             } else {
                 None
             };
+        #[cfg(unix)]
+        let program = lookup_terminal_program(&state, &prepared.spec, session_env.as_ref()).await?;
+        let argv = prepared.spec.argv_refs();
+        let spec = prepared.spec.borrowed(&argv);
+        #[cfg(unix)]
+        let spec = super::pty::ChildSpec {
+            program: Some(&program),
+            ..spec
+        };
         let created = {
             let mut session = state.session.lock().await;
             if let Some(pty_id) = session.allocate_pty_id(state.config.max_ptys) {
-                let argv = prepared.spec.argv_refs();
                 let mut pty = super::pty::spawn_pty(
                     &state.config.shell,
                     &state.config.shell_flags,
@@ -14610,7 +14910,7 @@ impl Session {
                     request.cols,
                     pty_id,
                     &resource_tag,
-                    prepared.spec.borrowed(&argv),
+                    spec,
                     prepared.list_command.as_deref(),
                     state.config.scrollback,
                     state.clone(),
@@ -14638,7 +14938,7 @@ impl Session {
                         })
                         .ok_or(Status::ResourceExhausted),
                     None if super::pty::launch_program_missing(
-                        prepared.spec.borrowed(&argv),
+                        spec,
                         &state,
                         session_env.as_ref(),
                     ) =>
@@ -14785,6 +15085,29 @@ impl Session {
         terminal.operations.len() < MAX_TERMINAL_OPERATION_REPLAYS
     }
 
+    // Register before spawning the worker. A subsequent CLOSE, RESTART
+    // or SIGNAL of this terminal must not take away the child PID until
+    // the lookup has finished. Dropping the sender also handles cancellation.
+    fn track_terminal_cwd(&mut self, handle: u64) -> oneshot::Sender<()> {
+        self.pending_terminal_cwds.retain_mut(|(_, rx)| {
+            matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+        });
+        let (sender, receiver) = oneshot::channel();
+        self.pending_terminal_cwds.push((handle, receiver));
+        sender
+    }
+
+    async fn wait_terminal_cwds(&mut self, handle: u64) {
+        while let Some(index) = self
+            .pending_terminal_cwds
+            .iter()
+            .position(|(id, _)| *id == handle)
+        {
+            let (_, receiver) = self.pending_terminal_cwds.swap_remove(index);
+            let _ = receiver.await;
+        }
+    }
+
     async fn restart_terminal(&mut self, frame: Frame) -> Result<(), ()> {
         let mut request = match yas_terminal::Restart::decode(&frame.payload) {
             Ok(request) => request,
@@ -14815,6 +15138,7 @@ impl Session {
                 .send_result(&frame, Status::Unsupported, Vec::new())
                 .await;
         }
+        self.wait_terminal_cwds(request.terminal_handle).await;
         let Some(pty_id) = self.terminal_record_pty(request.terminal_handle).await else {
             let receipts = self.take_terminal_frame_receipts(request.terminal_handle);
             self.drain_terminal_frame_receipts(receipts).await?;
@@ -14824,10 +15148,13 @@ impl Session {
             yas_terminal::LaunchMode::Replay => {
                 let state = self.native.as_ref().ok_or(())?.state.clone();
                 let session = state.session.lock().await;
-                session
-                    .ptys
-                    .get(&pty_id)
-                    .and_then(|pty| pty.native_launch.clone())
+                let Some(pty) = restart_target(&session, request.terminal_handle, pty_id) else {
+                    drop(session);
+                    return self
+                        .send_sensitive_result(&frame, Status::NotFound, Vec::new())
+                        .await;
+                };
+                pty.native_launch.clone()
             }
             yas_terminal::LaunchMode::Replace => request.launch.take(),
         };
@@ -14875,17 +15202,7 @@ impl Session {
         let state = self.native.as_ref().ok_or(())?.state.clone();
         let resolved_cwd = match launch.cwd {
             yas_terminal::Cwd::Terminal(handle) => {
-                let cwd = {
-                    let session = state.session.lock().await;
-                    session.terminal_backend(handle).and_then(|source_id| {
-                        session.ptys.get(&source_id).and_then(|source| {
-                            super::resolve_term_cwd(source.osc7_cwd.as_deref(), || {
-                                super::pty::pty_cwd(&source.handle)
-                            })
-                        })
-                    })
-                };
-                let Some(cwd) = cwd else {
+                let Some(cwd) = super::terminal_cwd(&state, handle).await else {
                     return self
                         .send_sensitive_result(&frame, Status::NotFound, Vec::new())
                         .await;
@@ -14916,14 +15233,25 @@ impl Session {
                 None
             };
 
-        if !state.session.lock().await.ptys.contains_key(&pty_id) {
-            return self
-                .send_sensitive_result(&frame, Status::NotFound, Vec::new())
-                .await;
-        }
+        #[cfg(unix)]
+        let program = lookup_terminal_program(&state, &prepared.spec, session_env.as_ref()).await?;
+        let argv = prepared.spec.argv_refs();
+        let spec = prepared.spec.borrowed(&argv);
+        #[cfg(unix)]
+        let spec = super::pty::ChildSpec {
+            program: Some(&program),
+            ..spec
+        };
         let (failure, invalidated_views) = {
             let mut session = state.session.lock().await;
-            let current = session.ptys.get(&pty_id).ok_or(())?;
+            let Some(current) = restart_target(&session, request.terminal_handle, pty_id) else {
+                drop(session);
+                let receipts = self.take_terminal_frame_receipts(request.terminal_handle);
+                self.drain_terminal_frame_receipts(receipts).await?;
+                return self
+                    .send_sensitive_result(&frame, Status::NotFound, Vec::new())
+                    .await;
+            };
             let (rows, cols) = current.driver.size();
             let was_running = !current.exited;
             if was_running && request.cutover_mode == yas_terminal::CutoverMode::StopThenStart {
@@ -14941,14 +15269,14 @@ impl Session {
                 current.exited_at = Some(std::time::Instant::now());
                 current.exit_status = yas_terminal_model::EXIT_STATUS_UNKNOWN;
             }
-            let argv = prepared.spec.argv_refs();
+
             let spawned = super::pty::respawn_child(
                 &state.config.shell,
                 &state.config.shell_flags,
                 rows,
                 cols,
                 pty_id,
-                prepared.spec.borrowed(&argv),
+                spec,
                 state.clone(),
                 session_env.as_ref(),
             );
@@ -14966,6 +15294,9 @@ impl Session {
                     was_running
                         && request.cutover_mode == yas_terminal::CutoverMode::StartThenSwitch,
                 );
+                if request.launch_mode == yas_terminal::LaunchMode::Replace {
+                    current.native_launch = Some(launch);
+                }
                 let generation = current.generation;
                 let lifecycle = session
                     .note_terminal_restarted(pty_id, generation)
@@ -14978,15 +15309,12 @@ impl Session {
                 if invalidated {
                     session.native_terminal_views.refresh_backend(pty_id);
                 }
-                let status = if super::pty::launch_program_missing(
-                    prepared.spec.borrowed(&argv),
-                    &state,
-                    session_env.as_ref(),
-                ) {
-                    Status::NotFound
-                } else {
-                    Status::Io
-                };
+                let status =
+                    if super::pty::launch_program_missing(spec, &state, session_env.as_ref()) {
+                        Status::NotFound
+                    } else {
+                        Status::Io
+                    };
                 (Some(status), invalidated)
             }
         };
@@ -15026,13 +15354,18 @@ impl Session {
             );
             return self.send_sensitive_result(&frame, status, Vec::new()).await;
         }
-        if request.launch_mode == yas_terminal::LaunchMode::Replace
-            && let Some(pty) = state.session.lock().await.ptys.get_mut(&pty_id)
-        {
-            pty.native_launch = Some(launch);
-        }
         self.refresh_terminal_catalogue().await;
         let terminal = self.native.as_mut().ok_or(())?;
+        let Some(generation) = terminal
+            .catalogue
+            .records
+            .get(&request.terminal_handle)
+            .map(|record| record.generation)
+        else {
+            return self
+                .send_sensitive_result(&frame, Status::NotFound, Vec::new())
+                .await;
+        };
         match app_handle {
             Some(app_handle) => {
                 terminal
@@ -15044,14 +15377,9 @@ impl Session {
             }
             None => {}
         }
-        let record = terminal
-            .catalogue
-            .records
-            .get(&request.terminal_handle)
-            .ok_or(())?;
         let body = yas_terminal::RestartResult {
             state_revision: terminal.catalogue.revision,
-            generation: record.generation,
+            generation,
         }
         .encode()
         .map_err(|_| ())?;
@@ -15079,6 +15407,7 @@ impl Session {
                 .send_result(&frame, Status::Unsupported, Vec::new())
                 .await;
         }
+        self.wait_terminal_cwds(request.terminal_handle).await;
         let Some(pty_id) = self.terminal_record_pty(request.terminal_handle).await else {
             return self.send_result(&frame, Status::NotFound, Vec::new()).await;
         };
@@ -15106,6 +15435,7 @@ impl Session {
             Ok(request) => request,
             Err(_) => return self.send_result(&frame, Status::Invalid, Vec::new()).await,
         };
+        self.wait_terminal_cwds(request.terminal_handle).await;
         let Some(pty_id) = self.terminal_record_pty(request.terminal_handle).await else {
             let receipts = self.take_terminal_frame_receipts(request.terminal_handle);
             self.drain_terminal_frame_receipts(receipts).await?;
@@ -16174,6 +16504,7 @@ impl Session {
             let _ = internal
                 .send(Internal::RelayConnectComplete {
                     request_id,
+                    task_id: tokio::task::id(),
                     route_handle,
                     generation,
                     initial_receive_credit,
@@ -17147,9 +17478,11 @@ impl Session {
             return None;
         }
         let transfer_id = self.alloc_transfer_id()?;
-        let control = Arc::new(FlowControl::new(
+        let control = Arc::new(FlowControl::for_transfer(
             initial_credit,
             Arc::clone(&self.outbound_credit),
+            self.negotiated.peer_receive,
+            Mode::Byte,
         ));
         let granted = control.initial_limit();
         let extensions = if sensitive {
@@ -17168,7 +17501,7 @@ impl Session {
             receiver_send_credit: 0,
             sender_send_credit: granted,
             max_item_bytes: 0,
-            max_chunk_bytes: TRANSFER_CHUNK as u32,
+            max_chunk_bytes: control.max_chunk_bytes as u32,
             content_family,
             content_kind,
             content_version: 1,
@@ -17196,9 +17529,11 @@ impl Session {
             return None;
         }
         let transfer_id = self.alloc_transfer_id()?;
-        let control = Arc::new(FlowControl::new(
+        let control = Arc::new(FlowControl::for_transfer(
             initial_credit,
             Arc::clone(&self.outbound_credit),
+            self.negotiated.peer_receive,
+            Mode::Message,
         ));
         let granted = control.initial_limit();
         let extensions = if sensitive {
@@ -17217,7 +17552,7 @@ impl Session {
             receiver_send_credit: 0,
             sender_send_credit: granted,
             max_item_bytes,
-            max_chunk_bytes: TRANSFER_CHUNK as u32,
+            max_chunk_bytes: control.max_chunk_bytes as u32,
             content_family,
             content_kind,
             content_version,
@@ -17475,6 +17810,7 @@ impl Session {
             let _ = internal
                 .send(Internal::NetOpenComplete {
                     request_id,
+                    task_id: tokio::task::id(),
                     request: task_request,
                     outcome,
                 })
@@ -17683,10 +18019,11 @@ impl Session {
     async fn complete_net_open(
         &mut self,
         request_id: u32,
+        task_id: tokio::task::Id,
         request: yas_net::Open,
         outcome: NetOpenOutcome,
     ) -> Result<(), ()> {
-        let Some(pending) = self.pending_requests.remove(&request_id) else {
+        let Some(pending) = self.take_task_request(request_id, task_id) else {
             return Ok(());
         };
         let (operation_id, fingerprint) = match pending.operation {
@@ -18360,9 +18697,13 @@ impl Session {
                 });
             }
         }
-        let resolved_cwd = match self.resolve_process_cwd(&request.cwd).await {
-            Ok(cwd) => cwd,
-            Err(status) => return self.send_sensitive_result(&frame, status, Vec::new()).await,
+        let app = self.services.app_state.clone();
+        // Resolve against the state this request was sent under. A CLOSE of
+        // the root or terminal can be the next frame.
+        let fs = self.fs.as_ref().map(|runtime| runtime.session.roots());
+        let cwd_lookup = match request.cwd {
+            yas_process_wire::Cwd::Terminal(handle) => Some(self.track_terminal_cwd(handle)),
+            _ => None,
         };
         if request.environment_kind == yas_process_wire::EnvironmentKind::Session {
             let Some(session_env) = prepare_session_env(&self.services).await else {
@@ -18391,7 +18732,11 @@ impl Session {
         let cancellation = self.cancellation.clone();
         let task = tokio::spawn(async move {
             let outcome = tokio::select! {
-                outcome = session.spawn(&request, resolved_cwd) => outcome,
+                outcome = async {
+                    let cwd = Self::resolve_process_cwd(app.as_ref(), fs.as_ref(), &request.cwd).await?;
+                    drop(cwd_lookup);
+                    session.spawn(&request, cwd).await.map_err(|error| process_error_status(&error))
+                } => outcome,
                 _ = cancellation.cancelled() => return,
             };
             let _ = internal
@@ -18719,23 +19064,16 @@ impl Session {
     }
 
     async fn resolve_process_cwd(
-        &self,
+        app: Option<&AppState>,
+        fs: Option<&super::yas_fs::OpenedRoots>,
         cwd: &yas_process_wire::Cwd,
     ) -> Result<Option<Vec<u8>>, Status> {
         match cwd {
             yas_process_wire::Cwd::ServerDefault | yas_process_wire::Cwd::Path(_) => Ok(None),
             yas_process_wire::Cwd::Terminal(handle) => {
-                let state = self
-                    .services
-                    .app_state
-                    .as_ref()
-                    .ok_or(Status::Unavailable)?;
-                let session = state.session.lock().await;
-                let pty_id = session.terminal_backend(*handle).ok_or(Status::NotFound)?;
-                let cwd = session
-                    .ptys
-                    .get(&pty_id)
-                    .and_then(|pty| super::pty::pty_cwd(&pty.handle))
+                let state = app.ok_or(Status::Unavailable)?;
+                let cwd = super::terminal_kernel_cwd(state, *handle)
+                    .await
                     .ok_or(Status::NotFound)?;
                 Ok(Some(cwd.into_bytes()))
             }
@@ -18743,17 +19081,15 @@ impl Session {
                 root_handle,
                 components,
             } => {
-                let path = self
-                    .fs
-                    .as_ref()
+                let path = fs
                     .ok_or(Status::Unsupported)?
-                    .session
                     .resolved_path(
                         *root_handle,
                         &yas_fs_wire::Path {
                             components: components.clone(),
                         },
                     )
+                    .await
                     .map_err(|error| fs_error_status(&error))?;
                 #[cfg(unix)]
                 {
@@ -18811,8 +19147,15 @@ impl Session {
                 let request_id = frame.header.request_id.ok_or(())?;
                 let (semantic_id, semantic_slot) =
                     semantic_admission.expect("FS OPEN is a semantic operation");
+                let cwd_lookup = match request.source {
+                    yas_fs_wire::RootSource::TerminalCwd {
+                        terminal_handle, ..
+                    } => Some(self.track_terminal_cwd(terminal_handle)),
+                    _ => None,
+                };
                 let task = tokio::spawn(async move {
-                    let outcome = FsOperationOutcome::Open(service.open(&request).await);
+                    let outcome =
+                        FsOperationOutcome::Open(service.prepare_open(&request, cwd_lookup).await);
                     let _ = internal
                         .send(Internal::FsOperationComplete {
                             request_id,
@@ -18926,9 +19269,14 @@ impl Session {
                 let request_id = frame.header.request_id.ok_or(())?;
                 let (semantic_id, semantic_slot) =
                     semantic_admission.expect("FS WATCH is a semantic operation");
+                let opened = match service.opened(request.root_handle) {
+                    Ok(opened) => opened,
+                    Err(error) => return self.send_fs_error(&frame, error).await,
+                };
                 let task = tokio::spawn(async move {
-                    let outcome = service.watch(&request).await;
+                    let outcome = service.watch(opened.clone(), &request).await;
                     let outcome = FsOperationOutcome::Watch {
+                        opened,
                         initial_credit,
                         request,
                         outcome,
@@ -18968,7 +19316,11 @@ impl Session {
                     }
                 };
                 let initial_receive_credit = request.initial_receive_credit;
-                let service = self.fs.as_ref().ok_or(())?.session.clone();
+                let service = &self.fs.as_ref().ok_or(())?.session;
+                let opened = match service.opened(request.root_handle) {
+                    Ok(opened) => opened,
+                    Err(error) => return self.send_fs_error(&frame, error).await,
+                };
                 let internal = self.internal.clone();
                 let request_id = frame.header.request_id.ok_or(())?;
                 let (semantic_id, semantic_slot) =
@@ -18976,7 +19328,7 @@ impl Session {
                 let task = tokio::spawn(async move {
                     let outcome = FsOperationOutcome::Fetch {
                         initial_receive_credit,
-                        outcome: service.fetch(&request).await,
+                        outcome: opened.fetch(request).await,
                     };
                     let _ = internal
                         .send(Internal::FsOperationComplete {
@@ -19011,7 +19363,51 @@ impl Session {
                 self.start_fs_query(frame, semantic_id, semantic_slot, inbound_credit)
                     .await
             }
-            yas_wire::schema::fs::request::STAGE_WRITE => self.stage_fs_write(frame).await,
+            yas_wire::schema::fs::request::STAGE_WRITE => {
+                let Ok(request) = yas_fs_wire::StageWrite::decode(&frame.payload) else {
+                    return self
+                        .send_sensitive_result(&frame, Status::Invalid, Vec::new())
+                        .await;
+                };
+                let service = self.fs.as_ref().ok_or(())?.session.clone();
+                let internal = self.internal.clone();
+                let request_id = frame.header.request_id.ok_or(())?;
+                let (semantic_id, semantic_slot) =
+                    semantic_admission.expect("FS STAGE_WRITE is a semantic operation");
+                let opened = match service.opened(request.root_handle) {
+                    Ok(opened) => opened,
+                    Err(error) => return self.send_fs_error(&frame, error).await,
+                };
+                let task = tokio::spawn(async move {
+                    let outcome = FsOperationOutcome::StageWrite {
+                        initial_receive_credit: request.initial_receive_credit,
+                        outcome: service.prepare_stage(opened.clone(), request).await,
+                        opened,
+                        _slot: semantic_slot,
+                    };
+                    let _ = internal
+                        .send(Internal::FsOperationComplete {
+                            request_id,
+                            semantic_id,
+                            outcome,
+                        })
+                        .await;
+                    drop(inbound_credit);
+                });
+                self.pending_requests.insert(
+                    request_id,
+                    PendingRequest {
+                        family: family::FS,
+                        kind: frame.header.kind,
+                        operation: PendingOperation::Fs {
+                            semantic_id,
+                            task,
+                            committed_mutation: false,
+                        },
+                    },
+                );
+                Ok(())
+            }
             yas_wire::schema::fs::request::COMMIT => {
                 let request = match yas_fs_wire::Commit::decode(&frame.payload) {
                     Ok(request) => request,
@@ -19112,8 +19508,11 @@ impl Session {
                 let request_id = frame.header.request_id.ok_or(())?;
                 let (semantic_id, semantic_slot) =
                     semantic_admission.expect("FS APPLY is a semantic operation");
+                let body_limit =
+                    sensitive_result_body_limit(&frame.header, self.negotiated.peer_receive);
                 let task = tokio::spawn(async move {
-                    let outcome = FsOperationOutcome::Apply(service.apply(&request).await);
+                    let outcome =
+                        FsOperationOutcome::Apply(service.apply(&request, body_limit).await);
                     let _ = internal
                         .send(Internal::FsOperationComplete {
                             request_id,
@@ -19177,11 +19576,14 @@ impl Session {
             }
         };
         let request_id = frame.header.request_id.ok_or(())?;
-        let initial_receive_credit = request.initial_receive_credit();
-        let service = self.fs.as_ref().ok_or(())?.session.clone();
+        let (root_handle, initial_receive_credit) = request.root_and_credit();
+        let opened = match self.fs.as_ref().ok_or(())?.session.opened(root_handle) {
+            Ok(opened) => opened,
+            Err(error) => return self.send_fs_error(&frame, error).await,
+        };
         let internal = self.internal.clone();
         let task = tokio::spawn(async move {
-            let outcome = request.execute(service).await;
+            let outcome = request.execute(opened).await;
             let _ = internal
                 .send(Internal::FsOperationComplete {
                     request_id,
@@ -19210,31 +19612,126 @@ impl Session {
         Ok(())
     }
 
-    async fn stage_fs_write(&mut self, frame: Frame) -> Result<(), ()> {
-        let request = match yas_fs_wire::StageWrite::decode(&frame.payload) {
-            Ok(request) => request,
-            Err(_) => {
+    async fn queue_fs_write(
+        &mut self,
+        transfer_id: u32,
+        valid_frame: bool,
+        offset: u64,
+        bytes: Vec<u8>,
+        seal: bool,
+    ) -> Result<(), ()> {
+        let fs = self.fs.as_mut().ok_or(())?;
+        let transfer = fs.transfers.get_mut(&transfer_id).ok_or(())?;
+        let end = offset.checked_add(bytes.len() as u64);
+        if !valid_frame
+            || transfer.sealed
+            || offset != transfer.received
+            || bytes.len() > TRANSFER_CHUNK
+            || end.is_none_or(|end| end > transfer.granted || end > transfer.byte_len)
+            || (seal && offset != transfer.byte_len)
+        {
+            return self.reset_transfer(transfer_id, Status::Invalid).await;
+        }
+        transfer.received = end.expect("validated FS transfer end");
+        transfer.sealed = seal;
+        let staging_handle = transfer.staging_handle;
+        let session = fs.session.clone();
+        let mut batch = match session.queue_stage(staging_handle, bytes, seal) {
+            Ok(Some(batch)) => batch,
+            Ok(None) => return Ok(()),
+            Err(error) => {
                 return self
-                    .send_sensitive_result(&frame, Status::Invalid, Vec::new())
+                    .reset_transfer(transfer_id, fs_error_status(&error))
                     .await;
             }
         };
-        let info = match self.fs.as_ref().ok_or(())?.session.begin_stage(&request) {
-            Ok(info) => info,
-            Err(error) => return self.send_fs_error(&frame, error).await,
+        let receive_credit = Arc::clone(&transfer.receive_credit);
+        let internal = self.internal.clone();
+        tokio::spawn(async move {
+            // Keep queued bytes charged even if the transfer is retired
+            // before the blocking write returns.
+            let _receive_credit = receive_credit;
+            loop {
+                let (outcome, next) = match session.write_batch(staging_handle, batch).await {
+                    Ok((written, next)) => (Ok(written), next),
+                    Err(error) => (Err(fs_error_status(&error)), None),
+                };
+                // A COMMIT already admitted before disconnect may still be
+                // waiting for the queued seal. Always settle the upload.
+                let _ = internal
+                    .send(Internal::FsStageWritten {
+                        staging_handle,
+                        outcome,
+                    })
+                    .await;
+                let Some(next) = next else { return };
+                batch = next;
+            }
+        });
+        Ok(())
+    }
+
+    async fn finish_fs_write(
+        &mut self,
+        staging_handle: u64,
+        outcome: Result<u64, Status>,
+    ) -> Result<(), ()> {
+        let fs = self.fs.as_mut().ok_or(())?;
+        // A reset or successful commit can retire this stage while a completion
+        // is in flight. Its Transfer ID may already belong to another upload.
+        let Some(&transfer_id) = fs.stage_to_transfer.get(&staging_handle) else {
+            return Ok(());
         };
-        let target_window = request.initial_receive_credit.min(info.byte_len);
-        if info.byte_len != 0 && target_window == 0 {
-            self.fs
-                .as_ref()
-                .ok_or(())?
-                .session
-                .abort_stage(info.staging_handle);
-            return self
-                .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
-                .await;
+        let written = match outcome {
+            Ok(written) => written,
+            Err(status) => return self.reset_transfer(transfer_id, status).await,
+        };
+        let transfer = fs.transfers.get_mut(&transfer_id).ok_or(())?;
+        if written > transfer.received - transfer.written {
+            return self.reset_transfer(transfer_id, Status::Invalid).await;
         }
-        let receive_credit = self.inbound_credit.lease(target_window);
+        transfer.written += written;
+        // Slide the window in place. If we release it before regranting,
+        // another reader can claim the last bytes and strand this upload.
+        let desired = (transfer.byte_len - transfer.written).min(transfer.target_window);
+        let reserve = self.inbound_credit.maximum / INBOUND_WINDOW_RESERVE_DIVISOR;
+        let cumulative = transfer.written
+            + transfer
+                .receive_credit
+                .resize_on_grant_keeping(desired, reserve);
+        if cumulative > transfer.granted {
+            transfer.granted = cumulative;
+            send_event(
+                &self.out,
+                family::TRANSFER,
+                yas_wire::schema::transfer::event::CREDIT,
+                &Credit {
+                    transfer_id,
+                    cumulative_limit: cumulative,
+                },
+                &self.cancellation,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn publish_fs_stage(
+        &mut self,
+        request_id: u32,
+        initial_receive_credit: u64,
+        prepared: super::yas_fs::PreparedStage,
+    ) -> Result<(), ()> {
+        let kind = yas_wire::schema::fs::request::STAGE_WRITE;
+        let info = match self.fs.as_ref().ok_or(())?.session.publish_stage(prepared) {
+            Ok(info) => info,
+            Err(error) => return self.send_fs_error_parts(kind, request_id, error).await,
+        };
+        // The peer can request the whole file. Keep room to read other
+        // frames (including CLOSE) even before the first write finishes.
+        let target_window = initial_receive_credit.min(info.byte_len);
+        let reserve = self.inbound_credit.maximum / INBOUND_WINDOW_RESERVE_DIVISOR;
+        let receive_credit = self.inbound_credit.lease_keeping(target_window, reserve);
         let granted = receive_credit.bytes();
         if info.byte_len != 0 && granted == 0 {
             self.fs
@@ -19243,7 +19740,7 @@ impl Session {
                 .session
                 .abort_stage(info.staging_handle);
             return self
-                .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
+                .send_fs_error_parts(kind, request_id, super::yas_fs::Error::ResourceExhausted)
                 .await;
         }
         let Some(transfer_id) = self.alloc_transfer_id() else {
@@ -19253,7 +19750,7 @@ impl Session {
                 .session
                 .abort_stage(info.staging_handle);
             return self
-                .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
+                .send_fs_error_parts(kind, request_id, super::yas_fs::Error::ResourceExhausted)
                 .await;
         };
         let expires_server_ns = upload_stage_deadline()?;
@@ -19288,6 +19785,7 @@ impl Session {
         runtime.transfers.insert(
             transfer_id,
             FsStageTransfer {
+                written: 0,
                 staging_handle: info.staging_handle,
                 byte_len: info.byte_len,
                 received: 0,
@@ -19295,7 +19793,7 @@ impl Session {
                 target_window,
                 sealed: false,
                 expires_server_ns,
-                receive_credit,
+                receive_credit: Arc::new(receive_credit),
             },
         );
         let body = yas_fs_wire::StageWriteResult {
@@ -19305,8 +19803,15 @@ impl Session {
         }
         .encode()
         .map_err(|_| ())?;
-        self.send_sensitive_result_confirmed(&frame, Status::Ok, body)
-            .await
+        self.send_result_parts_confirmed_with_sensitivity(
+            family::FS,
+            kind,
+            request_id,
+            Status::Ok,
+            body,
+            true,
+        )
+        .await
     }
 
     async fn send_fs_error(&self, frame: &Frame, error: super::yas_fs::Error) -> Result<(), ()> {
@@ -19328,8 +19833,9 @@ impl Session {
         if let Some(os) = error.os_error() {
             detail.0.push(os.result_extension().map_err(|_| ())?);
         }
+        let status = fs_error_status(&error);
         let payload = ResultPrefix {
-            status: fs_error_status(&error),
+            status,
             detail,
             body: Vec::new(),
         }
@@ -19337,6 +19843,20 @@ impl Session {
         .map_err(|_| ())?;
         let mut header = FrameHeader::result(family::FS, kind, request_id);
         header.sensitive = true;
+        // A conflict can include the entire path from the incoming request.
+        // Our peer may have a smaller frame limit. Both details are optional.
+        if payload.len() > sensitive_result_payload_limit(&header, self.negotiated.peer_receive) {
+            return self
+                .send_result_parts_with_sensitivity(
+                    family::FS,
+                    kind,
+                    request_id,
+                    status,
+                    Vec::new(),
+                    true,
+                )
+                .await;
+        }
         self.out
             .send(Frame { header, payload })
             .await
@@ -19363,17 +19883,38 @@ impl Session {
                         .send_sensitive_result(&frame, Status::Unavailable, Vec::new())
                         .await;
                 };
-                let fs = self.fs.as_ref().map(|runtime| runtime.session.clone());
-                match session.open(&request, fs.as_ref()).await {
-                    Ok(result) => {
-                        let (status, body) = result_body(&result);
-                        self.send_sensitive_result(&frame, status, body).await
-                    }
-                    Err(error) => {
-                        self.send_sensitive_result(&frame, error.status, Vec::new())
-                            .await
-                    }
-                }
+                let fs = self.fs.as_ref().map(|runtime| runtime.session.roots());
+                let cwd_lookup = match request.source {
+                    yas_lsp_wire::WorkspaceSource::TerminalCwd {
+                        terminal_handle, ..
+                    } => Some(self.track_terminal_cwd(terminal_handle)),
+                    _ => None,
+                };
+                // A later terminal CLOSE waits for this lookup. Capture the
+                // cwd before waiting for a worker, just as for Git DISCOVER.
+                let capture = async move {
+                    let cwd = if let Some(lookup) = cwd_lookup {
+                        let source = session.resolve_source(&request.source, None).await;
+                        drop(lookup);
+                        Some(source)
+                    } else {
+                        None
+                    };
+                    (session, request, cwd)
+                };
+                self.start_lsp_operation(
+                    frame,
+                    inbound_credit,
+                    capture,
+                    move |(session, request, cwd), cancel| async move {
+                        LspOutcome::Open(
+                            session
+                                .prepare_open(&request, fs.as_ref(), cwd, cancel)
+                                .await,
+                        )
+                    },
+                )
+                .await
             }
             yas_lsp_wire::request_kind::CLOSE => {
                 let request = match yas_lsp_wire::Close::decode(&frame.payload) {
@@ -19436,7 +19977,37 @@ impl Session {
             }
             yas_lsp_wire::request_kind::WATCH => self.start_lsp_watch(frame).await,
             yas_lsp_wire::request_kind::UNWATCH => self.unwatch(frame).await,
-            yas_lsp_wire::request_kind::QUERY => self.query_lsp(frame).await,
+            yas_lsp_wire::request_kind::QUERY => {
+                let Ok(request) = yas_lsp_wire::Query::decode(&frame.payload) else {
+                    return self
+                        .send_sensitive_result(&frame, Status::Invalid, Vec::new())
+                        .await;
+                };
+                let session = self.lsp.as_ref().ok_or(())?.session.clone();
+                // Take the revision before spawning. The next frame may
+                // update an overlay before the worker gets its first poll.
+                let snapshot = match session.query_snapshot(request.workspace_handle) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        return self
+                            .send_sensitive_result(&frame, error.status, Vec::new())
+                            .await;
+                    }
+                };
+                self.start_lsp_operation(
+                    frame,
+                    inbound_credit,
+                    std::future::ready(()),
+                    move |(), cancel| async move {
+                        let result = match session.query(&request, &snapshot, cancel).await {
+                            Ok(pending) => pending.finish().await,
+                            Err(error) => Err(error),
+                        };
+                        LspOutcome::Query(request.initial_receive_credit, snapshot, result)
+                    },
+                )
+                .await
+            }
             yas_lsp_wire::request_kind::BUFFER_PUT => {
                 let request = match yas_lsp_wire::BufferPut::decode(&frame.payload) {
                     Ok(request) => request,
@@ -19682,64 +20253,151 @@ impl Session {
         Ok(())
     }
 
-    async fn query_lsp(&mut self, frame: Frame) -> Result<(), ()> {
-        let request = match yas_lsp_wire::Query::decode(&frame.payload) {
-            Ok(request) => request,
-            Err(_) => {
-                return self
-                    .send_sensitive_result(&frame, Status::Invalid, Vec::new())
-                    .await;
+    async fn start_lsp_operation<
+        P: Send + 'static,
+        F: Future<Output = LspOutcome> + Send + 'static,
+    >(
+        &mut self,
+        frame: Frame,
+        inbound_credit: Option<CreditLease>,
+        capture: impl Future<Output = P> + Send + 'static,
+        operation: impl FnOnce(P, ConnectionCancellation) -> F + Send + 'static,
+    ) -> Result<(), ()> {
+        let request_id = frame.header.request_id.ok_or(())?;
+        let kind = frame.header.kind;
+        let slots = self.lsp.as_ref().ok_or(())?.slots.clone();
+        // CANCEL retires the request immediately. A worker finishing a
+        // blocking read still holds its permit, so queue its replacement.
+        let live = self
+            .pending_requests
+            .values()
+            .filter(|pending| matches!(pending.operation, PendingOperation::Lsp { .. }))
+            .count();
+        if live >= yas_lsp_wire::Limits::HARD.max_concurrent_queries as usize {
+            return self
+                .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
+                .await;
+        }
+        let cancel = ConnectionCancellation::default();
+        let worker_cancel = cancel.clone();
+        let internal = self.internal.clone();
+        let task = tokio::spawn(async move {
+            let frame = Frame {
+                header: frame.header,
+                payload: Vec::new(),
+            };
+            let captured = tokio::select! {
+                biased;
+                _ = worker_cancel.cancelled() => return,
+                captured = capture => captured,
+            };
+            let slot = tokio::select! {
+                biased;
+                _ = worker_cancel.cancelled() => return,
+                slot = slots.acquire_owned() => match slot {
+                    Ok(slot) => slot,
+                    Err(_) => return,
+                },
+            };
+            let result = operation(captured, worker_cancel).await;
+            let _ = internal
+                .send(Internal::LspComplete {
+                    frame,
+                    task_id: tokio::task::id(),
+                    result,
+                })
+                .await;
+            drop(inbound_credit);
+            drop(slot);
+        });
+        self.pending_requests.insert(
+            request_id,
+            PendingRequest {
+                family: family::LSP,
+                kind,
+                operation: PendingOperation::Lsp { task, cancel },
+            },
+        );
+        Ok(())
+    }
+
+    async fn finish_lsp_operation(
+        &mut self,
+        frame: Frame,
+        task_id: tokio::task::Id,
+        result: LspOutcome,
+    ) -> Result<(), ()> {
+        let request_id = frame.header.request_id.ok_or(())?;
+        if self.take_task_request(request_id, task_id).is_none() {
+            return Ok(());
+        }
+        let body_limit = sensitive_result_body_limit(&frame.header, self.negotiated.peer_receive);
+        let (initial_receive_credit, data) = match result {
+            LspOutcome::Open(Ok(open)) => {
+                let (status, body) = bounded_result_body(&open.result, body_limit);
+                if status.is_ok()
+                    && let Err(error) = self.lsp.as_ref().ok_or(())?.session.publish_open(open)
+                {
+                    return self
+                        .send_sensitive_result(&frame, error.status, Vec::new())
+                        .await;
+                }
+                return self.send_sensitive_result(&frame, status, body).await;
             }
-        };
-        let session = self.lsp.as_ref().ok_or(())?.session.clone();
-        let pending = match session.query(&request) {
-            Ok(pending) => pending,
-            Err(error) => {
+            LspOutcome::Open(Err(error)) => {
                 return self
                     .send_sensitive_result(&frame, error.status, Vec::new())
                     .await;
             }
-        };
-        let data = match pending.finish().await {
-            Ok(data) => data,
-            Err(error) => {
-                return self
-                    .send_sensitive_result(&frame, error.status, Vec::new())
-                    .await;
+            // BUFFER_PUT or CLOSE can run while the completed reply is queued.
+            LspOutcome::Query(credit, snapshot, result) => {
+                match result.and_then(|data| snapshot.validate_reply(data)) {
+                    Ok(data) => (credit, data),
+                    Err(error) => {
+                        return self
+                            .send_sensitive_result(&frame, error.status, Vec::new())
+                            .await;
+                    }
+                }
             }
         };
-        let encoded = data
-            .records
-            .iter()
-            .map(yas_lsp_wire::QueryRecord::encode_typed)
-            .collect::<Result<Vec<_>, _>>()
-            .and_then(|records| {
-                let messages = records
-                    .iter()
-                    .map(yas_lsp_wire::TypedRecord::encode_message)
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok((records, messages))
-            });
-        let (records, messages) = match encoded {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                eprintln!("native YAS LSP QUERY page failed to encode: {error}");
+        // LSP adds a length-prefixed detail string to the inline envelope.
+        let inline_limit = inline_query_limit(body_limit, data.next_cursor.len())
+            .saturating_sub(4 + data.detail.len());
+        let mut records = Vec::with_capacity(data.records.len());
+        let mut record_bytes = 0;
+        for record in data.records {
+            let Ok(record) = record.encode_typed() else {
                 return self
                     .send_sensitive_result(&frame, Status::Internal, Vec::new())
                     .await;
+            };
+            // Typed records carry a u32 length, u16 kind and u16 flags.
+            record_bytes += 8 + record.body.len();
+            if record_bytes > yas_lsp_wire::MAX_QUERY_BYTES
+                || records.len() >= yas_lsp_wire::MAX_QUERY_RECORDS
+            {
+                return self
+                    .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
+                    .await;
             }
-        };
-        let inline_bytes = messages.iter().map(Vec::len).sum::<usize>();
-        let inline_limit = usize::try_from(self.negotiated.peer_receive.max_decoded)
-            .unwrap_or(usize::MAX)
-            .saturating_sub(1024)
-            .min(yas_lsp_wire::MAX_QUERY_BYTES);
+            records.push(record);
+        }
         let mut transfer = None;
-        let delivery = if inline_bytes <= inline_limit {
+        let delivery = if record_bytes <= inline_limit {
             yas_lsp_wire::PageDelivery::Inline(records)
         } else {
+            let Ok(messages) = records
+                .iter()
+                .map(yas_lsp_wire::TypedRecord::encode_message)
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return self
+                    .send_sensitive_result(&frame, Status::Internal, Vec::new())
+                    .await;
+            };
             let Some((descriptor, control)) = self.start_outbound_message_transfer(
-                request.initial_receive_credit,
+                initial_receive_credit,
                 family::LSP,
                 yas_wire::schema::lsp::QUERY_CONTENT_KIND as u16,
                 yas_lsp_wire::VERSION,
@@ -19750,29 +20408,39 @@ impl Session {
                     .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
                     .await;
             };
+            // MESSAGE credit is returned only after a complete record.
+            if messages
+                .iter()
+                .any(|message| message.len() as u64 > descriptor.sender_send_credit)
+            {
+                self.abort_transfer(descriptor.transfer_id);
+                return self
+                    .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
+                    .await;
+            }
             transfer = Some((descriptor.transfer_id, messages, control));
             yas_lsp_wire::PageDelivery::Transfer(descriptor)
         };
-        let body = yas_lsp_wire::QueryPage {
-            query_status: data.query_status,
-            flags: data.flags,
-            detail: data.detail,
-            next_cursor: data.next_cursor,
-            total_hint: data.total_hint,
-            delivery,
-            extensions: Extensions::default(),
-        }
-        .encode()
-        .map_err(|_| ())?;
-        if self
-            .send_sensitive_result_confirmed(&frame, Status::Ok, body)
-            .await
-            .is_err()
-        {
+        let (status, body) = bounded_result_body(
+            &yas_lsp_wire::QueryPage {
+                query_status: data.query_status,
+                flags: data.flags,
+                detail: data.detail,
+                next_cursor: data.next_cursor,
+                total_hint: data.total_hint,
+                delivery,
+                extensions: Extensions::default(),
+            },
+            body_limit,
+        );
+        let sent = self
+            .send_sensitive_result_confirmed(&frame, status, body)
+            .await;
+        if !status.is_ok() || sent.is_err() {
             if let Some((transfer_id, _, _)) = transfer {
                 self.abort_transfer(transfer_id);
             }
-            return Err(());
+            return sent;
         }
         if let Some((transfer_id, messages, control)) = transfer {
             spawn_message_transfer(
@@ -20499,33 +21167,18 @@ impl Session {
         Ok(())
     }
 
-    async fn handle_git_request(&mut self, frame: Frame) -> Result<(), ()> {
+    async fn handle_git_request(
+        &mut self,
+        frame: Frame,
+        inbound_credit: Option<CreditLease>,
+    ) -> Result<(), ()> {
         match frame.header.kind {
-            yas_git_wire::request_kind::OPEN => {
-                let request = match yas_git_wire::Open::decode(&frame.payload) {
-                    Ok(request) => request,
-                    Err(_) => {
-                        return self
-                            .send_sensitive_result(&frame, Status::Invalid, Vec::new())
-                            .await;
-                    }
-                };
-                let Some(session) = self.git.as_ref().map(|runtime| runtime.session.clone()) else {
-                    return self
-                        .send_sensitive_result(&frame, Status::Unavailable, Vec::new())
-                        .await;
-                };
-                let fs = self.fs.as_ref().map(|runtime| runtime.session.clone());
-                match session.open(&request, fs.as_ref()).await {
-                    Ok(result) => {
-                        let (status, body) = result_body(&result);
-                        self.send_sensitive_result(&frame, status, body).await
-                    }
-                    Err(error) => {
-                        self.send_sensitive_result(&frame, error.status, Vec::new())
-                            .await
-                    }
-                }
+            yas_git_wire::request_kind::OPEN
+            | yas_git_wire::request_kind::WATCH
+            | yas_git_wire::request_kind::WATCH_QUERY
+            | yas_git_wire::request_kind::QUERY
+            | yas_git_wire::request_kind::FETCH => {
+                self.start_git_operation(frame, inbound_credit).await
             }
             yas_git_wire::request_kind::CLOSE => {
                 let request = match yas_git_wire::Close::decode(&frame.payload) {
@@ -20585,87 +21238,8 @@ impl Session {
                 self.send_sensitive_result(&frame, Status::Ok, Vec::new())
                     .await
             }
-            yas_git_wire::request_kind::WATCH => self.start_git_watch(frame).await,
             yas_git_wire::request_kind::UNWATCH => self.unwatch(frame).await,
-            yas_git_wire::request_kind::QUERY => self.query_git(frame).await,
-            yas_git_wire::request_kind::WATCH_QUERY => self.start_git_query_watch(frame).await,
             yas_git_wire::request_kind::UNWATCH_QUERY => self.unwatch_git_query(frame).await,
-            yas_git_wire::request_kind::FETCH => {
-                let request = match yas_git_wire::Fetch::decode(&frame.payload) {
-                    Ok(request) => request,
-                    Err(_) => {
-                        return self
-                            .send_sensitive_result(&frame, Status::Invalid, Vec::new())
-                            .await;
-                    }
-                };
-                let session = self.git.as_ref().ok_or(())?.session.clone();
-                let cancel = session.cancel_token();
-                send_event_with_sensitivity(
-                    &self.out,
-                    family::GIT,
-                    yas_git_wire::event_kind::PROGRESS,
-                    &yas_git_wire::Progress {
-                        operation_id: request.operation_id,
-                        phase: yas_wire::schema::git::PROGRESS_CONNECTING as u8,
-                        flags: 0,
-                        current: 0,
-                        total: 0,
-                        message: "starting fetch".to_owned(),
-                    },
-                    &self.cancellation,
-                    true,
-                )
-                .await?;
-                match session.fetch(&request, cancel).await {
-                    Ok(result) => {
-                        let completed = result.refs.len() as u64;
-                        send_event_with_sensitivity(
-                            &self.out,
-                            family::GIT,
-                            yas_git_wire::event_kind::PROGRESS,
-                            &yas_git_wire::Progress {
-                                operation_id: request.operation_id,
-                                phase: yas_wire::schema::git::PROGRESS_UPDATE_REFS as u8,
-                                flags: (yas_wire::schema::git::PROGRESS_TOTAL_KNOWN
-                                    | yas_wire::schema::git::PROGRESS_DONE)
-                                    as u8,
-                                current: completed,
-                                total: completed,
-                                message: "fetch complete".to_owned(),
-                            },
-                            &self.cancellation,
-                            true,
-                        )
-                        .await?;
-                        let (status, body) = result_body(&result);
-                        self.send_sensitive_result(&frame, status, body).await
-                    }
-                    Err(error) => {
-                        send_event_with_sensitivity(
-                            &self.out,
-                            family::GIT,
-                            yas_git_wire::event_kind::PROGRESS,
-                            &yas_git_wire::Progress {
-                                operation_id: request.operation_id,
-                                phase: yas_wire::schema::git::PROGRESS_UPDATE_REFS as u8,
-                                flags: yas_wire::schema::git::PROGRESS_DONE as u8,
-                                current: 0,
-                                total: 0,
-                                message: truncate_utf8(
-                                    &error.detail,
-                                    yas_wire::schema::git::MAX_PROGRESS_MESSAGE_BYTES as usize,
-                                ),
-                            },
-                            &self.cancellation,
-                            true,
-                        )
-                        .await?;
-                        self.send_sensitive_result(&frame, error.status, Vec::new())
-                            .await
-                    }
-                }
-            }
             _ => {
                 self.send_sensitive_result(&frame, Status::Unsupported, Vec::new())
                     .await
@@ -20673,15 +21247,12 @@ impl Session {
         }
     }
 
-    async fn start_git_watch(&mut self, frame: Frame) -> Result<(), ()> {
-        let request = match yas_git_wire::Watch::decode(&frame.payload) {
-            Ok(request) => request,
-            Err(_) => {
-                return self
-                    .send_sensitive_result(&frame, Status::Invalid, Vec::new())
-                    .await;
-            }
-        };
+    async fn finish_git_watch(
+        &mut self,
+        frame: Frame,
+        request: yas_git_wire::Watch,
+        watch: super::yas_git_adapter::Watch,
+    ) -> Result<(), ()> {
         if self.watchers.len() >= self.watch_limit() {
             return self
                 .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
@@ -20694,8 +21265,9 @@ impl Session {
         };
         let options = request.options().map_err(|_| ())?;
         let session = self.git.as_ref().ok_or(())?.session.clone();
-        let watch = match session.watch(request.repository_handle, request.datasets, &options) {
-            Ok(watch) => watch,
+        // A CLOSE may have won while the engine was attaching.
+        let path = match session.repository_path(request.repository_handle) {
+            Ok(path) => path,
             Err(error) => {
                 return self
                     .send_sensitive_result(&frame, error.status, Vec::new())
@@ -20736,9 +21308,7 @@ impl Session {
             subscription_id,
             &request,
             &options,
-            session
-                .repository_path(request.repository_handle)
-                .map_err(|_| ())?,
+            path,
         ));
         let journal = self.watch_journal(info.clone(), |callback| watch.observe_events(callback));
         let task = tokio::spawn(run_git_watch(
@@ -20770,20 +21340,12 @@ impl Session {
         Ok(())
     }
 
-    async fn start_git_query_watch(&mut self, frame: Frame) -> Result<(), ()> {
-        let request = match yas_git_wire::WatchQuery::decode(&frame.payload) {
-            Ok(request) => request,
-            Err(_) => {
-                return self
-                    .send_sensitive_result(&frame, Status::Invalid, Vec::new())
-                    .await;
-            }
-        };
-        if request.options().is_err() {
-            return self
-                .send_sensitive_result(&frame, Status::Unsupported, Vec::new())
-                .await;
-        }
+    async fn finish_git_query_watch(
+        &mut self,
+        frame: Frame,
+        request: yas_git_wire::WatchQuery,
+        watch: super::yas_git_adapter::QueryWatch,
+    ) -> Result<(), ()> {
         let per_repository = self
             .git
             .as_ref()
@@ -20812,9 +21374,8 @@ impl Session {
                 .await;
         };
         let session = self.git.as_ref().ok_or(())?.session.clone();
-        let fs = self.fs.as_ref().map(|runtime| runtime.session.clone());
-        let watch = match session.watch_query(&request, fs.as_ref()).await {
-            Ok(watch) => watch,
+        let path = match session.repository_path(request.repository_handle) {
+            Ok(path) => path,
             Err(error) => {
                 return self
                     .send_sensitive_result(&frame, error.status, Vec::new())
@@ -20850,9 +21411,7 @@ impl Session {
         let info = Arc::new(super::watch_diagnostics::WatchInfo::query(
             subscription_id,
             &request,
-            session
-                .repository_path(request.repository_handle)
-                .map_err(|_| ())?,
+            path,
         ));
         let journal = self.watch_journal(info.clone(), |callback| watch.observe_events(callback));
         let task = tokio::spawn(run_git_query_watch(
@@ -20919,26 +21478,290 @@ impl Session {
             .await
     }
 
-    async fn query_git(&mut self, frame: Frame) -> Result<(), ()> {
-        let request = match yas_git_wire::Query::decode(&frame.payload) {
-            Ok(request) => request,
-            Err(_) => {
+    async fn start_git_operation(
+        &mut self,
+        mut frame: Frame,
+        inbound_credit: Option<CreditLease>,
+    ) -> Result<(), ()> {
+        use yas_git_wire::request_kind::{FETCH, QUERY};
+        let Some(git) = self.git.as_ref() else {
+            return self
+                .send_sensitive_result(&frame, Status::Unavailable, Vec::new())
+                .await;
+        };
+        let fetch = if frame.header.kind == FETCH {
+            let Ok(request) = yas_git_wire::Fetch::decode(&frame.payload) else {
                 return self
                     .send_sensitive_result(&frame, Status::Invalid, Vec::new())
                     .await;
+            };
+            // Concurrent FETCHes share a progress stream keyed by operation ID.
+            // A retry must not run a second mutation or emit a second stream.
+            for pending in self.pending_requests.values() {
+                if let PendingOperation::Git {
+                    fetch: Some(other), ..
+                } = &pending.operation
+                    && other.request.operation_id == request.operation_id
+                {
+                    let status = if other.request == request {
+                        Status::Busy
+                    } else {
+                        Status::Conflict
+                    };
+                    return self.send_sensitive_result(&frame, status, Vec::new()).await;
+                }
+            }
+            match git.session.prepare_fetch(request) {
+                Ok(fetch) => Some(Arc::new(fetch)),
+                Err(error) => {
+                    return self
+                        .send_sensitive_result(&frame, error.status, Vec::new())
+                        .await;
+                }
+            }
+        } else {
+            None
+        };
+        let slots = match frame.header.kind {
+            QUERY => &git.query_slots,
+            FETCH => &git.fetch_slots,
+            _ => &git.setup_slots,
+        };
+        let slots = slots.clone();
+        let slot = slots.clone().try_acquire_owned().ok();
+        // A cancelled query keeps its slot until its worker stops, but the
+        // peer has already counted it out. Only live queries use up the
+        // negotiated limit. The rest wait for a worker to finish.
+        let queries = self
+            .pending_requests
+            .values()
+            .filter(|pending| pending.family == family::GIT && pending.kind == QUERY)
+            .count();
+        // A worker can become free before a previously queued query gets
+        // its next poll. That queued query still counts toward the limit.
+        if (frame.header.kind == QUERY
+            && queries >= yas_git_wire::Limits::HARD.max_concurrent_queries as usize)
+            || (frame.header.kind != QUERY && slot.is_none())
+        {
+            return self
+                .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
+                .await;
+        }
+        let (waiting, cancelled) = oneshot::channel();
+        let request_id = frame.header.request_id.ok_or(())?;
+        let session = git.session.clone();
+        let fs = self.fs.as_ref().map(|runtime| runtime.session.roots());
+        let mut request = if let Some(fetch) = &fetch {
+            GitRequest::Fetch(Arc::clone(fetch))
+        } else {
+            match GitRequest::prepare_read(&frame, &session) {
+                Ok(request) => request,
+                Err(status) => return self.send_sensitive_result(&frame, status, Vec::new()).await,
             }
         };
-        let session = self.git.as_ref().ok_or(())?.session.clone();
-        let fs = self.fs.as_ref().map(|runtime| runtime.session.clone());
+        frame.payload = Vec::new();
+        let lookup = match request.source() {
+            Some(yas_git_wire::RepositorySource::TerminalCwd {
+                terminal_handle, ..
+            }) => Some(self.track_terminal_cwd(*terminal_handle)),
+            _ => None,
+        };
         let cancel = session.cancel_token();
-        let data = match session.query(&request, fs.as_ref(), cancel).await {
-            Ok(data) => data,
-            Err(error) => {
+        self.pending_requests.insert(
+            request_id,
+            PendingRequest {
+                family: family::GIT,
+                kind: frame.header.kind,
+                operation: PendingOperation::Git {
+                    cancel: cancel.clone(),
+                    // Git can update refs before the subprocess exits.
+                    fetch,
+                    _waiting: waiting,
+                },
+            },
+        );
+        // Keep reading pings, ACKs and CANCEL while blocking workers run.
+        // A cancelled operation keeps its slot until the work actually ends.
+        let internal = self.internal.clone();
+        let out = self.out.clone();
+        let cancellation = self.cancellation.clone();
+        let peer = self.negotiated.peer_receive;
+        tokio::spawn(async move {
+            // A terminal can close while DISCOVER is waiting for a worker.
+            // Never make CLOSE wait for a query slot. Releasing that slot
+            // may require the dispatcher to handle an earlier completion.
+            let captured = if let (Some(lookup), Some(source)) = (lookup, request.source()) {
+                let result = if cancel.is_cancelled() {
+                    Err(Status::Cancelled)
+                } else {
+                    session
+                        .capture_terminal_source(source)
+                        .await
+                        .map_err(|error| error.status)
+                };
+                drop(lookup);
+                result
+            } else {
+                Ok(())
+            };
+            let slot = match slot {
+                Some(slot) => slot,
+                None => tokio::select! {
+                    biased;
+                    _ = cancelled => return,
+                    slot = slots.acquire_owned() => match slot {
+                        Ok(slot) => slot,
+                        Err(_) => return,
+                    },
+                },
+            };
+            let outcome = if let Err(status) = captured {
+                Err(status)
+            } else {
+                run_git_operation(
+                    request,
+                    yas_git::native::QueryDelivery {
+                        inline_bytes: inline_query_limit(
+                            sensitive_result_body_limit(&frame.header, peer),
+                            0,
+                        ),
+                        transfer_bytes: peer.max_buffered.min(yas_git_wire::MAX_QUERY_BYTES as u64)
+                            as usize,
+                    },
+                    session,
+                    fs.as_ref(),
+                    cancel.clone(),
+                    &out,
+                    &cancellation,
+                )
+                .await
+            };
+            drop(inbound_credit);
+            let _ = internal
+                .send(Internal::GitComplete {
+                    frame,
+                    cancel,
+                    outcome: Box::new(outcome),
+                    _slot: slot,
+                })
+                .await;
+        });
+        Ok(())
+    }
+
+    async fn finish_git_operation(
+        &mut self,
+        frame: Frame,
+        outcome: Result<GitCompletion, Status>,
+    ) -> Result<(), ()> {
+        let (status, body) = match outcome {
+            Err(status) => (status, Vec::new()),
+            Ok(GitCompletion::Open(opened)) => {
+                let body_limit =
+                    sensitive_result_body_limit(&frame.header, self.negotiated.peer_receive);
+                let session = &self.git.as_ref().ok_or(())?.session;
+                match session.publish_open(opened, body_limit) {
+                    Ok(body) => (Status::Ok, body),
+                    Err(error) => (error.status, Vec::new()),
+                }
+            }
+            Ok(GitCompletion::Watch(request, watch)) => {
+                return self.finish_git_watch(frame, request, watch).await;
+            }
+            Ok(GitCompletion::WatchQuery(ready)) => {
+                let (request, watch) = *ready;
+                return self.finish_git_query_watch(frame, request, watch).await;
+            }
+            Ok(GitCompletion::Query {
+                initial_receive_credit,
+                data,
+            }) => {
                 return self
-                    .send_sensitive_result(&frame, error.status, Vec::new())
+                    .finish_git_query(frame, initial_receive_credit, data)
                     .await;
             }
+            Ok(GitCompletion::Fetch {
+                operation_id,
+                outcome,
+            }) => {
+                // Progress carries a 16-byte operation ID, phase/flags,
+                // reserved field, two counters and a length-prefixed string.
+                let message_limit = (self.negotiated.peer_receive.max_frame as usize)
+                    .saturating_sub(
+                        yas_wire::schema::transport::EVENT_HEADER_BYTES + 16 + 4 + 16 + 2,
+                    )
+                    .min(yas_wire::schema::git::MAX_PROGRESS_MESSAGE_BYTES as usize);
+                let (completed, flags, message, result) = match outcome {
+                    Ok(result) => {
+                        // FETCH may already have updated the refs. Report
+                        // completion even if the ref list cannot be delivered.
+                        let body_limit = sensitive_result_body_limit(
+                            &frame.header,
+                            self.negotiated.peer_receive,
+                        );
+                        let (message, result_body) =
+                            match super::yas_git_adapter::encode_single_result(&result, body_limit)
+                            {
+                                Ok(body) => ("fetch complete", (Status::Ok, body)),
+                                Err(error) => (
+                                    "fetch complete, ref list unavailable",
+                                    (error.status, Vec::new()),
+                                ),
+                            };
+                        (
+                            result.refs.len() as u64,
+                            yas_wire::schema::git::PROGRESS_TOTAL_KNOWN,
+                            message.to_owned(),
+                            result_body,
+                        )
+                    }
+                    Err(error) => (
+                        0,
+                        0,
+                        truncate_utf8(&error.detail, message_limit),
+                        (error.status, Vec::new()),
+                    ),
+                };
+                send_event_with_sensitivity(
+                    &self.out,
+                    family::GIT,
+                    yas_git_wire::event_kind::PROGRESS,
+                    &yas_git_wire::Progress {
+                        operation_id,
+                        phase: yas_wire::schema::git::PROGRESS_UPDATE_REFS as u8,
+                        flags: (flags | yas_wire::schema::git::PROGRESS_DONE) as u8,
+                        current: completed,
+                        total: completed,
+                        message,
+                    },
+                    &self.cancellation,
+                    true,
+                )
+                .await?;
+                result
+            }
         };
+        self.send_sensitive_result(&frame, status, body).await
+    }
+
+    async fn finish_git_query(
+        &mut self,
+        frame: Frame,
+        initial_receive_credit: u64,
+        data: super::yas_git_adapter::QueryData,
+    ) -> Result<(), ()> {
+        if data.records.len() > yas_git_wire::MAX_QUERY_RECORDS {
+            return self
+                .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
+                .await;
+        }
+        let Ok(cursor) = data.next_cursor.encode() else {
+            return self
+                .send_sensitive_result(&frame, Status::Internal, Vec::new())
+                .await;
+        };
+        let body_limit = sensitive_result_body_limit(&frame.header, self.negotiated.peer_receive);
+        let inline_limit = inline_query_limit(body_limit, cursor.len());
         let mut records = Vec::with_capacity(data.records.len());
         let mut content_transfers = Vec::new();
         for item in data.records {
@@ -20949,31 +21772,29 @@ impl Session {
                         .offset
                         .checked_add(content.bytes.len() as u64)
                         .ok_or(())?;
-                    let (content_kind, delivery) = if content.bytes.len()
+                    let content_kind = match content.kind {
+                        super::yas_git_adapter::ContentKind::Blob => {
+                            yas_wire::schema::git::BLOB_CONTENT_KIND as u16
+                        }
+                        super::yas_git_adapter::ContentKind::Patch => {
+                            yas_wire::schema::git::PATCH_CONTENT_KIND as u16
+                        }
+                    };
+                    // BLOB and PATCH_TEXT each return a single record. If it
+                    // won't fit inline, stream bytes directly so a receiver
+                    // can return credit before consuming the whole object.
+                    // Typed header, object ID, size and offsets, delivery and length.
+                    let overhead = 8 + 4 + content.object.bytes.len() + 3 * 8 + 4 + 4;
+                    let delivery = if content.bytes.len()
                         <= yas_wire::schema::git::MAX_INLINE_BYTES as usize
+                        && overhead + content.bytes.len() <= inline_limit
                     {
-                        let kind = match content.kind {
-                            super::yas_git_adapter::ContentKind::Blob => {
-                                yas_wire::schema::git::BLOB_CONTENT_KIND as u16
-                            }
-                            super::yas_git_adapter::ContentKind::Patch => {
-                                yas_wire::schema::git::PATCH_CONTENT_KIND as u16
-                            }
-                        };
-                        (kind, yas_git_wire::ContentDelivery::Inline(content.bytes))
+                        yas_git_wire::ContentDelivery::Inline(content.bytes)
                     } else {
-                        let kind = match content.kind {
-                            super::yas_git_adapter::ContentKind::Blob => {
-                                yas_wire::schema::git::BLOB_CONTENT_KIND as u16
-                            }
-                            super::yas_git_adapter::ContentKind::Patch => {
-                                yas_wire::schema::git::PATCH_CONTENT_KIND as u16
-                            }
-                        };
                         let Some((descriptor, control)) = self.start_outbound_byte_transfer(
-                            request.initial_receive_credit,
+                            initial_receive_credit,
                             family::GIT,
-                            kind,
+                            content_kind,
                             true,
                         ) else {
                             for (transfer_id, _, _) in content_transfers {
@@ -20988,7 +21809,7 @@ impl Session {
                                 .await;
                         };
                         content_transfers.push((descriptor.transfer_id, content.bytes, control));
-                        (kind, yas_git_wire::ContentDelivery::Transfer(descriptor))
+                        yas_git_wire::ContentDelivery::Transfer(descriptor)
                     };
                     let value = yas_git_wire::ContentRecord {
                         object: content.object,
@@ -21006,18 +21827,11 @@ impl Session {
             };
             records.push(record);
         }
-        let encoded = records
+        let records = match records
             .iter()
             .map(yas_git_wire::QueryRecord::encode_typed)
             .collect::<Result<Vec<_>, _>>()
-            .and_then(|records| {
-                let messages = records
-                    .iter()
-                    .map(yas_git_wire::TypedRecord::encode_message)
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok((records, messages))
-            });
-        let (records, messages) = match encoded {
+        {
             Ok(encoded) => encoded,
             Err(error) => {
                 eprintln!("native YAS Git QUERY page failed to encode: {error}");
@@ -21029,59 +21843,92 @@ impl Session {
                     .await;
             }
         };
-        let inline_bytes = messages.iter().map(Vec::len).sum::<usize>();
-        let inline_limit = usize::try_from(self.negotiated.peer_receive.max_decoded)
-            .unwrap_or(usize::MAX)
-            .saturating_sub(1024)
-            .min(yas_git_wire::MAX_QUERY_BYTES);
+        // Count the typed record headers and bodies without building a
+        // second copy of every inline patch row as a standalone MESSAGE.
+        let inline_bytes = records.iter().map(|r| 8 + r.body.len()).sum::<usize>();
         let mut page_transfer = None;
-        let delivery = if inline_bytes <= inline_limit {
-            yas_git_wire::PageDelivery::Inline(records)
-        } else {
-            let Some((descriptor, control)) = self.start_outbound_message_transfer(
-                request.initial_receive_credit,
-                family::GIT,
-                yas_wire::schema::git::QUERY_CONTENT_KIND as u16,
-                yas_git_wire::VERSION,
-                yas_git_wire::MAX_QUERY_BYTES as u64,
-                true,
-            ) else {
-                for (transfer_id, _, _) in content_transfers {
-                    self.abort_transfer(transfer_id);
+        let delivery =
+            if inline_bytes <= inline_limit && inline_bytes <= yas_git_wire::MAX_QUERY_BYTES {
+                yas_git_wire::PageDelivery::Inline(records)
+            } else {
+                if inline_bytes > yas_git_wire::MAX_QUERY_BYTES {
+                    for (transfer_id, _, _) in content_transfers {
+                        self.abort_transfer(transfer_id);
+                    }
+                    return self
+                        .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
+                        .await;
                 }
-                return self
-                    .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
-                    .await;
+                let Ok(messages) = records
+                    .iter()
+                    .map(yas_git_wire::TypedRecord::encode_message)
+                    .collect::<Result<Vec<_>, _>>()
+                else {
+                    for (transfer_id, _, _) in content_transfers {
+                        self.abort_transfer(transfer_id);
+                    }
+                    return self
+                        .send_sensitive_result(&frame, Status::Internal, Vec::new())
+                        .await;
+                };
+                let Some((descriptor, control)) = self.start_outbound_message_transfer(
+                    initial_receive_credit,
+                    family::GIT,
+                    yas_wire::schema::git::QUERY_CONTENT_KIND as u16,
+                    yas_git_wire::VERSION,
+                    yas_git_wire::MAX_QUERY_BYTES as u64,
+                    true,
+                ) else {
+                    for (transfer_id, _, _) in content_transfers {
+                        self.abort_transfer(transfer_id);
+                    }
+                    return self
+                        .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
+                        .await;
+                };
+                // Other transfers can reduce the actual grant below the
+                // requested window. The peer must be able to finish a record.
+                if messages
+                    .iter()
+                    .any(|message| message.len() as u64 > descriptor.sender_send_credit)
+                {
+                    self.abort_transfer(descriptor.transfer_id);
+                    for (transfer_id, _, _) in content_transfers {
+                        self.abort_transfer(transfer_id);
+                    }
+                    return self
+                        .send_sensitive_result(&frame, Status::ResourceExhausted, Vec::new())
+                        .await;
+                }
+                page_transfer = Some((descriptor.transfer_id, messages, control));
+                yas_git_wire::PageDelivery::Transfer(descriptor)
             };
-            page_transfer = Some((descriptor.transfer_id, messages, control));
-            yas_git_wire::PageDelivery::Transfer(descriptor)
-        };
         let flags = if matches!(data.next_cursor, yas_git_wire::QueryCursor::Start) {
             0
         } else {
             yas_wire::schema::git::QUERY_PAGE_MORE as u16
         };
-        let body = yas_git_wire::QueryPage {
-            next_cursor: data.next_cursor,
-            total_hint: data.total_hint,
-            flags,
-            delivery,
-            extensions: Extensions::default(),
-        }
-        .encode()
-        .map_err(|_| ())?;
-        if self
-            .send_sensitive_result_confirmed(&frame, Status::Ok, body)
-            .await
-            .is_err()
-        {
+        let (status, body) = bounded_result_body(
+            &yas_git_wire::QueryPage {
+                next_cursor: data.next_cursor,
+                total_hint: data.total_hint,
+                flags,
+                delivery,
+                extensions: Extensions::default(),
+            },
+            body_limit,
+        );
+        let sent = self
+            .send_sensitive_result_confirmed(&frame, status, body)
+            .await;
+        if !status.is_ok() || sent.is_err() {
             for (transfer_id, _, _) in content_transfers {
                 self.abort_transfer(transfer_id);
             }
             if let Some((transfer_id, _, _)) = page_transfer {
                 self.abort_transfer(transfer_id);
             }
-            return Err(());
+            return sent;
         }
         if let Some((transfer_id, messages, control)) = page_transfer {
             let page_published = spawn_message_transfer_confirmed(
@@ -23226,55 +24073,14 @@ impl Session {
                     .as_ref()
                     .is_some_and(|fs| fs.transfer_to_stage.contains_key(&data.transfer_id))
                 {
-                    let (status, credit) = {
-                        let fs = self.fs.as_mut().ok_or(())?;
-                        let session = fs.session.clone();
-                        let transfer = fs.transfers.get_mut(&data.transfer_id).ok_or(())?;
-                        let end = data.offset.checked_add(data.data.len() as u64);
-                        if !frame.header.sensitive
-                            || transfer.sealed
-                            || data.offset != transfer.received
-                            || data.data.len() > TRANSFER_CHUNK
-                            || end
-                                .is_none_or(|end| end > transfer.granted || end > transfer.byte_len)
-                        {
-                            (Some(Status::Invalid), None)
-                        } else if let Err(error) =
-                            session.append_stage(transfer.staging_handle, data.offset, &data.data)
-                        {
-                            (Some(fs_error_status(&error)), None)
-                        } else if !transfer.receive_credit.consume(data.data.len() as u64) {
-                            (Some(Status::Invalid), None)
-                        } else {
-                            transfer.received = end.expect("validated FS transfer end");
-                            let desired = transfer
-                                .byte_len
-                                .saturating_sub(transfer.received)
-                                .min(transfer.target_window);
-                            let window = transfer.receive_credit.grow_to(desired);
-                            let cumulative = transfer.received.saturating_add(window);
-                            let credit = (cumulative > transfer.granted).then(|| {
-                                transfer.granted = cumulative;
-                                Credit {
-                                    transfer_id: data.transfer_id,
-                                    cumulative_limit: cumulative,
-                                }
-                            });
-                            (None, credit)
-                        }
-                    };
-                    if let Some(status) = status {
-                        self.reset_transfer(data.transfer_id, status).await?;
-                    } else if let Some(credit) = credit {
-                        send_event(
-                            &self.out,
-                            family::TRANSFER,
-                            yas_wire::schema::transfer::event::CREDIT,
-                            &credit,
-                            &self.cancellation,
-                        )
-                        .await?;
-                    }
+                    self.queue_fs_write(
+                        data.transfer_id,
+                        frame.header.sensitive,
+                        data.offset,
+                        data.data,
+                        false,
+                    )
+                    .await?;
                     return Ok(());
                 }
                 if let Some((staging_handle, item_index)) = self
@@ -23354,6 +24160,7 @@ impl Session {
                 let end = data.offset.checked_add(data.data.len() as u64).ok_or(())?;
                 if !frame.header.sensitive
                     || relay.input_closed
+                    || data.data.len() > relay.flow.max_chunk_bytes
                     || data.offset != relay.received
                     || end > relay.receive_limit
                 {
@@ -23671,30 +24478,14 @@ impl Session {
                     .as_ref()
                     .is_some_and(|fs| fs.transfer_to_stage.contains_key(&close.transfer_id))
                 {
-                    let status = {
-                        let fs = self.fs.as_mut().ok_or(())?;
-                        let session = fs.session.clone();
-                        let transfer = fs.transfers.get_mut(&close.transfer_id).ok_or(())?;
-                        if !frame.header.sensitive
-                            || transfer.sealed
-                            || close.status != Status::Ok.code()
-                            || close.final_data_bytes != transfer.received
-                            || transfer.received != transfer.byte_len
-                        {
-                            Some(Status::Invalid)
-                        } else {
-                            match session.seal_stage(transfer.staging_handle) {
-                                Ok(()) => {
-                                    transfer.sealed = true;
-                                    None
-                                }
-                                Err(error) => Some(fs_error_status(&error)),
-                            }
-                        }
-                    };
-                    if let Some(status) = status {
-                        self.reset_transfer(close.transfer_id, status).await?;
-                    }
+                    self.queue_fs_write(
+                        close.transfer_id,
+                        frame.header.sensitive && close.status == Status::Ok.code(),
+                        close.final_data_bytes,
+                        Vec::new(),
+                        true,
+                    )
+                    .await?;
                     return Ok(());
                 }
                 if let Some((staging_handle, item_index)) = self
@@ -23849,6 +24640,28 @@ impl Session {
         }
     }
 
+    // CANCEL can settle a request while its worker's completion is queued.
+    // Even an identical retry with the same wire IDs belongs to another task.
+    fn take_task_request(
+        &mut self,
+        request_id: u32,
+        task_id: tokio::task::Id,
+    ) -> Option<PendingRequest> {
+        let std::collections::hash_map::Entry::Occupied(entry) =
+            self.pending_requests.entry(request_id)
+        else {
+            return None;
+        };
+        let task = match &entry.get().operation {
+            PendingOperation::RelayConnect { task, .. }
+            | PendingOperation::NetOpen { task, .. }
+            | PendingOperation::TerminalQuery { task, .. }
+            | PendingOperation::Lsp { task, .. } => task,
+            _ => return None,
+        };
+        (task.id() == task_id).then(|| entry.remove())
+    }
+
     async fn handle_internal(&mut self, event: Internal) -> Result<(), ()> {
         match event {
             Internal::TransferFinished(transfer_id) => {
@@ -23861,12 +24674,13 @@ impl Session {
             Internal::GcUploadStages => self.gc_expired_upload_stages().await?,
             Internal::RelayConnectComplete {
                 request_id,
+                task_id,
                 route_handle,
                 generation,
                 initial_receive_credit,
                 outcome,
             } => {
-                let Some(_pending) = self.pending_requests.remove(&request_id) else {
+                let Some(_pending) = self.take_task_request(request_id, task_id) else {
                     // Core CANCEL won the race. Dropping a successful outcome
                     // closes both uncommitted upstream halves.
                     return Ok(());
@@ -23918,9 +24732,11 @@ impl Session {
                         )
                         .await;
                 };
-                let flow = Arc::new(FlowControl::new(
+                let flow = Arc::new(FlowControl::for_transfer(
                     initial_receive_credit.min(RELAY_OUTPUT_WINDOW),
                     Arc::clone(&self.outbound_credit),
+                    self.negotiated.peer_receive,
+                    Mode::Byte,
                 ));
                 let sender_send_credit = flow.initial_limit();
                 let receive_credit = self.inbound_credit.lease(RELAY_INPUT_WINDOW);
@@ -23932,7 +24748,7 @@ impl Session {
                     receiver_send_credit,
                     sender_send_credit,
                     max_item_bytes: 0,
-                    max_chunk_bytes: TRANSFER_CHUNK as u32,
+                    max_chunk_bytes: flow.max_chunk_bytes as u32,
                     content_family: family::RELAY,
                     content_kind: yas_wire::relay::TUNNEL_CONTENT_KIND,
                     content_version: yas_wire::relay::VERSION,
@@ -24102,25 +24918,37 @@ impl Session {
                     .await?;
                 }
             }
+            Internal::GitComplete {
+                frame,
+                cancel,
+                outcome,
+                _slot,
+            } => {
+                // A cancelled ID may already identify a different request.
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                self.pending_requests
+                    .remove(&frame.header.request_id.ok_or(())?)
+                    .ok_or(())?;
+                self.finish_git_operation(frame, *outcome).await?;
+            }
             Internal::TerminalQueryComplete {
                 request_id,
-                kind,
+                task_id,
                 outcome,
             } => {
-                let Some(pending) = self.pending_requests.remove(&request_id) else {
-                    // Core CANCEL won after the task produced its answer but
-                    // before the bounded completion event was dispatched.
-                    return Ok(());
-                };
-                if pending.family != family::TERMINAL || pending.kind != kind {
-                    return Err(());
-                }
-                let PendingOperation::TerminalQuery {
-                    initial_receive_credit,
+                let Some(PendingRequest {
+                    kind,
+                    operation:
+                        PendingOperation::TerminalQuery {
+                            initial_receive_credit,
+                            ..
+                        },
                     ..
-                } = pending.operation
+                }) = self.take_task_request(request_id, task_id)
                 else {
-                    return Err(());
+                    return Ok(());
                 };
                 let (data, satisfied) = match outcome {
                     Ok(outcome) => outcome,
@@ -24168,44 +24996,9 @@ impl Session {
                     next_cursor,
                     total_lines,
                 } = data;
-                let mut transfer = None;
-                let delivery =
-                    if bytes.len() <= yas_wire::schema::terminal::MAX_INLINE_QUERY_BYTES as usize {
-                        yas_terminal::QueryDelivery::Inline(bytes)
-                    } else {
-                        if !self.negotiated.selected.contains(&family::TRANSFER) {
-                            return self
-                                .send_result_parts_with_sensitivity(
-                                    family::TERMINAL,
-                                    kind,
-                                    request_id,
-                                    Status::Unsupported,
-                                    Vec::new(),
-                                    true,
-                                )
-                                .await;
-                        }
-                        let Some((descriptor, control)) = self.start_outbound_byte_transfer(
-                            initial_receive_credit,
-                            family::TERMINAL,
-                            yas_wire::schema::terminal::QUERY_CONTENT_KIND as u16,
-                            true,
-                        ) else {
-                            return self
-                                .send_result_parts_with_sensitivity(
-                                    family::TERMINAL,
-                                    kind,
-                                    request_id,
-                                    Status::ResourceExhausted,
-                                    Vec::new(),
-                                    true,
-                                )
-                                .await;
-                        };
-                        transfer = Some((descriptor.transfer_id, bytes, control));
-                        yas_terminal::QueryDelivery::Transfer(descriptor)
-                    };
-                let body = yas_terminal::QueryBody {
+                let header = FrameHeader::result(family::TERMINAL, kind, request_id);
+                let body_limit = sensitive_result_body_limit(&header, self.negotiated.peer_receive);
+                let query = |delivery| yas_terminal::QueryBody {
                     content_kind,
                     encoding,
                     flags,
@@ -24214,38 +25007,91 @@ impl Session {
                     total_lines,
                     satisfying_state_revision,
                     extensions: Extensions::default(),
-                }
-                .encode()
-                .map_err(|_| ())?;
-                if self
+                };
+                // Cursor, line count and satisfying revision are optional extensions.
+                // Measure the actual inline envelope before publishing the reply.
+                let bytes = if bytes.len()
+                    <= yas_wire::schema::terminal::MAX_INLINE_QUERY_BYTES as usize
+                    && bytes.len() <= body_limit
+                {
+                    let inline = query(yas_terminal::QueryDelivery::Inline(bytes));
+                    let (status, body) = bounded_result_body(&inline, body_limit);
+                    if status != Status::ResourceExhausted {
+                        return self
+                            .send_result_parts_confirmed_with_sensitivity(
+                                family::TERMINAL,
+                                kind,
+                                request_id,
+                                status,
+                                body,
+                                true,
+                            )
+                            .await;
+                    }
+                    let yas_terminal::QueryDelivery::Inline(bytes) = inline.delivery else {
+                        unreachable!()
+                    };
+                    bytes
+                } else {
+                    bytes
+                };
+                let unsupported = !self.negotiated.selected.contains(&family::TRANSFER);
+                let transfer = if unsupported || initial_receive_credit == 0 {
+                    None
+                } else {
+                    self.start_outbound_byte_transfer(
+                        initial_receive_credit,
+                        family::TERMINAL,
+                        yas_wire::schema::terminal::QUERY_CONTENT_KIND as u16,
+                        true,
+                    )
+                };
+                let Some((descriptor, control)) = transfer else {
+                    let status = if unsupported {
+                        Status::Unsupported
+                    } else {
+                        Status::ResourceExhausted
+                    };
+                    return self
+                        .send_result_parts_with_sensitivity(
+                            family::TERMINAL,
+                            kind,
+                            request_id,
+                            status,
+                            Vec::new(),
+                            true,
+                        )
+                        .await;
+                };
+                let transfer_id = descriptor.transfer_id;
+                let (status, body) = bounded_result_body(
+                    &query(yas_terminal::QueryDelivery::Transfer(descriptor)),
+                    body_limit,
+                );
+                let sent = self
                     .send_result_parts_confirmed_with_sensitivity(
                         family::TERMINAL,
                         kind,
                         request_id,
-                        Status::Ok,
+                        status,
                         body,
                         true,
                     )
-                    .await
-                    .is_err()
-                {
-                    if let Some((transfer_id, _, _)) = transfer {
-                        self.abort_transfer(transfer_id);
-                    }
-                    return Err(());
+                    .await;
+                if !status.is_ok() || sent.is_err() {
+                    self.abort_transfer(transfer_id);
+                    return sent;
                 }
-                if let Some((transfer_id, bytes, control)) = transfer {
-                    spawn_byte_transfer_with_sensitivity(
-                        transfer_id,
-                        bytes,
-                        control,
-                        self.out.clone(),
-                        self.internal.clone(),
-                        self.cancellation.clone(),
-                        None,
-                        true,
-                    );
-                }
+                spawn_byte_transfer_with_sensitivity(
+                    transfer_id,
+                    bytes,
+                    control,
+                    self.out.clone(),
+                    self.internal.clone(),
+                    self.cancellation.clone(),
+                    None,
+                    true,
+                );
             }
             Internal::TerminalFrameWriteComplete { receipt, outcome } => {
                 let refresh_catalogue =
@@ -24329,10 +25175,12 @@ impl Session {
             }
             Internal::NetOpenComplete {
                 request_id,
+                task_id,
                 request,
                 outcome,
             } => {
-                self.complete_net_open(request_id, request, outcome).await?;
+                self.complete_net_open(request_id, task_id, request, outcome)
+                    .await?;
             }
             Internal::NetTcpData {
                 transfer_id,
@@ -25112,6 +25960,17 @@ impl Session {
                 self.send_events_stream_stopped(stream_handle, status, &detail)
                     .await?;
             }
+            Internal::LspComplete {
+                frame,
+                task_id,
+                result,
+            } => self.finish_lsp_operation(frame, task_id, result).await?,
+            Internal::FsStageWritten {
+                staging_handle,
+                outcome,
+            } => {
+                self.finish_fs_write(staging_handle, outcome).await?;
+            }
             Internal::FsOperationComplete {
                 request_id,
                 semantic_id,
@@ -25209,11 +26068,6 @@ impl Session {
                     )
             });
         if !matches_pending {
-            if let FsOperationOutcome::Open(Ok(result)) = outcome
-                && let Some(fs) = self.fs.as_ref()
-            {
-                let _ = fs.session.close(result.root_handle);
-            }
             return Ok(());
         }
         let pending = self
@@ -25221,26 +26075,52 @@ impl Session {
             .remove(&request_id)
             .expect("matching FS pending operation exists");
         let kind = pending.kind;
+        let header = FrameHeader::result(family::FS, kind, request_id);
+        let body_limit = sensitive_result_body_limit(&header, self.negotiated.peer_receive);
+        // A failed worker has no Watch or PreparedStage to validate at publication.
+        // Do not return stale conflict details after CLOSE, even on handle reuse.
+        if let FsOperationOutcome::StageWrite { opened, .. }
+        | FsOperationOutcome::Watch { opened, .. } = &outcome
+            && !self.fs.as_ref().ok_or(())?.session.is_current(opened)
+        {
+            return self
+                .send_fs_error_parts(kind, request_id, super::yas_fs::Error::NotFound)
+                .await;
+        }
         match outcome {
-            FsOperationOutcome::Open(outcome) => match outcome {
-                Ok(result) => {
-                    let (status, body) = result_body(&result);
-                    self.send_result_parts_with_sensitivity(
-                        family::FS,
-                        kind,
-                        request_id,
-                        status,
-                        body,
-                        true,
-                    )
-                    .await
+            FsOperationOutcome::StageWrite {
+                initial_receive_credit,
+                outcome,
+                ..
+            } => match outcome {
+                Ok(prepared) => {
+                    self.publish_fs_stage(request_id, initial_receive_credit, prepared)
+                        .await
                 }
                 Err(error) => self.send_fs_error_parts(kind, request_id, error).await,
             },
+            FsOperationOutcome::Open(outcome) => {
+                let session = &self.fs.as_ref().ok_or(())?.session;
+                match outcome.and_then(|opened| session.publish_open(opened, body_limit)) {
+                    Ok(body) => {
+                        self.send_result_parts_with_sensitivity(
+                            family::FS,
+                            kind,
+                            request_id,
+                            Status::Ok,
+                            body,
+                            true,
+                        )
+                        .await
+                    }
+                    Err(error) => self.send_fs_error_parts(kind, request_id, error).await,
+                }
+            }
             FsOperationOutcome::Watch {
                 initial_credit,
                 request,
                 outcome,
+                ..
             } => {
                 let watch = match outcome {
                     Ok(watch) => watch,
@@ -25249,6 +26129,12 @@ impl Session {
                     }
                 };
                 let root_handle = watch.root_handle();
+                let path = match self.fs.as_ref().ok_or(())?.session.publish_watch(&watch) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        return self.send_fs_error_parts(kind, request_id, error).await;
+                    }
+                };
                 if self.watchers.len() >= self.watch_limit() {
                     watch.close();
                     return self
@@ -25319,13 +26205,6 @@ impl Session {
                     true,
                 )
                 .await?;
-                let path = self
-                    .fs
-                    .as_ref()
-                    .ok_or(())?
-                    .session
-                    .root_path(root_handle)
-                    .map_err(|_| ())?;
                 let info = Arc::new(super::watch_diagnostics::WatchInfo::fs(
                     subscription_id,
                     &request,
@@ -25371,7 +26250,12 @@ impl Session {
                     }
                 };
                 let byte_len = content.bytes.len() as u64;
-                if content.bytes.len() <= yas_fs_wire::MAX_INLINE_BYTES {
+                // Content length prefix, delivery, byte count, hash, byte
+                // string length and empty Extensions.
+                let overhead = 4 + 4 + 8 + 32 + 4 + 4;
+                if content.bytes.len() <= yas_fs_wire::MAX_INLINE_BYTES
+                    && content.bytes.len() + overhead <= body_limit
+                {
                     let body = yas_fs_wire::ContentResult {
                         content: InlineOrTransfer {
                             byte_len,
@@ -25410,30 +26294,30 @@ impl Session {
                         )
                         .await;
                 };
-                let body = yas_fs_wire::ContentResult {
-                    content: InlineOrTransfer {
-                        byte_len,
-                        content_hash: content.content_hash,
-                        delivery: Delivery::Transfer(descriptor.clone()),
+                let (status, body) = bounded_result_body(
+                    &yas_fs_wire::ContentResult {
+                        content: InlineOrTransfer {
+                            byte_len,
+                            content_hash: content.content_hash,
+                            delivery: Delivery::Transfer(descriptor.clone()),
+                        },
+                        extensions: Extensions::default(),
                     },
-                    extensions: Extensions::default(),
-                }
-                .encode()
-                .map_err(|_| ())?;
-                if self
+                    body_limit,
+                );
+                let sent = self
                     .send_result_parts_confirmed_with_sensitivity(
                         family::FS,
                         kind,
                         request_id,
-                        Status::Ok,
+                        status,
                         body,
                         true,
                     )
-                    .await
-                    .is_err()
-                {
+                    .await;
+                if !status.is_ok() || sent.is_err() {
                     self.abort_transfer(descriptor.transfer_id);
-                    return Err(());
+                    return sent;
                 }
                 spawn_byte_transfer_with_sensitivity(
                     descriptor.transfer_id,
@@ -25474,7 +26358,9 @@ impl Session {
                         total.checked_add(record.body.len().saturating_add(8))
                     })
                     .unwrap_or(usize::MAX);
-                if inline_bytes <= yas_fs_wire::MAX_INLINE_BYTES {
+                if inline_bytes <= yas_fs_wire::MAX_INLINE_BYTES
+                    && inline_bytes <= inline_query_limit(body_limit, data.next_cursor.len())
+                {
                     let body = yas_fs_wire::QueryPage {
                         next_cursor: data.next_cursor,
                         total_hint: data.total_hint,
@@ -25526,29 +26412,43 @@ impl Session {
                         .map_err(|_| ())
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let body = yas_fs_wire::QueryPage {
-                    next_cursor: data.next_cursor,
-                    total_hint: data.total_hint,
-                    flags,
-                    delivery: yas_fs_wire::PageDelivery::Transfer(descriptor.clone()),
-                    extensions: Extensions::default(),
+                // Receivers can return MESSAGE credit only after a complete batch.
+                if messages
+                    .iter()
+                    .any(|message| message.len() as u64 > descriptor.sender_send_credit)
+                {
+                    self.abort_transfer(descriptor.transfer_id);
+                    return self
+                        .send_fs_error_parts(
+                            kind,
+                            request_id,
+                            super::yas_fs::Error::ResourceExhausted,
+                        )
+                        .await;
                 }
-                .encode()
-                .map_err(|_| ())?;
-                if self
+                let (status, body) = bounded_result_body(
+                    &yas_fs_wire::QueryPage {
+                        next_cursor: data.next_cursor,
+                        total_hint: data.total_hint,
+                        flags,
+                        delivery: yas_fs_wire::PageDelivery::Transfer(descriptor.clone()),
+                        extensions: Extensions::default(),
+                    },
+                    body_limit,
+                );
+                let sent = self
                     .send_result_parts_confirmed_with_sensitivity(
                         family::FS,
                         kind,
                         request_id,
-                        Status::Ok,
+                        status,
                         body,
                         true,
                     )
-                    .await
-                    .is_err()
-                {
+                    .await;
+                if !status.is_ok() || sent.is_err() {
                     self.abort_transfer(descriptor.transfer_id);
-                    return Err(());
+                    return sent;
                 }
                 spawn_message_transfer(
                     descriptor.transfer_id,
@@ -25577,7 +26477,7 @@ impl Session {
                 }
                 match outcome {
                     Ok(result) => {
-                        let (status, body) = result_body(&result);
+                        let (status, body) = bounded_result_body(&result, body_limit);
                         self.send_result_parts_with_sensitivity(
                             family::FS,
                             kind,
@@ -25593,7 +26493,7 @@ impl Session {
             }
             FsOperationOutcome::Publish(outcome) => match outcome {
                 Ok(result) => {
-                    let (status, body) = result_body(&result);
+                    let (status, body) = bounded_result_body(&result, body_limit);
                     self.send_result_parts_with_sensitivity(
                         family::FS,
                         kind,
@@ -25608,7 +26508,7 @@ impl Session {
             },
             FsOperationOutcome::Apply(outcome) => match outcome {
                 Ok(result) => {
-                    let (status, body) = result_body(&result);
+                    let (status, body) = bounded_result_body(&result, body_limit);
                     self.send_result_parts_with_sensitivity(
                         family::FS,
                         kind,
@@ -25665,8 +26565,7 @@ impl Session {
                 }
                 let attachment = match outcome {
                     Ok(attachment) => attachment,
-                    Err(error) => {
-                        let status = process_error_status(&error);
+                    Err(status) => {
                         self.record_process_replay(
                             operation_id,
                             kind,
@@ -25969,7 +26868,7 @@ impl Session {
             // it, so a session full of idle stdin pipes can still read
             // requests, credit and PING results, and each gets a fair share
             // of the rest at the configured processes per session.
-            let reserve = self.inbound_credit.maximum / PROCESS_STDIN_RESERVE_DIVISOR;
+            let reserve = self.inbound_credit.maximum / INBOUND_WINDOW_RESERVE_DIVISOR;
             let fair_share = ((self.inbound_credit.maximum - reserve)
                 / maxima.per_session.max(1) as u64)
                 .max(PROCESS_STDIN_MIN_WINDOW);
@@ -27995,10 +28894,21 @@ impl Session {
     }
 
     async fn refresh_terminal_catalogue(&mut self) -> bool {
-        let Some(state) = self.native.as_ref().map(|terminal| terminal.state.clone()) else {
+        let Some(runtime) = &self.native else {
             return false;
         };
-        let mut snapshot = terminal_catalogue_snapshot(&state).await;
+        // A poll captured before CREATE, CLOSE or RESTART must never
+        // overwrite the catalogue that was refreshed for that operation.
+        if let Some(poll) = self.terminal_poll.take() {
+            poll.abort();
+        }
+        let snapshot =
+            terminal_catalogue_snapshot(&runtime.state, TerminalCwds::Cached(&runtime.catalogue))
+                .await;
+        self.apply_terminal_catalogue(snapshot).await
+    }
+
+    async fn apply_terminal_catalogue(&mut self, mut snapshot: TerminalCatalogue) -> bool {
         let mut retired_views: Vec<TerminalView> = {
             let Some(terminal) = self.native.as_mut() else {
                 return false;
@@ -28999,6 +29909,9 @@ impl Drop for Session {
         // Make a still-visible catalogue row fail closed before its async
         // removal and backend retirement tasks have a chance to run.
         self.native_active_subscriptions.clear();
+        if let Some(poll) = self.terminal_poll.take() {
+            poll.abort();
+        }
         if let Some(state) = self.services.app_state.clone()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
@@ -29079,6 +29992,11 @@ impl Drop for Session {
                 PendingOperation::NetOpen { task, .. } => task.abort(),
                 PendingOperation::EventsOperation { task, .. }
                 | PendingOperation::TerminalQuery { task, .. } => task.abort(),
+                // Killing git while it updates refs can leave lock files that
+                // block the next fetch. Let it finish, as CANCEL does. It
+                // still has its own timeout.
+                PendingOperation::Git { fetch: Some(_), .. } => {}
+                PendingOperation::Git { cancel, .. } => cancel.cancel(),
                 PendingOperation::Process {
                     task,
                     detach_on_drop: true,
@@ -29098,6 +30016,7 @@ impl Drop for Session {
                 // work. Detach it so admission and receive-credit ownership
                 // last through real backend completion even after disconnect.
                 PendingOperation::Fs { task, .. } => drop(task),
+                PendingOperation::Lsp { cancel, .. } => cancel.cancel(),
                 PendingOperation::SelectionDragDrop => {}
                 #[cfg(target_os = "linux")]
                 PendingOperation::DesktopMenu { .. }
@@ -32323,36 +33242,125 @@ async fn send_git_snapshot(
     .await
 }
 
+// Sensitive Results cannot rely on compression.
+fn sensitive_result_payload_limit(header: &FrameHeader, peer: ReceiveLimits) -> usize {
+    let frame_limit = peer
+        .max_frame
+        .min(peer.max_decoded)
+        .min(OUTBOUND_CONTROL_BUFFERED as u32) as usize;
+    frame_limit.saturating_sub(header.encoded_len())
+}
+
+fn sensitive_result_body_limit(header: &FrameHeader, peer: ReceiveLimits) -> usize {
+    // Status, reserved field and empty detail Extensions.
+    sensitive_result_payload_limit(header, peer).saturating_sub(8)
+}
+
+// FS and Git inline QueryPages use the same envelope: cursor length, hint,
+// flags, delivery, count, record stream length and empty Extensions.
+fn inline_query_limit(body_limit: usize, cursor_bytes: usize) -> usize {
+    body_limit.saturating_sub(cursor_bytes + 2 + 8 + 4 + 4 + 4 + 4 + 4)
+}
+
+async fn run_git_operation(
+    request: GitRequest,
+    mut delivery: yas_git::native::QueryDelivery,
+    session: super::yas_git_adapter::Session,
+    fs: Option<&super::yas_fs::OpenedRoots>,
+    cancel: yas_git::Cancel,
+    out: &FrameSender,
+    cancellation: &ConnectionCancellation,
+) -> Result<GitCompletion, Status> {
+    if cancel.is_cancelled() {
+        return Err(Status::Cancelled);
+    }
+    match request {
+        GitRequest::Open(request) => session
+            .open(request, fs, cancel)
+            .await
+            .map(GitCompletion::Open)
+            .map_err(|error| error.status),
+        GitRequest::Watch(request) => {
+            let options = request.options().map_err(|_| Status::Invalid)?;
+            let watch = session
+                .watch(
+                    request.repository_handle,
+                    request.datasets,
+                    &options,
+                    cancel,
+                )
+                .await
+                .map_err(|error| error.status)?;
+            Ok(GitCompletion::Watch(request, watch))
+        }
+        GitRequest::WatchQuery(request) => {
+            request.options().map_err(|_| Status::Unsupported)?;
+            let watch = session
+                .watch_query(&request, fs, cancel)
+                .await
+                .map_err(|error| error.status)?;
+            Ok(GitCompletion::WatchQuery(Box::new((request, watch))))
+        }
+        GitRequest::Query(prepared) => {
+            // A MESSAGE receiver needs enough credit for a complete record.
+            // Inline pages instead share their frame with the actual cursor.
+            let initial_receive_credit = prepared.request.initial_receive_credit;
+            delivery.transfer_bytes =
+                initial_receive_credit.min(delivery.transfer_bytes as u64) as usize;
+            let data = session
+                .query(prepared, fs, delivery, cancel)
+                .await
+                .map_err(|error| error.status)?;
+            Ok(GitCompletion::Query {
+                initial_receive_credit,
+                data,
+            })
+        }
+        GitRequest::Fetch(fetch) => run_git_fetch(&fetch, cancel, out, cancellation).await,
+    }
+}
+
+async fn run_git_fetch(
+    fetch: &super::yas_git_adapter::PreparedFetch,
+    cancel: yas_git::Cancel,
+    out: &FrameSender,
+    cancellation: &ConnectionCancellation,
+) -> Result<GitCompletion, Status> {
+    if cancel.is_cancelled() {
+        return Err(Status::Cancelled);
+    }
+    let operation_id = fetch.request.operation_id;
+    send_event_with_sensitivity(
+        out,
+        family::GIT,
+        yas_git_wire::event_kind::PROGRESS,
+        &yas_git_wire::Progress {
+            operation_id,
+            phase: yas_wire::schema::git::PROGRESS_CONNECTING as u8,
+            flags: 0,
+            current: 0,
+            total: 0,
+            message: "starting fetch".to_owned(),
+        },
+        cancellation,
+        true,
+    )
+    .await
+    .map_err(|_| Status::Unavailable)?;
+    let outcome = fetch.run(cancel).await;
+    Ok(GitCompletion::Fetch {
+        operation_id,
+        outcome,
+    })
+}
+
 fn git_watched_query_record(
     outcome: Result<super::yas_git_adapter::QueryData, super::yas_git_adapter::Error>,
     kind: RecordKind,
+    body_limit: usize,
 ) -> Result<yas_wire::state::Record, ()> {
-    let value = match outcome {
-        Ok(data) => {
-            let mut records = Vec::with_capacity(data.records.len());
-            for item in data.records {
-                let super::yas_git_adapter::QueryItem::Record(record) = item else {
-                    return Err(());
-                };
-                records.push(record.encode_typed().map_err(|_| ())?);
-            }
-            let flags = if matches!(data.next_cursor, yas_git_wire::QueryCursor::Start) {
-                0
-            } else {
-                yas_wire::schema::git::QUERY_PAGE_MORE as u16
-            };
-            yas_git_wire::WatchedQueryValue {
-                status: Status::Ok,
-                detail: String::new(),
-                page: Some(yas_git_wire::QueryPage {
-                    next_cursor: data.next_cursor,
-                    total_hint: data.total_hint,
-                    flags,
-                    delivery: yas_git_wire::PageDelivery::Inline(records),
-                    extensions: Extensions::default(),
-                }),
-            }
-        }
+    let body = match outcome.and_then(|data| data.encode_watched(body_limit)) {
+        Ok(body) => body,
         Err(error) => yas_git_wire::WatchedQueryValue {
             status: error.status,
             detail: if error.detail.is_empty() {
@@ -32361,12 +33369,14 @@ fn git_watched_query_record(
                 truncate_utf8(&error.detail, MAX_GIT_QUERY_STATE_DETAIL_BYTES)
             },
             page: None,
-        },
+        }
+        .encode()
+        .map_err(|_| ())?,
     };
     Ok(yas_wire::state::Record {
         kind,
         required: false,
-        body: value.encode().map_err(|_| ())?,
+        body,
     })
 }
 
@@ -32481,9 +33491,16 @@ async fn run_git_query_watch(
     let mut sent_bytes = 0u64;
     let mut revision = 1u64;
     let mut snapshot = true;
+    // A watched PATCH must fit one State event. Account for QueryState,
+    // StateEvent, the record header and WatchedQueryValue before the page.
+    // The engine reserves the actual cursor bytes as it adds files.
+    let page_limit = event_limit
+        .max_payload_bytes
+        .saturating_sub(8 + 26 + 8 + 12);
+    let inline_bytes = inline_query_limit(page_limit, 0);
     loop {
         let update = tokio::select! {
-            update = watch.next() => update,
+            update = watch.next(inline_bytes) => update,
             _ = cancellation.cancelled() => return,
         };
         let Some(update) = update else {
@@ -32495,7 +33512,9 @@ async fn run_git_query_watch(
         } else {
             RecordKind::Replace
         };
-        let Ok(record) = git_watched_query_record(update.result, kind) else {
+        let Ok(record) =
+            git_watched_query_record(update.result, kind, event_limit.max_payload_bytes)
+        else {
             return;
         };
         if snapshot {
@@ -32595,7 +33614,7 @@ async fn run_git_query_watch(
         if let Some(journal) = &journal {
             journal.state(revision, 1, sent_bytes - before);
         }
-        watch.acknowledge(update.update_id);
+        watch.acknowledge(update.update_id).await;
     }
 }
 
@@ -32657,7 +33676,7 @@ async fn run_git_watch(
                     if let Some(journal) = &journal {
                         journal.state(revision, count, sent_bytes - before);
                     }
-                    watch.acknowledge(state_id);
+                    watch.acknowledge(state_id).await;
                     continue;
                 }
                 let next = revision.saturating_add(1).max(1);
@@ -32698,7 +33717,7 @@ async fn run_git_watch(
                 if let Some(journal) = &journal {
                     journal.state(revision, count, sent_bytes - before);
                 }
-                watch.acknowledge(state_id);
+                watch.acknowledge(state_id).await;
             }
         }
     }
@@ -32718,7 +33737,7 @@ async fn run_lsp_watch(
 ) {
     let mut sent_bytes = 0u64;
     let mut revision = 1u64;
-    let Ok((mut backend, mut diagnostics)) = watch.retained() else {
+    let Ok((mut backend, mut diagnostics)) = watch.retained().await else {
         return;
     };
     // The engine replays its retained diagnostics as the first Diagnostics
@@ -33100,6 +34119,15 @@ fn result_body(value: &impl Encode) -> (Status, Vec<u8>) {
     }
 }
 
+fn bounded_result_body(value: &impl Encode, limit: usize) -> (Status, Vec<u8>) {
+    let (status, body) = result_body(value);
+    if body.len() > limit {
+        (Status::ResourceExhausted, Vec::new())
+    } else {
+        (status, body)
+    }
+}
+
 fn truncate_utf8(value: &str, maximum: usize) -> String {
     if value.len() <= maximum {
         return value.to_owned();
@@ -33172,6 +34200,10 @@ fn spawn_byte_transfer_with_sensitivity(
             }
             offset = end;
         }
+        // No more DATA can use this window. Release it before the peer can
+        // see CLOSE and start its next request, even if TransferFinished is
+        // still queued behind other completions. Late CREDIT must not refill it.
+        control.cancel();
         let close = Close {
             transfer_id,
             final_data_bytes: offset,
@@ -33216,7 +34248,7 @@ fn spawn_extension_follow(
                         break;
                     };
                     let mut fragment_offset = 0u64;
-                    for (index, chunk) in message.chunks(TRANSFER_CHUNK).enumerate() {
+                    for (index, chunk) in message.chunks(control.max_chunk_bytes).enumerate() {
                         let Some(end) = total_sent.checked_add(chunk.len() as u64) else {
                             break;
                         };
@@ -33356,7 +34388,7 @@ fn spawn_message_transfer_inner(
             for (sequence, message) in messages.into_iter().enumerate() {
                 let sequence = sequence as u64;
                 let mut fragment_offset = 0u64;
-                for (index, chunk) in message.chunks(TRANSFER_CHUNK).enumerate() {
+                for (index, chunk) in message.chunks(control.max_chunk_bytes).enumerate() {
                     let end = total_sent.checked_add(chunk.len() as u64).ok_or(())?;
                     if !control.wait_through(end, &cancellation).await {
                         return Err(());
@@ -33386,6 +34418,8 @@ fn spawn_message_transfer_inner(
                     fragment_offset = fragment_end;
                 }
             }
+            // Retire unused credit before publishing CLOSE, as for BYTE.
+            control.cancel();
             let close = Close {
                 transfer_id,
                 final_data_bytes: total_sent,
@@ -37379,7 +38413,11 @@ impl StateEventLimit {
     fn new(peer_receive: ReceiveLimits, credit_window: u64) -> Self {
         let header_bytes = yas_wire::schema::transport::EVENT_HEADER_BYTES as u64;
         let wire_payload = u64::from(peer_receive.max_frame).saturating_sub(header_bytes);
-        let decoded_payload = u64::from(peer_receive.max_decoded).saturating_sub(header_bytes);
+        // State frames share the local control queue. Even a peer with a
+        // larger window cannot receive a frame the writer cannot enqueue.
+        let decoded_payload = u64::from(peer_receive.max_decoded)
+            .min(OUTBOUND_CONTROL_BUFFERED)
+            .saturating_sub(header_bytes);
         let max_payload_bytes = credit_window.min(wire_payload).min(decoded_payload);
         Self {
             max_payload_bytes: usize::try_from(max_payload_bytes).unwrap_or(usize::MAX),
@@ -37887,9 +38925,28 @@ mod tests {
     use super::*;
 
     mod aggregate_receive_qualification;
+    #[cfg(unix)]
+    mod completion;
+    #[cfg(unix)]
+    mod fs_delivery;
+    #[cfg(unix)]
+    mod git_patch;
+    #[cfg(unix)]
+    mod lsp_completion;
     mod peer_liveness;
     #[cfg(unix)]
     mod process_completion;
+
+    #[cfg(unix)]
+    fn executable(name: &str) -> Vec<u8> {
+        std::env::split_paths(&std::env::var_os("PATH").expect("test PATH is set"))
+            .map(|directory| directory.join(name))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("{name} is not on PATH"))
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec()
+    }
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
     const TEST_PEER_MAX_BUFFERED: u64 = 32 * 1024 * 1024;
@@ -38002,6 +39059,22 @@ mod tests {
             },
             u64::from(SERVER_MAX_FRAME),
         )
+    }
+
+    #[test]
+    fn watched_query_with_large_peer_credit_fits_the_control_queue() {
+        let peer = ReceiveLimits {
+            max_frame: 8 * 1024 * 1024,
+            max_decoded: 8 * 1024 * 1024,
+            max_buffered: yas_wire::schema::transport::HARD_MAX_BUFFERED,
+            max_datagram: 0,
+        };
+        let limit = StateEventLimit::new(peer, u64::from(peer.max_frame));
+        let header = FrameHeader::event(family::GIT, yas_git_wire::event_kind::QUERY_STATE);
+        assert_eq!(
+            limit.max_payload_bytes + header.encoded_len(),
+            OUTBOUND_CONTROL_BUFFERED as usize,
+        );
     }
 
     fn assert_oversized_delta_has_bounded_reset_snapshot(
@@ -38309,6 +39382,43 @@ mod tests {
                 .len()
                 <= LEGACY_STATE_EVENT_PAYLOAD_BYTES,
         );
+    }
+
+    #[test]
+    fn oversized_watched_log_reports_failure_before_state_framing() {
+        use crate::yas_git_adapter::{QueryData, QueryItem};
+        let object = yas_git_wire::ObjectId {
+            algorithm: yas_wire::schema::git::OBJECT_SHA1 as u8,
+            bytes: vec![1; 20],
+        };
+        // The message alone fits. The encoded commit also includes metadata.
+        let commit = yas_git_wire::CommitRecord {
+            flags: 0,
+            object: object.clone(),
+            tree: object,
+            parents: vec![],
+            authored_unix_seconds: 0,
+            author_timezone_minutes: 0,
+            committed_unix_seconds: 0,
+            committer_timezone_minutes: 0,
+            author_name: vec![],
+            author_email: vec![],
+            committer_name: vec![],
+            committer_email: vec![],
+            message: vec![b'x'; yas_git_wire::MAX_QUERY_BYTES],
+        };
+        let page = QueryData {
+            records: vec![QueryItem::Record(yas_git_wire::QueryRecord::Commit(commit))],
+            next_cursor: yas_git_wire::QueryCursor::Start,
+            total_hint: 1,
+        };
+        let record =
+            git_watched_query_record(Ok(page), RecordKind::Add, LEGACY_STATE_EVENT_PAYLOAD_BYTES)
+                .unwrap();
+        assert_eq!(record.kind, RecordKind::Add);
+        let value = yas_git_wire::WatchedQueryValue::decode(&record.body).unwrap();
+        assert_eq!(value.status, Status::ResourceExhausted);
+        assert!(value.page.is_none());
     }
 
     #[test]
@@ -40217,8 +41327,8 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn surface_app_endpoint_add_failure_unlinks_and_cannot_publish() {
+    #[tokio::test]
+    async fn surface_app_endpoint_add_failure_unlinks_and_cannot_publish() {
         let directory = tempfile::tempdir().unwrap();
         for (name, submission, expected) in [
             (
@@ -40236,7 +41346,7 @@ mod tests {
             let path = directory.path().join(name);
             std::fs::write(&path, b"").unwrap();
             assert_eq!(
-                complete_app_socket_add_submission(&path, submission),
+                complete_app_socket_add_submission(&path, submission).await,
                 Err(expected),
             );
             assert!(!path.exists(), "failed Add socket path remains published");
@@ -41038,6 +42148,179 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn terminal_catalogue_poll_allows_ping_while_disk_worker_is_busy() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                use yas_wire::schema::terminal::request::{CLOSE, CREATE};
+                let state = super::super::tests::process_transport::test_state(
+                    super::super::process::Server::new(false, true),
+                );
+                let (mut client, codec, _, server_task) =
+                    start_registered_session(state.clone(), &[family::TERMINAL]).await;
+                // No OSC 7 report, so each poll needs the kernel cwd fallback.
+                write_request(
+                    &mut client,
+                    &codec,
+                    family::TERMINAL,
+                    CREATE,
+                    10,
+                    &yas_terminal::Create {
+                        rows: 24,
+                        cols: 80,
+                        operation_id: [1; 16],
+                        launch: yas_terminal::Launch {
+                            command: yas_terminal::Command::Argv(vec![executable("cat")]),
+                            cwd: yas_terminal::Cwd::ServerDefault,
+                            environment_base: yas_terminal::EnvironmentBase::Server,
+                            environment: Vec::new(),
+                            extensions: Extensions::default(),
+                        },
+                        extensions: Extensions::default(),
+                    },
+                )
+                .await;
+                let result =
+                    next_sensitive_result(&mut client, &codec, family::TERMINAL, CREATE, 10).await;
+                assert_eq!(result.status, Status::Ok);
+                let created = yas_terminal::CreateResult::decode(&result.body).unwrap();
+
+                // The new connection also needs the kernel fallback to build
+                // its initial catalogue, before it processes its first request.
+                let release = hold_worker();
+                let (mut second, second_codec, _, second_task) =
+                    start_registered_session(state.clone(), &[family::TERMINAL]).await;
+                ping_before_disk_completion(&mut second, &second_codec, release).await;
+                drop(second);
+                timeout(TEST_TIMEOUT, second_task).await.unwrap().unwrap();
+
+                let release = hold_worker();
+                tokio::time::sleep(NATIVE_CATALOGUE_POLL_INTERVAL * 2).await;
+                // An exit notification also triggers a refresh between polls.
+                state.terminal_exit_updates.send_modify(|n| *n += 1);
+                tokio::task::yield_now().await;
+                ping_before_disk_completion(&mut client, &codec, release).await;
+                write_request(
+                    &mut client,
+                    &codec,
+                    family::TERMINAL,
+                    CLOSE,
+                    11,
+                    &yas_terminal::Close {
+                        terminal_handle: created.terminal_handle,
+                        operation_id: [2; 16],
+                    },
+                )
+                .await;
+                assert_eq!(
+                    next_result(&mut client, &codec, family::TERMINAL, CLOSE, 11)
+                        .await
+                        .status,
+                    Status::Ok
+                );
+                drop(client);
+                timeout(TEST_TIMEOUT, server_task).await.unwrap().unwrap();
+            });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_git_query_allows_ping_cancel_and_request_id_reuse() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                use yas_git_wire::request_kind::QUERY;
+                use yas_wire::core::request_kind::{CANCEL, PING};
+
+                let root = tempfile::tempdir().unwrap();
+                let state = super::super::tests::process_transport::test_state(
+                    super::super::process::Server::new(false, true),
+                );
+                let (mut client, codec, _, server_task) =
+                    start_registered_session(state, &[family::TRANSFER, family::GIT]).await;
+                let query = yas_git_wire::Query {
+                    repository_handle: 0,
+                    max_records: 0,
+                    cursor: yas_git_wire::QueryCursor::Start,
+                    initial_receive_credit: 128 * 1024,
+                    body: yas_git_wire::QueryBody::Discover {
+                        source: yas_git_wire::RepositorySource::PlatformPath(
+                            root.path().as_os_str().as_encoded_bytes().to_vec(),
+                        ),
+                        max_depth: 0,
+                        flags: 0,
+                    },
+                    extensions: Extensions::default(),
+                };
+
+                // Occupy the only blocking thread until the connection has
+                // handled both control requests, independent of Git speed.
+                let (release, blocked) = oneshot::channel::<()>();
+                let worker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+                write_request(&mut client, &codec, family::GIT, QUERY, 10, &query).await;
+                write_request(
+                    &mut client,
+                    &codec,
+                    family::CORE,
+                    PING,
+                    11,
+                    &Ping {
+                        sender_monotonic_ns: 1,
+                    },
+                )
+                .await;
+                assert_eq!(
+                    next_result(&mut client, &codec, family::CORE, PING, 11)
+                        .await
+                        .status,
+                    Status::Ok
+                );
+                write_request(
+                    &mut client,
+                    &codec,
+                    family::CORE,
+                    CANCEL,
+                    12,
+                    &Cancel {
+                        target_request_id: 10,
+                    },
+                )
+                .await;
+                assert_eq!(
+                    next_result(&mut client, &codec, family::CORE, CANCEL, 12)
+                        .await
+                        .status,
+                    Status::Ok
+                );
+                assert_eq!(
+                    next_sensitive_result(&mut client, &codec, family::GIT, QUERY, 10)
+                        .await
+                        .status,
+                    Status::Cancelled
+                );
+
+                write_request(&mut client, &codec, family::GIT, QUERY, 10, &query).await;
+                release.send(()).unwrap();
+                worker.await.unwrap().unwrap();
+                assert_eq!(
+                    next_sensitive_result(&mut client, &codec, family::GIT, QUERY, 10)
+                        .await
+                        .status,
+                    Status::Ok
+                );
+                drop(client);
+                timeout(TEST_TIMEOUT, server_task).await.unwrap().unwrap();
+            });
+    }
+
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn git_watch_initial_snapshot_carries_worktree_status() {
         let root = tempfile::tempdir().unwrap();
@@ -41162,11 +42445,24 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn git_fetch_failure_is_a_result_and_the_session_survives() {
+    #[test]
+    fn git_fetch_failure_is_a_result_and_the_session_survives() {
         if !yas_git::native::fetch_available() {
             return;
         }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(check_pending_git_operations());
+    }
+
+    #[cfg(unix)]
+    async fn check_pending_git_operations() {
+        use yas_git_wire::request_kind::{WATCH, WATCH_QUERY};
+        use yas_wire::core::request_kind::{CANCEL, PING};
+
         let root = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let status = std::process::Command::new("git")
@@ -41194,6 +42490,7 @@ mod tests {
         );
         let (mut client, codec, _, server_task) =
             start_registered_session(state, &[family::TRANSFER, family::GIT]).await;
+        let release = hold_worker();
         write_request(
             &mut client,
             &codec,
@@ -41212,6 +42509,24 @@ mod tests {
             },
         )
         .await;
+        write_request(
+            &mut client,
+            &codec,
+            family::CORE,
+            PING,
+            20,
+            &Ping {
+                sender_monotonic_ns: 1,
+            },
+        )
+        .await;
+        assert_eq!(
+            next_result(&mut client, &codec, family::CORE, PING, 20)
+                .await
+                .status,
+            Status::Ok
+        );
+        release.send(()).unwrap();
         let opened = next_sensitive_result(
             &mut client,
             &codec,
@@ -41224,6 +42539,45 @@ mod tests {
         let repository_handle = yas_git_wire::OpenResult::decode(&opened.body)
             .unwrap()
             .repository_handle;
+        let release = hold_worker();
+        let state = Watch {
+            initial_credit: 1024 * 1024,
+            resume: None,
+            extensions: Extensions::default(),
+        };
+        write_request(
+            &mut client,
+            &codec,
+            family::GIT,
+            WATCH,
+            21,
+            &yas_git_wire::Watch {
+                repository_handle,
+                datasets: yas_wire::schema::git::WATCH_HEAD as u16,
+                state: state.clone(),
+            },
+        )
+        .await;
+        write_request(
+            &mut client,
+            &codec,
+            family::GIT,
+            WATCH_QUERY,
+            22,
+            &yas_git_wire::WatchQuery {
+                repository_handle,
+                max_records: 1,
+                body: yas_git_wire::QueryBody::Log {
+                    spec: b"HEAD".to_vec(),
+                    tips: vec![],
+                    hides: vec![],
+                    path: None,
+                    flags: 0,
+                },
+                state,
+            },
+        )
+        .await;
         // The remote refuses the want, so git exits non-zero having printed
         // no ref line.
         write_request(
@@ -41243,6 +42597,51 @@ mod tests {
             },
         )
         .await;
+        let progress = next_frame(&mut client, &codec).await;
+        assert_eq!(progress.header.kind, yas_git_wire::event_kind::PROGRESS);
+        for (target_request_id, kind) in [(21, WATCH), (22, WATCH_QUERY)] {
+            let id = target_request_id + 10;
+            write_request(
+                &mut client,
+                &codec,
+                family::CORE,
+                CANCEL,
+                id,
+                &Cancel { target_request_id },
+            )
+            .await;
+            assert_eq!(
+                next_result(&mut client, &codec, family::CORE, CANCEL, id)
+                    .await
+                    .status,
+                Status::Ok
+            );
+            assert_eq!(
+                next_sensitive_result(&mut client, &codec, family::GIT, kind, target_request_id)
+                    .await
+                    .status,
+                Status::Cancelled
+            );
+        }
+        // An admitted mutation must still report its authoritative outcome.
+        write_request(
+            &mut client,
+            &codec,
+            family::CORE,
+            CANCEL,
+            33,
+            &Cancel {
+                target_request_id: 11,
+            },
+        )
+        .await;
+        assert_eq!(
+            next_result(&mut client, &codec, family::CORE, CANCEL, 33)
+                .await
+                .status,
+            Status::Conflict
+        );
+        release.send(()).unwrap();
         let fetched = loop {
             let frame = timeout(TEST_TIMEOUT, next_frame(&mut client, &codec))
                 .await
@@ -41704,6 +43103,54 @@ mod tests {
         max_datagram: u32,
         extensions: Extensions,
     ) -> (FrameCodec, ServerHello) {
+        let receive = ReceiveLimits {
+            max_frame: SERVER_MAX_FRAME,
+            max_decoded: SERVER_MAX_DECODED,
+            max_datagram,
+            max_buffered,
+        };
+        handshake_with_limits(client, family_ids, receive, extensions).await
+    }
+
+    #[cfg(unix)]
+    async fn small_frame_session(
+        family_id: u16,
+        frame: u32,
+    ) -> (DuplexStream, FrameCodec, tokio::task::JoinHandle<()>) {
+        let state =
+            crate::tests::process_transport::test_state(crate::process::Server::new(false, true));
+        let (mut client, server) = tokio::io::duplex(128 * 1024);
+        let server_task = tokio::spawn(serve_registered(
+            server,
+            Services::from_state(&state),
+            ConnectionCancellation::default(),
+            None,
+            None,
+            None,
+            ConnectionOrigin::Network,
+        ));
+        let (codec, _) = handshake_with_limits(
+            &mut client,
+            &[family_id],
+            ReceiveLimits {
+                max_frame: frame,
+                max_decoded: frame,
+                max_datagram: 0,
+                max_buffered: TEST_PEER_MAX_BUFFERED,
+            },
+            Extensions::default(),
+        )
+        .await;
+
+        (client, codec, server_task)
+    }
+
+    async fn handshake_with_limits(
+        client: &mut DuplexStream,
+        family_ids: &[u16],
+        receive: ReceiveLimits,
+        extensions: Extensions,
+    ) -> (FrameCodec, ServerHello) {
         client.write_all(&yas_wire::PREFACE).await.unwrap();
         let mut offered = family_ids.iter().copied().collect::<BTreeSet<_>>();
         loop {
@@ -41725,12 +43172,7 @@ mod tests {
         let hello = ClientHello {
             min_minor: 1,
             max_minor: 1,
-            receive: ReceiveLimits {
-                max_frame: SERVER_MAX_FRAME,
-                max_decoded: SERVER_MAX_DECODED,
-                max_datagram,
-                max_buffered,
-            },
+            receive,
             client_instance: [7; 16],
             client_name: "yas-server-test".to_owned(),
             client_release: "1".to_owned(),
@@ -50978,9 +52420,9 @@ mod tests {
         let synchronous = BTreeSet::from([
             yas_wire::schema::fs::request::CLOSE,
             yas_wire::schema::fs::request::UNWATCH,
-            yas_wire::schema::fs::request::STAGE_WRITE,
         ]);
         let expected_semantic = BTreeSet::from([
+            yas_wire::schema::fs::request::STAGE_WRITE,
             yas_wire::schema::fs::request::OPEN,
             yas_wire::schema::fs::request::WATCH,
             yas_wire::schema::fs::request::FETCH,
@@ -51047,6 +52489,10 @@ mod tests {
         );
         let (mut client, codec, _, server_task) =
             start_registered_session(state.clone(), &[family::TRANSFER, family::FS]).await;
+
+        // HELLO can arrive before client registration takes the session
+        // mutex. Wait for dispatch to start before holding it ourselves.
+        let _ = server_diagnostics(&mut client, &codec, 2).await;
 
         // Terminal-backed OPEN waits on the application session mutex. This
         // blocks the real backend without a test-only service hook, making
@@ -51248,8 +52694,18 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn fs_close_result_precedes_stage_resets_and_releases_uploads() {
+    #[test]
+    fn fs_close_result_precedes_stage_resets_and_releases_uploads() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(check_fs_close_with_pending_write());
+    }
+
+    #[cfg(unix)]
+    async fn check_fs_close_with_pending_write() {
         use std::os::unix::ffi::OsStrExt;
 
         const RECEIVE_LIMIT: u64 = 128 * 1024;
@@ -51397,6 +52853,47 @@ mod tests {
         assert_eq!(first_output.offset, 0);
         assert_eq!(first_output.data, immutable[..TRANSFER_CHUNK]);
 
+        // Retiring a partially used descriptor releases only its unused
+        // credit while the worker still owns the data.
+        let release = hold_worker();
+        let in_flight = 2048;
+        write_sensitive_transfer_event(
+            &mut client,
+            &codec,
+            yas_wire::schema::transfer::event::BYTE_DATA,
+            &ByteData {
+                transfer_id: stages[0].descriptor.transfer_id,
+                offset: 0,
+                data: vec![0x41; in_flight],
+            },
+        )
+        .await;
+
+        // Its Absent precondition would fail, but CLOSE wins before the
+        // worker can check it. No conflict from the retired root may escape.
+        let pending = yas_fs_wire::StageWrite {
+            root_handle,
+            path: yas_fs_wire::Path {
+                components: vec![b"immutable.bin".to_vec()],
+            },
+            precondition: yas_fs_wire::Precondition::Absent,
+            flags: 0,
+            mode: 0o600,
+            byte_len: 1,
+            content_hash: [1; 32],
+            initial_receive_credit: 1,
+            extensions: Extensions::default(),
+        };
+        write_request(
+            &mut client,
+            &codec,
+            family::FS,
+            yas_wire::schema::fs::request::STAGE_WRITE,
+            18,
+            &pending,
+        )
+        .await;
+
         write_request(
             &mut client,
             &codec,
@@ -51447,6 +52944,27 @@ mod tests {
             assert!(reset_transfers.insert(reset.transfer_id));
         }
         assert_eq!(reset_transfers, expected_transfers);
+        let pending_bytes =
+            (FrameHeader::request(family::FS, yas_wire::schema::fs::request::STAGE_WRITE, 18)
+                .encoded_len()
+                + pending.encode().unwrap().len()) as u64;
+        assert_eq!(
+            server_diagnostics(&mut client, &codec, 19)
+                .await
+                .aggregate_receive_buffered,
+            baseline + in_flight as u64 + pending_bytes,
+        );
+        release.send(()).unwrap();
+        let rejected = next_sensitive_result(
+            &mut client,
+            &codec,
+            family::FS,
+            yas_wire::schema::fs::request::STAGE_WRITE,
+            18,
+        )
+        .await;
+        assert_eq!(rejected.status, Status::NotFound);
+        assert!(rejected.detail.0.is_empty());
 
         write_event(
             &mut client,
@@ -51482,13 +53000,17 @@ mod tests {
             }
         }
         assert_eq!(output, immutable);
-        assert_eq!(
-            server_diagnostics(&mut client, &codec, 21)
+        timeout(TEST_TIMEOUT, async {
+            while server_diagnostics(&mut client, &codec, 21)
                 .await
-                .aggregate_receive_buffered,
-            baseline,
-            "FS CLOSE retained staged-upload receive credit",
-        );
+                .aggregate_receive_buffered
+                != baseline
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("FS CLOSE retained staged-upload receive credit");
 
         // CLOSE retries are idempotent and must not publish duplicate resets.
         write_request(
@@ -51694,8 +53216,52 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn fs_watch_fetch_stage_commit_query_and_conflict_are_native() {
+    #[test]
+    fn fs_watch_fetch_stage_commit_query_and_conflict_are_native() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(check_pending_fs_operations());
+    }
+
+    #[cfg(unix)]
+    fn hold_worker() -> oneshot::Sender<()> {
+        let (release, blocked) = oneshot::channel::<()>();
+        tokio::task::spawn_blocking(move || blocked.blocking_recv());
+        release
+    }
+
+    #[cfg(unix)]
+    async fn ping_before_disk_completion(
+        client: &mut DuplexStream,
+        codec: &FrameCodec,
+        release: oneshot::Sender<()>,
+    ) {
+        use yas_wire::core::request_kind::PING;
+        write_request(
+            client,
+            codec,
+            family::CORE,
+            PING,
+            100,
+            &Ping {
+                sender_monotonic_ns: 1,
+            },
+        )
+        .await;
+        assert_eq!(
+            next_result(client, codec, family::CORE, PING, 100)
+                .await
+                .status,
+            Status::Ok
+        );
+        release.send(()).unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn check_pending_fs_operations() {
         use std::os::unix::ffi::OsStrExt;
 
         struct TempRoot(PathBuf);
@@ -51760,6 +53326,7 @@ mod tests {
             }));
         }
 
+        let release = hold_worker();
         write_request(
             &mut client,
             &codec,
@@ -51775,6 +53342,7 @@ mod tests {
             },
         )
         .await;
+        ping_before_disk_completion(&mut client, &codec, release).await;
         let opened = next_sensitive_result(
             &mut client,
             &codec,
@@ -51983,6 +53551,7 @@ mod tests {
         let staged_bytes = (0..(yas_fs_wire::MAX_INLINE_BYTES * 3 + 17))
             .map(|index| (index.wrapping_mul(11) & 0xff) as u8)
             .collect::<Vec<_>>();
+        let release = hold_worker();
         let staged_hash = *blake3::hash(&staged_bytes).as_bytes();
         write_request(
             &mut client,
@@ -52005,6 +53574,7 @@ mod tests {
             },
         )
         .await;
+        ping_before_disk_completion(&mut client, &codec, release).await;
         let staged = next_sensitive_result(
             &mut client,
             &codec,
@@ -52018,9 +53588,15 @@ mod tests {
         assert!(staged.descriptor.sensitive_content().unwrap());
         assert!(staged.descriptor.receiver_send_credit < staged_bytes.len() as u64);
         let mut offset = 0u64;
+        let mut release = Some(hold_worker());
         let mut granted = staged.descriptor.receiver_send_credit;
         while offset < staged_bytes.len() as u64 {
             if offset == granted {
+                // Filling the first window cannot earn fresh credit until the
+                // worker writes it. Control requests must still get through.
+                if let Some(release) = release.take() {
+                    ping_before_disk_completion(&mut client, &codec, release).await;
+                }
                 let frame = next_frame(&mut client, &codec).await;
                 assert_eq!(frame.header.family, family::TRANSFER);
                 assert_eq!(frame.header.kind, yas_wire::schema::transfer::event::CREDIT,);
@@ -52048,6 +53624,7 @@ mod tests {
             .await;
             offset += count as u64;
         }
+        let release = hold_worker();
         // SENSITIVE_CONTENT covers both DATA and CLOSE for this staged
         // transfer; the test helper derives the dynamic CLOSE flag from the
         // descriptor contract.
@@ -52079,6 +53656,7 @@ mod tests {
             },
         )
         .await;
+        ping_before_disk_completion(&mut client, &codec, release).await;
         let committed = next_sensitive_result(
             &mut client,
             &codec,
@@ -52971,18 +54549,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn process_watch_spawn_stream_wait_and_replay_are_native() {
-        use std::os::unix::ffi::OsStrExt;
-
-        fn executable(name: &str) -> Vec<u8> {
-            std::env::split_paths(&std::env::var_os("PATH").expect("test PATH is set"))
-                .map(|directory| directory.join(name))
-                .find(|path| path.is_file())
-                .unwrap_or_else(|| panic!("{name} is not on PATH"))
-                .as_os_str()
-                .as_bytes()
-                .to_vec()
-        }
-
         fn observe_process_state(
             event: &StateEvent,
             process_handle: u64,
@@ -55575,6 +57141,7 @@ mod tests {
             let mut shared = state.session.lock().await;
             assert_eq!(shared.terminal_backend(created.terminal_handle), None);
             assert!(!shared.ptys.contains_key(&backend_id));
+            assert!(restart_target(&shared, created.terminal_handle, backend_id).is_none());
             // Force the narrow backend allocator to reuse its retired id. The
             // next public handle must still be fresh and the old one stale.
             shared.next_pty_id = backend_id;
@@ -55613,6 +57180,8 @@ mod tests {
                 Some(backend_id)
             );
             assert_eq!(shared.terminal_backend(created.terminal_handle), None);
+            assert!(restart_target(&shared, created.terminal_handle, backend_id).is_none());
+            assert!(restart_target(&shared, replacement.terminal_handle, backend_id).is_some());
         }
 
         write_request(
@@ -57181,6 +58750,68 @@ mod tests {
         let result = ResultPrefix::decode(&frame.payload).unwrap();
         assert_eq!(result.status, Status::Unavailable);
 
+        drop(client);
+        timeout(TEST_TIMEOUT, server_task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_output_fits_the_outer_frame_limit() {
+        let catalogue = Arc::new(RelayRouteCatalog::new());
+        catalogue
+            .replace_snapshot([("child", "socket:test")])
+            .unwrap();
+        let route = catalogue.snapshot().routes[0].clone();
+        let connector: Arc<dyn RelayConnector> = Arc::new(|_uri: String| async {
+            Ok((
+                Box::new(std::io::Cursor::new(vec![42u8; TRANSFER_CHUNK])) as RelayRead,
+                Box::new(tokio::io::sink()) as RelayWrite,
+            ))
+        });
+        let services = test_services(Some(catalogue), connector, None);
+        let (mut client, server) = tokio::io::duplex(2 * TRANSFER_CHUNK);
+        let server_task = tokio::spawn(serve(server, services, ConnectionCancellation::default()));
+        let (codec, _) = handshake_with_limits(
+            &mut client,
+            &[family::RELAY],
+            ReceiveLimits {
+                max_frame: TRANSFER_CHUNK as u32,
+                ..ReceiveLimits::recommended(0)
+            },
+            Extensions::default(),
+        )
+        .await;
+        let connect = yas_wire::schema::relay::request::CONNECT;
+        write_request(
+            &mut client,
+            &codec,
+            family::RELAY,
+            connect,
+            2,
+            &yas_wire::relay::Connect {
+                route_handle: route.route_handle,
+                generation: route.generation,
+                initial_receive_credit: TRANSFER_CHUNK as u64,
+                extensions: Extensions::default(),
+            },
+        )
+        .await;
+        let result = next_sensitive_result(&mut client, &codec, family::RELAY, connect, 2).await;
+        assert_eq!(result.status, Status::Ok);
+        let transfer = yas_wire::relay::ConnectResult::decode(&result.body)
+            .unwrap()
+            .transfer;
+        assert_eq!(transfer.max_chunk_bytes as usize, TRANSFER_CHUNK - 17);
+        let mut received = Vec::new();
+        while received.len() < TRANSFER_CHUNK {
+            let frame = next_frame(&mut client, &codec).await;
+            assert!(frame.header.sensitive);
+            assert!(frame.payload.len() + frame.header.encoded_len() <= TRANSFER_CHUNK);
+            let response = ByteData::decode(&frame.payload).unwrap();
+            assert_eq!(response.transfer_id, transfer.transfer_id);
+            assert_eq!(response.offset, received.len() as u64);
+            received.extend(response.data);
+        }
+        assert_eq!(received, vec![42; TRANSFER_CHUNK]);
         drop(client);
         timeout(TEST_TIMEOUT, server_task).await.unwrap().unwrap();
     }

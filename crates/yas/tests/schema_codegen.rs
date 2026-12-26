@@ -3,20 +3,28 @@ mod schema_codegen;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn canonical() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/yas")
 }
 
 fn temporary_schema() -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("yas-wire-schema-{}-{nonce}", std::process::id()));
-    fs::create_dir_all(path.join("families")).unwrap();
-    fs::create_dir_all(path.join("codecs")).unwrap();
+    // Parallel tests can see the same clock tick on Windows. Claim each
+    // directory exclusively, including after a previous run left files behind.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let path = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("yas-wire-schema-{}-{id}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("cannot create schema fixture {path:?}: {error}"),
+        }
+    };
+    fs::create_dir(path.join("families")).unwrap();
+    fs::create_dir(path.join("codecs")).unwrap();
     for name in ["registry.toml", "transport.toml", "state.toml"] {
         fs::copy(canonical().join(name), path.join(name)).unwrap();
     }

@@ -40,7 +40,10 @@ import {
   type YasServerHello,
 } from "./core.js";
 import type { YasExtension } from "./wire.js";
-import { YAS_FAMILY_DEPENDENCIES } from "./generated.js";
+import {
+  YAS_CORRELATED_HEADER_BYTES,
+  YAS_FAMILY_DEPENDENCIES,
+} from "./generated.js";
 import { validateYasDatagramFrame } from "./datagram.js";
 import {
   YAS_CLASS_EVENT,
@@ -79,6 +82,18 @@ export interface YasConnectionOptions extends Omit<
   "clientInstance"
 > {
   clientInstance?: Uint8Array;
+}
+
+/** Retrying the same payload cannot free space in a negotiated frame. */
+export class YasRequestTooLargeError extends YasResultError {
+  constructor() {
+    super(
+      YAS_STATUS_RESOURCE_EXHAUSTED,
+      new Uint8Array(),
+      "YAS Request exceeds peer receive frame limit",
+    );
+    this.name = "YasRequestTooLargeError";
+  }
 }
 
 export interface YasIncomingRequest {
@@ -583,16 +598,27 @@ export class YasConnection {
           "YAS Request was not advertised by the server",
         ),
       );
-    return this.sendRequestResult(family, kind, payload, sensitive);
+    return this.sendRequest<YasResultEnvelope>(
+      family,
+      kind,
+      payload,
+      sensitive,
+      { preserveResult: true },
+    );
   }
 
-  /** Decode a Result synchronously, before a following Event can be dispatched. */
+  /**
+   * Decode a Result synchronously, before a following Event can be dispatched.
+   * Aborting asks the peer to cancel. Still consume the original Result, which
+   * can win the race and publish a Transfer that needs to be drained.
+   */
   requestDecoded<T>(
     family: number,
     kind: number,
     payload: Uint8Array,
     decode: (body: Uint8Array) => T,
     sensitive?: boolean,
+    signal?: AbortSignal,
   ): Promise<T> {
     if (!this.ready)
       return this.rejectRequest(
@@ -611,7 +637,10 @@ export class YasConnection {
           "YAS Request was not advertised by the server",
         ),
       );
-    return this.sendRequest(family, kind, payload, sensitive, decode);
+    return this.sendRequest(family, kind, payload, sensitive, {
+      decode,
+      signal,
+    });
   }
 
   sendEvent(
@@ -858,8 +887,29 @@ export class YasConnection {
     kind: number,
     payload: Uint8Array,
     sensitive: boolean | undefined,
-    decode?: (body: Uint8Array) => T,
+    {
+      decode,
+      signal,
+      preserveResult,
+    }: {
+      decode?: (body: Uint8Array) => T;
+      signal?: AbortSignal;
+      preserveResult?: boolean;
+    } = {},
   ): Promise<T> {
+    if (signal?.aborted)
+      return this.rejectRequest(
+        family,
+        kind,
+        new YasResultError(YAS_STATUS_CANCELLED, new Uint8Array()),
+      );
+    // A continuation can grow beyond the peer's limit even if the first
+    // request fit. Reject it before allocating an ID or writing to the link.
+    if (
+      payload.length + YAS_CORRELATED_HEADER_BYTES >
+      this._hello!.receiveMaxFrame
+    )
+      return this.rejectRequest(family, kind, new YasRequestTooLargeError());
     const requestId = this.allocateRequestId();
     let rejectPromise!: (error: unknown) => void;
     const promise = new Promise<T>((resolve, reject) => {
@@ -868,6 +918,7 @@ export class YasConnection {
         family,
         kind,
         decode,
+        preserveResult,
         resolve: resolve as (value: unknown) => void,
         reject: rejectPromise,
       });
@@ -888,44 +939,15 @@ export class YasConnection {
       rejectPromise(error);
       this.protocolFailure(error);
     }
-    return promise;
-  }
-
-  private sendRequestResult(
-    family: number,
-    kind: number,
-    payload: Uint8Array,
-    sensitive: boolean | undefined,
-  ): Promise<YasResultEnvelope> {
-    const requestId = this.allocateRequestId();
-    let rejectPromise!: (error: unknown) => void;
-    const promise = new Promise<YasResultEnvelope>((resolve, reject) => {
-      rejectPromise = this.reportingRejection(family, kind, reject);
-      this.pending.set(requestId, {
-        family,
-        kind,
-        preserveResult: true,
-        resolve: resolve as (value: unknown) => void,
-        reject: rejectPromise,
-      });
-    });
-    try {
-      this.writeFrame(
-        encodeYasFrame({
-          family,
-          kind,
-          class: YAS_CLASS_REQUEST,
-          requestId,
-          sensitive,
-          payload,
-        }),
-      );
-    } catch (error) {
-      this.pending.delete(requestId);
-      rejectPromise(error);
-      this.protocolFailure(error);
-    }
-    return promise;
+    if (!signal) return promise;
+    const abort = () => {
+      // The Result may have arrived, or the ID may belong to a new session.
+      if (this.pending.get(requestId)?.reject === rejectPromise)
+        void this.cancel(requestId).catch(() => undefined);
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    return promise.finally(() => signal.removeEventListener("abort", abort));
   }
 
   private allocateRequestId(): number {

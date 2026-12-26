@@ -95,6 +95,25 @@ boot-scoped `root_handle`, canonical path model, case behavior, and limits. All
 later paths are root-relative vectors of raw components. A nonrecursive watch
 may open a single file directly; no synthetic parent or string split is needed.
 
+Repeated `OPEN` requests can return the same directory handle. The latest
+successful open sets the access and filesystem flags for the whole handle.
+The browser tracks each caller's catalogue separately. It sends `CLOSE`
+only after the last caller releases the handle and all pending opens have
+settled, since another open may return that handle. If pending opens could
+fill the session's root limit while closes are deferred, the browser queues
+new opens until the pending opens finish and it sends the remaining closes.
+Other operations can continue. Closing a search leaves a watch on the same
+directory running.
+
+Cancelling a pending `OPEN` leaves any existing handle for that root unchanged.
+If the canonical path makes the reply too large for the negotiated frame,
+`OPEN` returns `RESOURCE_EXHAUSTED` and leaves the root and its flags unchanged.
+If `CLOSE` wins while a `WATCH` or `STAGE_WRITE` is starting, the pending
+request returns `NOT_FOUND`, even if a later `OPEN` reuses the same handle.
+If the browser stops a watch during startup, it sends Core `CANCEL`.
+It ignores any late snapshot from that request so a replacement watch can
+start immediately.
+
 `WATCH` returns a State subscription. Its staged snapshot and later ADD,
 REPLACE, PATCH, MOVE, and REMOVE records carry exact revisions, metadata,
 BLAKE3-256 hashes, symlink targets, and optionally bounded inline content. The
@@ -103,10 +122,20 @@ the completed snapshot, and sends `STATE_ACK` only after applying a revision.
 Credit bounds unacknowledged state, and coalescing or RESET recovers from native
 watch loss without exposing platform events.
 
-`FETCH` returns one file as inline bytes or a sensitive BYTE Transfer, with an
-optional expected-hash precondition. `CLOSE` and `UNWATCH` are idempotent. A
-watch backend failure currently ends its State stream without a family CLOSED
-reason; connection recovery or an explicit reopen/resubscribe restores it.
+`FETCH`, `READ`, `INDEX`, `SEARCH` and `GREP` retain the open root at dispatch.
+A later `CLOSE` on the same connection leaves these reads in progress. This
+preserves the root identity, but the file contents can still change.
+
+`FETCH` returns one file with an optional expected-hash precondition. It uses a
+sensitive BYTE Transfer when the bytes exceed the inline limit or the reply
+would exceed the negotiated frame. Query pages use a MESSAGE Transfer in the
+same circumstances. If the receive window cannot hold a complete batch, the
+query returns `RESOURCE_EXHAUSTED`. A `GREP` match can refer to a file in an
+earlier batch. Receivers validate file indices against the assembled page.
+
+`CLOSE` and `UNWATCH` are idempotent. A watch backend failure currently ends
+its State stream without a family CLOSED reason. Connection recovery or an
+explicit reopen/resubscribe restores it.
 
 The required family limits cap roots, watches, path shape, inline/query bytes,
 query concurrency, stages, staged bytes, batch items, and catalogue entries.

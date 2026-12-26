@@ -45,11 +45,20 @@ file under a nonzero 128-bit operation ID. Reset, expiry, or session loss
 discards an uncommitted stage. The operation ID makes a durable retry idempotent
 and is echoed through watched state so the writer can recognize its mutation.
 
+The connection dispatches stage creation as a pending FS request. Each upload
+has at most one file write in flight. Subsequent chunks accumulate within the
+advertised receive window and earn fresh credit only once written. Initial
+and renewed upload windows leave a quarter of the session receive budget for
+requests and control frames. A `COMMIT` received immediately after Transfer
+close waits for the worker to finish and verify the hash. Other requests can
+proceed throughout.
+
 Closing an FS root invalidates every uncommitted stage owned by that root. The
 server first confirms the correlated `CLOSE` Result on the reliable link, then
 emits a sensitive `RESET` for each published upload Transfer and releases its
-stage mapping and receive credit. Late Transfer traffic is ignored; immutable
-downloads that were already published remain independent of the closed root.
+stage mapping and unused receive credit. A worker still writing a batch keeps
+its bytes charged until it finishes. Late Transfer traffic is ignored.
+Published immutable downloads remain independent of the closed root.
 
 `APPLY` handles bounded inline writes plus `MKDIR`, `REMOVE`, `RENAME`,
 `SYMLINK`, and `HARDLINK` as typed batch items. Each item carries its own
@@ -57,6 +66,12 @@ precondition and result. Requested all-or-none behavior is accepted only where
 the platform can provide it; otherwise the Request settles with `UNSUPPORTED`
 rather than pretending to provide a filesystem transaction. `CREATE_PARENTS`
 is explicit and valid only for operation kinds which can create a destination.
+
+Before applying a batch, YAS checks that one reply frame can carry every
+item's status, revision, modification time and possible hash, including
+hashes returned on conflict. If the frame is too small, `APPLY` returns
+`RESOURCE_EXHAUSTED` without changing any files. The caller can then
+submit smaller batches.
 
 Preconditions are `ANY`, `ABSENT`, exact entry revision, or exact BLAKE3-256
 content hash. A conflict reports the current entry revision, modification time,
@@ -82,8 +97,9 @@ The server compares an explicit native precondition under the filesystem engine
 lock immediately before mutation. `HASH` uses the current BLAKE3-256 content
 hash, `REVISION` uses the current entry revision, `ABSENT` provides
 create-exclusive behavior, and `ANY` is the deliberate unconditional escape
-hatch. A mismatch returns `CONFLICT` with typed current-entry detail; a caller
-never has to interpret an all-zero hash sentinel.
+hatch. A mismatch returns `CONFLICT` with typed current-entry detail. If the
+path makes the detail too large for the negotiated frame, YAS returns the
+same status without the optional detail. A caller can reread the entry.
 
 mtime-and-size etags can miss a same-size edit inside timestamp granularity. A
 content hash is self-verifying, while an entry revision is cheaper when the
@@ -158,8 +174,14 @@ Every failed top-level FS Result caused by an OS error carries the optional
 ResultPrefix detail tag `RESULT_OS_ERROR_EXTENSION` with an OsError (errno
 code, symbolic name, operation) beside any ConflictDetail; see
 [yas.md](yas.md#opt-in-fs-additions). The status mapping is unchanged, so
-clients that predate it only skip an optional tag. APPLY item results keep
-their `detail` text.
+clients that predate it only skip an optional tag. For `APPLY`, YAS includes
+the optional OS error list if it fits, then uses the remaining space for
+whole item `detail` strings.
+
+Within a session, a retry with the same operation ID replays the same result
+while it remains cached. If an `APPLY`, `COMMIT` or `PUBLISH` with that ID is
+still running, YAS waits for it to finish before checking the replay cache.
+A `COMMIT` waiting for its upload to finish leaves other IDs free to proceed.
 
 ## Echo and attribution
 

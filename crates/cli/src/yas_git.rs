@@ -3,7 +3,7 @@
 //! The command dispatcher uses the typed YAS Git family while the server
 //! delegates repository work to its protocol-neutral Git engine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::time::Duration;
 
@@ -21,7 +21,10 @@ use yas_wire::{
     state::{Phase, RecordKind, StateAck, StateEvent, Unwatch, WatchResult},
 };
 
-use crate::{cli::GitCommand, yas_native::NativeClient};
+use crate::{
+    cli::GitCommand,
+    yas_native::{MAX_COLLECTED_TRANSFER_BYTES, NativeClient},
+};
 
 const STATE_CREDIT: u64 = yas_wire::schema::transport::RECOMMENDED_BUFFERED;
 const QUERY_CREDIT: u64 = git::MAX_QUERY_BYTES as u64;
@@ -73,17 +76,9 @@ impl Repository {
     async fn query(
         &mut self,
         body: QueryBody,
-        page_records: u16,
         maximum_records: usize,
     ) -> Result<Vec<QueryRecord>, String> {
-        query_all(
-            &mut self.client,
-            self.handle,
-            body,
-            page_records,
-            maximum_records,
-        )
-        .await
+        query_all(&mut self.client, self.handle, body, maximum_records).await
     }
 
     async fn resolve_one(&mut self, spec: &str) -> Result<ObjectId, String> {
@@ -92,7 +87,6 @@ impl Repository {
                 QueryBody::Resolve {
                     spec: spec.as_bytes().to_vec(),
                 },
-                16,
                 16,
             )
             .await?;
@@ -233,26 +227,30 @@ async fn query_all(
     client: &mut NativeClient,
     repository_handle: u64,
     body: QueryBody,
-    page_records: u16,
     maximum_records: usize,
 ) -> Result<Vec<QueryRecord>, String> {
-    let mut cursor = QueryCursor::Start;
+    // Wide LOG frontiers can use a server token bound to the original
+    // repository handle and body. Only the cursor and page limit change.
+    let mut query = Query {
+        repository_handle,
+        max_records: 0,
+        cursor: QueryCursor::Start,
+        initial_receive_credit: QUERY_CREDIT,
+        extensions: if matches!(body, QueryBody::Log { .. }) {
+            Extensions(vec![git::log_token_extension()])
+        } else {
+            Extensions::default()
+        },
+        body,
+    };
     let mut records = Vec::new();
-    loop {
+    let mut seen_commits = BTreeSet::new();
+    while records.len() < maximum_records {
+        // Encoded bytes can end a page before the requested record count.
+        let remaining = maximum_records - records.len();
+        query.max_records = remaining.min(git::MAX_QUERY_RECORDS) as u16;
         let page: QueryPage = client
-            .request_typed(
-                family::GIT,
-                git::request_kind::QUERY,
-                &Query {
-                    repository_handle,
-                    max_records: page_records,
-                    cursor: cursor.clone(),
-                    initial_receive_credit: QUERY_CREDIT,
-                    body: body.clone(),
-                    extensions: Extensions::default(),
-                },
-                true,
-            )
+            .request_typed(family::GIT, git::request_kind::QUERY, &query, true)
             .await?;
         let typed = match page.delivery {
             PageDelivery::Inline(records) => records,
@@ -269,18 +267,29 @@ async fn query_all(
         };
         for record in typed {
             if let Some(record) = QueryRecord::decode_typed(&record).map_err(wire_error)? {
+                // A date-ordered walk can reach a common ancestor before
+                // visiting the other side of a merge. Resuming that branch
+                // can revisit the ancestor. Count it only once toward -n.
+                if let QueryRecord::Commit(commit) = &record
+                    && !seen_commits.insert(commit.object.clone())
+                {
+                    continue;
+                }
                 records.push(record);
                 if records.len() > maximum_records.min(MAX_COLLECTED_RECORDS) {
                     return Err("Git query exceeded the CLI record limit; narrow it".into());
                 }
             }
         }
-        cursor = page.next_cursor;
-        if matches!(cursor, QueryCursor::Start) || records.len() >= maximum_records {
-            records.truncate(maximum_records);
-            return Ok(records);
+        query.cursor = page.next_cursor;
+        if matches!(query.cursor, QueryCursor::Start) {
+            break;
+        }
+        if records.len() == MAX_COLLECTED_RECORDS {
+            return Err("Git query exceeded the CLI record limit; narrow it".into());
         }
     }
+    Ok(records)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -319,12 +328,10 @@ async fn cmd_log(
         path: path.as_deref().map(fs_path).transpose()?,
         flags,
     };
-    if watch {
+    if watch && limit > 0 {
         return watch_log(&mut repository, body, limit, full_message, json).await;
     }
-    let records = repository
-        .query(body, limit.max(1), usize::from(limit))
-        .await?;
+    let records = repository.query(body, usize::from(limit)).await?;
     print_commits(records, full_message, json);
     repository.close().await?;
     Ok(0)
@@ -344,12 +351,12 @@ async fn watch_log(
             git::request_kind::WATCH_QUERY,
             &WatchQuery {
                 repository_handle: repository.handle,
-                max_records: limit.max(1),
+                max_records: limit.min(git::MAX_QUERY_RECORDS as u16),
                 body,
                 state: yas_wire::state::Watch {
                     initial_credit: STATE_CREDIT,
                     resume: None,
-                    extensions: Extensions::default(),
+                    extensions: Extensions(vec![git::log_token_extension()]),
                 },
             },
             true,
@@ -391,7 +398,7 @@ async fn watch_log(
                 }
                 print_commits(records, full_message, json);
                 if page.flags & yas_wire::schema::git::QUERY_PAGE_MORE as u16 != 0 && !json {
-                    eprintln!("… (more; raise -n)");
+                    eprintln!("… (more commits available)");
                 }
             }
         }
@@ -493,7 +500,6 @@ async fn cmd_diff(
                     max_bytes: git::MAX_QUERY_BYTES as u32,
                     flags,
                 },
-                git::MAX_QUERY_RECORDS as u16,
                 MAX_COLLECTED_RECORDS,
             )
             .await?
@@ -511,7 +517,6 @@ async fn cmd_diff(
                     rename_threshold: 0,
                     flags,
                 },
-                git::MAX_QUERY_RECORDS as u16,
                 MAX_COLLECTED_RECORDS,
             )
             .await?
@@ -520,7 +525,9 @@ async fn cmd_diff(
         match record {
             QueryRecord::Diff(diff) => print_diff(&diff, json),
             QueryRecord::PatchContent(content) => {
-                let bytes = content_bytes(&mut repository.client, content).await?;
+                let bytes =
+                    content_bytes(&mut repository.client, content, git::MAX_QUERY_BYTES as u32)
+                        .await?;
                 if json {
                     println!(
                         "{}",
@@ -641,7 +648,6 @@ async fn cmd_show(
                 flags: yas_wire::schema::git::BLOB_WHOLE as u16,
             },
             1,
-            1,
         )
         .await
     {
@@ -666,7 +672,7 @@ async fn cmd_show(
         repository.close().await?;
         return Ok(1);
     };
-    let bytes = content_bytes(&mut repository.client, content).await?;
+    let bytes = content_bytes(&mut repository.client, content, max_len).await?;
     std::io::stdout()
         .write_all(&bytes)
         .map_err(|error| format!("writing stdout: {error}"))?;
@@ -701,7 +707,6 @@ async fn tree_entries(
                 tree,
                 path: fs_path(path)?,
             },
-            git::MAX_QUERY_RECORDS as u16,
             MAX_COLLECTED_RECORDS,
         )
         .await
@@ -749,7 +754,6 @@ async fn commit_object(
                 path: None,
                 flags: yas_wire::schema::git::LOG_FULL_MESSAGE as u16,
             },
-            1,
             1,
         )
         .await?;
@@ -814,7 +818,6 @@ async fn cmd_ls_files(
                 path: (!path.is_empty()).then(|| fs_path(&path)).transpose()?,
                 flags: yas_wire::schema::git::INDEX_STAGED as u16,
             },
-            git::MAX_QUERY_RECORDS as u16,
             MAX_COLLECTED_RECORDS,
         )
         .await?;
@@ -853,7 +856,7 @@ async fn cmd_merge_base(
         objects.push(repository.resolve_one(&revision).await?);
     }
     let records = repository
-        .query(QueryBody::MergeBase { objects }, 16, 16)
+        .query(QueryBody::MergeBase { objects }, 16)
         .await?;
     let bases = records
         .into_iter()
@@ -902,7 +905,6 @@ async fn cmd_blame(
                     0
                 },
             },
-            git::MAX_QUERY_RECORDS as u16,
             MAX_COLLECTED_RECORDS,
         )
         .await?;
@@ -951,7 +953,6 @@ async fn cmd_reflog(
                     0
                 },
             },
-            limit.max(1),
             usize::from(limit),
         )
         .await?;
@@ -1001,7 +1002,6 @@ async fn cmd_discover(
             max_depth: u16::from(depth),
             flags,
         },
-        git::MAX_QUERY_RECORDS as u16,
         MAX_COLLECTED_RECORDS,
     )
     .await?;
@@ -1259,12 +1259,25 @@ fn print_status(entities: &BTreeMap<(u16, Vec<u8>), EntityRecord>, json: bool) {
 async fn content_bytes(
     client: &mut NativeClient,
     content: ContentRecord,
+    max_len: u32,
 ) -> Result<Vec<u8>, String> {
-    let expected = content.next_offset.saturating_sub(content.offset);
+    // Both BLOB_WHOLE and PATCH_TEXT request the entire object. A blob's
+    // BYTE Transfer can be larger than the query page carrying its descriptor.
+    let expected = content.byte_len;
+    if content.offset != 0
+        || content.next_offset != expected
+        || (max_len != 0 && expected > u64::from(max_len))
+    {
+        return Err("invalid YAS Git content length".into());
+    }
     match content.delivery {
         ContentDelivery::Inline(bytes) => Ok(bytes),
         ContentDelivery::Transfer(descriptor) => client
-            .receive_byte_transfer(&descriptor, Some(expected), git::MAX_QUERY_BYTES as u64)
+            .receive_byte_transfer(
+                &descriptor,
+                Some(expected),
+                expected.clamp(QUERY_CREDIT, MAX_COLLECTED_TRANSFER_BYTES),
+            )
             .await
             .map_err(String::from),
     }

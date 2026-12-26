@@ -155,6 +155,13 @@ fn discover_within_path(
             !is_repo && want_bare && dir.join("HEAD").is_file() && dir.join("objects").is_dir();
         if is_repo || bare {
             if let Some(record) = repo_record(&dir, &mut seen) {
+                // Bare repositories have no worktree. Their Git directory
+                // identifies the resume point in the same path cursor.
+                let cursor = if record.0.is_empty() {
+                    &record.1
+                } else {
+                    &record.0
+                };
                 // `after` is a skip *during* the walk, not a filter over
                 // the result: the cap has to measure newly-returned repos,
                 // or a resume re-walks the same first page, stops at the
@@ -162,14 +169,14 @@ fn discover_within_path(
                 if skipping {
                     // The cursor names the last repository a page
                     // delivered, so seeing it means the next one is new.
-                    if record.0 == after {
+                    if cursor == after {
                         skipping = false;
                     }
                 } else if emitted >= limits.results_max {
                     flags |= GIT_DISCOVER_TRUNCATED;
                     break;
                 } else {
-                    last = record.0.clone();
+                    last.clone_from(cursor);
                     emitted += 1;
                     push_git_discover_record(
                         &mut records,
@@ -202,10 +209,16 @@ fn discover_within_path(
             }
         }
     }
-    // Every truncation says where it stopped, whichever budget ran out —
-    // except a walk that scanned itself out before finding anything, which
-    // has no stopping point to name and is honestly unresumable.
-    if flags & GIT_DISCOVER_TRUNCATED != 0 && !last.is_empty() {
+    // A moved or removed repository leaves no place to resume. An empty
+    // success here would silently drop every repository after the cursor.
+    if skipping {
+        return fail(crate::model::GIT_STATUS_CONFLICT);
+    }
+    if flags & GIT_DISCOVER_TRUNCATED != 0 {
+        // The wire page needs a repository path to signal more results.
+        if last.is_empty() {
+            return fail(crate::model::GIT_STATUS_BUDGET);
+        }
         push_git_discover_record(
             &mut records,
             &GitDiscoverRecord::Cursor {
@@ -237,6 +250,38 @@ fn repo_record(
     Some((info.workdir, info.gitdir, flags))
 }
 
+// gix's forward iterator reads the whole file and its reflog_path is
+// private. Resolve the same validated names for a streaming reader.
+fn reflog_path(refs: &gix::refs::file::Store, full: &gix::refs::FullNameRef) -> std::path::PathBuf {
+    use gix::refs::Category::{LinkedPseudoRef, LinkedRef, MainPseudoRef, MainRef};
+    let common = refs.common_dir_resolved();
+    let (mut path, name) = match full.category_and_short_name() {
+        Some((MainRef | MainPseudoRef, short)) => (common.to_owned(), short),
+        Some((LinkedRef { name } | LinkedPseudoRef { name }, short)) => {
+            let private = <&gix::refs::FullNameRef>::try_from(short)
+                .ok()
+                .and_then(|name| name.category())
+                .is_some_and(|category| category.is_worktree_private());
+            let base = if private {
+                common.join("worktrees").join(gix::path::from_bstr(name))
+            } else {
+                common.to_owned()
+            };
+            (base, short)
+        }
+        Some((category, _)) if category.is_worktree_private() => {
+            (refs.git_dir().to_owned(), full.as_bstr())
+        }
+        _ => (common.to_owned(), full.as_bstr()),
+    };
+    path.push("logs");
+    if let Some(namespace) = &refs.namespace {
+        path.push(namespace.to_path());
+    }
+    path.push(gix::path::to_native_path_on_windows(name));
+    path
+}
+
 impl RepoHandle {
     /// `GIT_REFLOG`: entries for any ref, generalizing the reader that
     /// already served the stash.
@@ -256,18 +301,14 @@ impl RepoHandle {
             return fail(GIT_STATUS_INVALID);
         }
         let repo = self.local();
+        // A ref name is already literal UTF-8. Percent sequences such
+        // as "%2F" can distinguish two different branches.
         let name = if req.ref_name.is_empty() {
-            "HEAD".to_string()
+            "HEAD"
         } else {
-            match crate::decode_path_bytes(req.ref_name) {
-                Some(bytes) => match String::from_utf8(bytes) {
-                    Ok(name) => name,
-                    Err(_) => return fail(GIT_STATUS_INVALID),
-                },
-                None => return fail(GIT_STATUS_INVALID),
-            }
+            req.ref_name
         };
-        let Ok(full): Result<&gix::refs::FullNameRef, _> = name.as_str().try_into() else {
+        let Ok(full): Result<&gix::refs::FullNameRef, _> = name.try_into() else {
             return fail(GIT_STATUS_INVALID);
         };
         let limit = if req.limit == 0 {
@@ -292,62 +333,19 @@ impl RepoHandle {
         // end the flags select; skipping them is what makes a reflog longer
         // than one page reachable at all.
         let skip = usize::try_from(req.after_pos).unwrap_or(usize::MAX);
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut lines: Vec<gix::refs::log::Line> = Vec::new();
-        let mut seen = 0usize;
-        let mut truncated = false;
-        // The reverse reader is the one the stash already used; the forward
-        // reader yields borrowed lines, so own them before the buffer is
-        // reused.
-        if oldest_first {
-            let Ok(Some(iter)) = repo.refs.reflog_iter(full, &mut buf) else {
-                return if ref_exists {
-                    reflog_response(nonce, GIT_STATUS_OK, 0, &[])
-                } else {
-                    fail(GIT_STATUS_NOT_FOUND)
-                };
-            };
-            for entry in iter.flatten() {
-                if cancel.is_cancelled() {
-                    return fail(GIT_STATUS_CANCELLED);
-                }
-                seen += 1;
-                if seen <= skip {
-                    continue;
-                }
-                if lines.len() >= limit {
-                    truncated = true;
-                    break;
-                }
-                lines.push(entry.into());
-            }
-        } else {
-            let Ok(Some(iter)) = repo.refs.reflog_iter_rev(full, &mut buf) else {
-                return if ref_exists {
-                    reflog_response(nonce, GIT_STATUS_OK, 0, &[])
-                } else {
-                    fail(GIT_STATUS_NOT_FOUND)
-                };
-            };
-            for entry in iter.flatten() {
-                if cancel.is_cancelled() {
-                    return fail(GIT_STATUS_CANCELLED);
-                }
-                seen += 1;
-                if seen <= skip {
-                    continue;
-                }
-                if lines.len() >= limit {
-                    truncated = true;
-                    break;
-                }
-                lines.push(entry);
-            }
-        }
-
+        let max_bytes = self.budgets.bytes_max.min(crate::model::MAX_ENGINE_BYTES);
+        // Typed header, flags, index, timestamps, empty committer, message
+        // length and both object IDs.
+        let fixed_bytes = 38 + 2 * (4 + repo.object_hash().len_in_bytes());
+        let mut remaining = max_bytes;
         let mut records = Vec::new();
-        for line in &lines {
-            let (msg, _) = crate::utf8_lossy_flag(line.message.as_ref());
+        let mut push = |line: gix::refs::log::Line| {
+            let msg = String::from_utf8_lossy(line.message.as_ref());
+            let size = fixed_bytes + msg.len();
+            if records.len() >= limit || size > remaining {
+                return false;
+            }
+            remaining -= size;
             let time = line.signature.time;
             push_git_reflog_record(
                 &mut records,
@@ -360,19 +358,112 @@ impl RepoHandle {
                     msg: &msg,
                 },
             );
+            true
+        };
+        let missing = || {
+            if ref_exists {
+                reflog_response(nonce, GIT_STATUS_OK, 0, &[])
+            } else {
+                fail(GIT_STATUS_NOT_FOUND)
+            }
+        };
+        if cancel.is_cancelled() {
+            return fail(GIT_STATUS_CANCELLED);
+        }
+        const WINDOW: usize = 64 * 1024;
+        let mut truncated = false;
+        if oldest_first {
+            use std::io::{BufRead, BufReader, Read};
+            let path = reflog_path(&repo.refs, full);
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound || path.is_dir() => {
+                    return missing();
+                }
+                Err(_) => return fail(GIT_STATUS_OTHER),
+            };
+            let mut reader = BufReader::with_capacity(WINDOW, file);
+            let mut buf = Vec::new();
+            let mut seen = 0;
+            loop {
+                if cancel.is_cancelled() {
+                    return fail(GIT_STATUS_CANCELLED);
+                }
+                // Poll cancellation between chunks even within one long
+                // entry. Allow the same room for metadata as in reverse.
+                let size = WINDOW.min(max_bytes + WINDOW + 1 - buf.len());
+                let mut chunk = (&mut reader).take(size as u64);
+                match chunk.read_until(b'\n', &mut buf) {
+                    Err(err) if err.kind() == std::io::ErrorKind::IsADirectory => return missing(),
+                    Err(_) => return fail(GIT_STATUS_OTHER),
+                    Ok(0) if buf.is_empty() => break,
+                    Ok(_) if buf.len() > max_bytes + WINDOW => {
+                        truncated = true;
+                        break;
+                    }
+                    Ok(WINDOW) if !buf.ends_with(b"\n") => continue,
+                    Ok(_) => {}
+                }
+                if let Some(Ok(line)) = gix::refs::file::log::iter::forward(&buf).next() {
+                    seen += 1;
+                    if seen > skip && (line.message.len() > max_bytes || !push(line.into())) {
+                        truncated = true;
+                        break;
+                    }
+                }
+                buf.clear();
+            }
+        } else {
+            // gix's reverse iterator stops with an I/O error when a line
+            // exceeds the window. Retry up to a page-sized message plus
+            // metadata. Once the page has entries, resume at that line.
+            use gix::refs::file::log::iter::reverse::Error;
+            let mut window = WINDOW;
+            'read: loop {
+                let mut buf = vec![0; window];
+                let iter = match repo.refs.reflog_iter_rev(full, &mut buf) {
+                    Ok(Some(iter)) => iter,
+                    Ok(None) => return missing(),
+                    Err(_) => return fail(GIT_STATUS_OTHER),
+                };
+                let mut seen = 0;
+                for entry in iter {
+                    if cancel.is_cancelled() {
+                        return fail(GIT_STATUS_CANCELLED);
+                    }
+                    let line = match entry {
+                        Ok(line) => line,
+                        Err(Error::Decode(_)) => continue,
+                        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::Other => {
+                            if seen > skip {
+                                truncated = true;
+                                break;
+                            }
+                            if window >= max_bytes + WINDOW {
+                                return fail(crate::model::GIT_STATUS_BUDGET);
+                            }
+                            window = (window * 2).min(max_bytes + WINDOW);
+                            continue 'read;
+                        }
+                        Err(_) => return fail(GIT_STATUS_OTHER),
+                    };
+                    seen += 1;
+                    if seen > skip && !push(line) {
+                        truncated = true;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        if truncated && records.is_empty() {
+            return fail(crate::model::GIT_STATUS_BUDGET);
         }
         let mut flags = 0u8;
         if truncated {
             flags |= GIT_REFLOG_TRUNCATED;
-            // Where it stopped, counted from the same end the flags chose,
-            // so the next page is `after_pos` = this.
-            push_git_reflog_record(
-                &mut records,
-                &GitReflogRecord::Cursor {
-                    after: "",
-                    pos: (skip + lines.len()) as u64,
-                },
-            );
+            let pos = (skip + records.len()) as u64;
+            push_git_reflog_record(&mut records, &GitReflogRecord::Cursor { after: "", pos });
         }
         reflog_response(nonce, GIT_STATUS_OK, flags, &records)
     }
@@ -418,6 +509,9 @@ impl RepoHandle {
 
         let skip = usize::try_from(req.after_pos).unwrap_or(usize::MAX);
         let limit = self.budgets.worktrees_max;
+        // The number of worktree opens bounds paths and HEADs. Lock
+        // reasons can be arbitrarily large, so share a page budget.
+        let mut lock_bytes = self.budgets.bytes_max.min(crate::model::MAX_ENGINE_BYTES);
         let mut records = Vec::new();
         let mut emitted = 0usize;
         let mut seen = 0usize;
@@ -485,10 +579,15 @@ impl RepoHandle {
             // the proxy.
             let lock = if proxy.is_locked() {
                 flags |= GIT_WORKTREE_LOCKED;
-                proxy
-                    .lock_reason()
-                    .map(|r| crate::escape_bstr(r.as_ref()))
-                    .unwrap_or_default()
+                let Some(reason) = worktree_lock_reason(proxy.git_dir(), lock_bytes) else {
+                    if emitted == 0 {
+                        return fail(crate::model::GIT_STATUS_BUDGET);
+                    }
+                    truncated = true;
+                    break;
+                };
+                lock_bytes -= reason.len();
+                reason
             } else {
                 String::new()
             };
@@ -537,6 +636,29 @@ impl RepoHandle {
         }
         worktrees_response(nonce, GIT_STATUS_OK, flags, &records)
     }
+}
+
+// Match gix's trimmed, empty-on-read-error lock reason without reading
+// the whole file. Allow a trailing CRLF and probe one byte beyond it.
+fn worktree_lock_reason(git_dir: &std::path::Path, limit: usize) -> Option<String> {
+    use gix::bstr::ByteSlice;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    if std::fs::File::open(git_dir.join("locked"))
+        .and_then(|file| file.take(limit as u64 + 3).read_to_end(&mut bytes))
+        .is_err()
+    {
+        return Some(String::new());
+    }
+    if bytes.len() > limit + 2 {
+        return None;
+    }
+    let trimmed = bytes.trim();
+    let reason = match std::str::from_utf8(trimmed) {
+        Ok(text) => text.to_owned(),
+        Err(_) => crate::escape_bstr(trimmed),
+    };
+    (reason.len() <= limit).then_some(reason)
 }
 
 /// `(oid, branch, detached)` for one worktree's HEAD, in the shape the
@@ -852,19 +974,20 @@ fn hex_oid(hex: &str) -> crate::model::GitOid {
 
 /// Lines in the blob at `path` in `commit`'s tree, counting a final line
 /// with no newline — the same count `git blame` attributes over.
-fn blob_line_count(repo: &gix::Repository, commit: gix::ObjectId, path: &[u8]) -> Result<u32, u8> {
+fn blob_line_count(
+    repo: &gix::Repository,
+    commit: gix::ObjectId,
+    path: &[u8],
+    cancel: &Cancel,
+) -> Result<u32, u8> {
     let object = repo.find_object(commit).map_err(|_| GIT_STATUS_NOT_FOUND)?;
     let tree = object.peel_to_tree().map_err(|_| GIT_STATUS_WRONG_TYPE)?;
-    let entry = tree
-        .lookup_entry_by_path(gix::path::from_byte_slice(path))
-        .map_err(|_| GIT_STATUS_OTHER)?
+    let (mode, id) = crate::requests::lookup_tree_entry(tree, path, Some(cancel))?
         .ok_or(GIT_STATUS_NOT_FOUND)?;
-    if !entry.mode().is_blob() {
+    if !mode.is_blob() {
         return Err(GIT_STATUS_WRONG_TYPE);
     }
-    let blob = repo
-        .find_object(entry.oid())
-        .map_err(|_| GIT_STATUS_NOT_FOUND)?;
+    let blob = repo.find_object(id).map_err(|_| GIT_STATUS_NOT_FOUND)?;
     let data: &[u8] = &blob.data;
     if data.is_empty() {
         return Ok(0);
@@ -920,7 +1043,7 @@ impl RepoHandle {
         // file, or "from line N to the end", fails outright. It is also
         // what bounds a whole-file blame, which would otherwise walk
         // unbounded however large the file.
-        let total = match blob_line_count(&repo, suspect, &path) {
+        let total = match blob_line_count(&repo, suspect, &path, cancel) {
             Ok(total) => total,
             Err(status) => return fail(status),
         };
@@ -1082,3 +1205,28 @@ pub(crate) fn open_submodule_path(
 
 /// The name of a repository's git directory or gitfile inside a worktree.
 const GIT_DIR_NAME: &str = ".git";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_reports_an_exhausted_scan_without_a_cursor() {
+        // The source directory contains Cargo.toml, so even listing its
+        // direct children requires a nonzero scan budget.
+        let page = discover_within_path(
+            1,
+            0,
+            1,
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            "",
+            &Cancel::default(),
+            DiscoverLimits {
+                depth_max: 1,
+                results_max: 1,
+                scan_max: 0,
+            },
+        );
+        assert_eq!(page.status, crate::model::GIT_STATUS_BUDGET);
+    }
+}

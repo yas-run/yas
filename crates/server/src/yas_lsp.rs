@@ -17,7 +17,7 @@ use yas_wire::core::{RuntimeState, Status};
 use yas_wire::fs as fs_wire;
 use yas_wire::lsp as wire;
 
-use super::{AppState, resolve_term_cwd, yas_fs};
+use super::{AppState, ConnectionCancellation, terminal_cwd, yas_fs};
 
 const STREAM_QUEUE: usize = 8;
 const MAX_REPLAYS: usize = 1_024;
@@ -71,13 +71,22 @@ struct SessionInner {
     closed: AtomicBool,
 }
 
+pub(crate) struct PreparedOpen {
+    pub(crate) result: wire::OpenResult,
+    prepared: Box<yas_lsp::Prepared>,
+    diagnostics_settle_ms: u16,
+}
+
 struct WorkspaceInner {
     handle: u64,
     revision: AtomicU64,
     root: PathBuf,
     attachment: Arc<yas_lsp::Attachment>,
     feed: StdMutex<Option<Feed>>,
-    closed: AtomicBool,
+    // UNWATCH can drop the waiter while its blocking checksum job still runs.
+    // A replacement watch waits for that job before starting another.
+    diagnostic_worker: Arc<tokio::sync::Mutex<()>>,
+    closed: ConnectionCancellation,
 }
 
 /// The attachment's event stream and what it has delivered so far. The
@@ -86,7 +95,7 @@ struct WorkspaceInner {
 struct Feed {
     receiver: mpsc::Receiver<yas_lsp::native::Event>,
     state: BTreeMap<u16, yas_lsp::native::Server>,
-    diagnostics: BTreeMap<PathBuf, yas_lsp::native::FileDiagnostics>,
+    diagnostics: Arc<BTreeMap<PathBuf, yas_lsp::native::FileDiagnostics>>,
     state_update: Option<u32>,
     diagnostics_update: Option<u32>,
 }
@@ -197,6 +206,8 @@ pub(crate) struct Watch {
     feed: Option<Feed>,
     pending_backend: AtomicU32,
     pending_diagnostics: AtomicU32,
+    preparing_diagnostics: Option<DiagnosticTask>,
+    cancel_diagnostics: Arc<AtomicBool>,
     owner: Weak<SessionInner>,
 }
 
@@ -215,11 +226,42 @@ pub(crate) enum WatchEvent {
     },
 }
 
+#[derive(Clone)]
+pub(crate) struct QuerySnapshot {
+    workspace: Arc<WorkspaceInner>,
+    revision: u64,
+}
+
+impl QuerySnapshot {
+    fn validate(&self, has_edits: impl FnOnce() -> bool) -> Result<(), Error> {
+        if self.workspace.closed.is_cancelled() {
+            return Err(Error::new(Status::Unavailable, "LSP workspace is closed"));
+        }
+        // The engine projects ranges against the open documents at reply
+        // time. A buffer change can give an old edit a new hash or translate
+        // a completion's replacement range against the wrong text.
+        if self.workspace.revision.load(Ordering::Acquire) != self.revision && has_edits() {
+            return Err(Error::new(
+                Status::Stale,
+                "LSP buffers changed during query",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_reply(&self, data: QueryData) -> Result<QueryData, Error> {
+        self.validate(|| data.has_edits())?;
+        Ok(data)
+    }
+}
+
 pub(crate) struct PendingQuery {
     nonce: u16,
     max_records: usize,
     cursor: Option<QueryCursor>,
-    workspace: Arc<WorkspaceInner>,
+    snapshot: QuerySnapshot,
+    target: Option<QueryTarget>,
+    cancel: ConnectionCancellation,
     owner: Weak<SessionInner>,
     receiver: oneshot::Receiver<yas_lsp::native::QueryResponse>,
     completed: bool,
@@ -235,12 +277,29 @@ pub(crate) struct QueryData {
     pub(crate) records: Vec<wire::QueryRecord>,
 }
 
+impl QueryData {
+    fn has_edits(&self) -> bool {
+        self.records.iter().any(|record| match record {
+            wire::QueryRecord::Edit(_) => true,
+            wire::QueryRecord::Action(action) => !action.edits.is_empty(),
+            wire::QueryRecord::Completion(item) => item.replacement_range.is_some(),
+            _ => false,
+        })
+    }
+}
+
+struct QueryTarget {
+    path: PathBuf,
+    revision: u64,
+    hash: [u8; 32],
+}
+
 type QueryArguments = (
     yas_lsp::native::QueryKind,
     u8,
     u32,
     u32,
-    Option<PathBuf>,
+    Option<QueryTarget>,
     String,
 );
 
@@ -431,32 +490,42 @@ impl Runtime {
 }
 
 impl Session {
-    pub(crate) async fn open(
+    pub(crate) async fn prepare_open(
         &self,
         request: &wire::Open,
-        fs: Option<&yas_fs::Session>,
-    ) -> Result<wire::OpenResult, Error> {
+        fs: Option<&yas_fs::OpenedRoots>,
+        terminal_source: Option<Result<PathBuf, Error>>,
+        cancel: ConnectionCancellation,
+    ) -> Result<PreparedOpen, Error> {
         self.ensure_open()?;
         if self.inner.workspaces.lock().unwrap().len()
             >= wire::Limits::HARD.max_workspaces_per_session as usize
         {
             return Err(Error::exhausted("LSP workspace limit reached"));
         }
-        let source = self.resolve_source(&request.source, fs).await?;
+        let source = match terminal_source {
+            Some(source) => source?,
+            None => self.resolve_source(&request.source, fs).await?,
+        };
         let open_mode = request.open_mode;
         let language = request.language.clone();
         let profile = request.profile.clone();
         let initialization_options = request.initialization_options.clone();
         let prepared = tokio::task::spawn_blocking(move || {
+            // Discovery can launch language servers. Skip it if CANCEL won
+            // while resolving the source or waiting for the worker.
+            if cancel.is_cancelled() {
+                return Err(Error::new(Status::Cancelled, "LSP OPEN cancelled"));
+            }
             if open_mode == yas_wire::schema::lsp::OPEN_EXPLICIT as u8 {
                 yas_lsp::prepare_explicit(&source, &language, &profile, &initialization_options)
             } else {
                 yas_lsp::prepare_native(&source)
             }
+            .map_err(|failure| Error::new(native_status(failure.status), failure.detail))
         })
         .await
-        .map_err(|_| Error::new(Status::Internal, "LSP prepare task failed"))?
-        .map_err(|failure| Error::new(native_status(failure.status), failure.detail))?;
+        .map_err(|_| Error::new(Status::Internal, "LSP prepare task failed"))??;
         let (prepared, missing) = prepared;
         let workspace_handle = next_global_handle(&self.inner.runtime.inner.next_workspace)?;
         let backend_count = u16::try_from(prepared.backend_count())
@@ -474,16 +543,41 @@ impl Session {
         } else {
             Extensions::default()
         };
-        let root = prepared.root().to_path_buf();
-        let canonical_root = os_path_bytes(&root);
+        Ok(PreparedOpen {
+            result: wire::OpenResult {
+                workspace_handle,
+                workspace_revision: 1,
+                position_encoding: yas_wire::schema::lsp::POSITION_UTF8 as u8,
+                backend_count,
+                capabilities,
+                canonical_root: os_path_bytes(prepared.root()),
+                extensions,
+            },
+            prepared: Box::new(prepared),
+            diagnostics_settle_ms: request.diagnostics_settle_ms,
+        })
+    }
+
+    /// Only a live OPEN with a deliverable Result may acquire a workspace
+    /// slot and start the attachment's event stream.
+    pub(crate) fn publish_open(&self, open: PreparedOpen) -> Result<wire::OpenResult, Error> {
+        let mut workspaces = self.inner.workspaces.lock().unwrap();
+        if workspaces.len() >= wire::Limits::HARD.max_workspaces_per_session as usize {
+            return Err(Error::exhausted("LSP workspace limit reached"));
+        }
+        let workspace_handle = open.result.workspace_handle;
+        let root = open.prepared.root().to_path_buf();
         let (sender, receiver) = mpsc::channel(STREAM_QUEUE);
         let sink: yas_lsp::native::EventSink =
             Arc::new(move |event| sender.try_send(event).is_ok());
         // Keep both engine streams attached. Native WATCH still controls what
         // is exposed and charged to the peer; this avoids a lossy late-attach
         // transition after OPEN has already published its result.
-        let attachment = Arc::new(prepared.attach_native(request.diagnostics_settle_ms, sink));
-        self.inner.workspaces.lock().unwrap().insert(
+        let attachment = Arc::new(
+            open.prepared
+                .attach_native(open.diagnostics_settle_ms, sink),
+        );
+        workspaces.insert(
             workspace_handle,
             Arc::new(WorkspaceInner {
                 handle: workspace_handle,
@@ -493,22 +587,15 @@ impl Session {
                 feed: StdMutex::new(Some(Feed {
                     receiver,
                     state: BTreeMap::new(),
-                    diagnostics: BTreeMap::new(),
+                    diagnostics: Arc::default(),
                     state_update: None,
                     diagnostics_update: None,
                 })),
-                closed: AtomicBool::new(false),
+                diagnostic_worker: Arc::default(),
+                closed: ConnectionCancellation::default(),
             }),
         );
-        Ok(wire::OpenResult {
-            workspace_handle,
-            workspace_revision: 1,
-            position_encoding: yas_wire::schema::lsp::POSITION_UTF8 as u8,
-            backend_count,
-            capabilities,
-            canonical_root,
-            extensions,
-        })
+        Ok(open.result)
     }
 
     pub(crate) fn close(&self, workspace_handle: u64) -> Result<(), Error> {
@@ -520,7 +607,7 @@ impl Session {
             .unwrap()
             .remove(&workspace_handle)
             .ok_or_else(|| Error::new(Status::NotFound, "unknown LSP workspace"))?;
-        workspace.closed.store(true, Ordering::Release);
+        workspace.closed.cancel();
         let mut buffers = self.inner.buffers.lock().unwrap();
         let handles = buffers
             .by_handle
@@ -558,14 +645,16 @@ impl Session {
             feed: Some(feed),
             pending_backend: AtomicU32::new(0),
             pending_diagnostics: AtomicU32::new(0),
+            preparing_diagnostics: None,
+            cancel_diagnostics: Arc::default(),
             owner: Arc::downgrade(&self.inner),
         })
     }
 
-    async fn resolve_source(
+    pub(crate) async fn resolve_source(
         &self,
         source: &wire::WorkspaceSource,
-        fs: Option<&yas_fs::Session>,
+        fs: Option<&yas_fs::OpenedRoots>,
     ) -> Result<PathBuf, Error> {
         match source {
             wire::WorkspaceSource::PlatformPath(path) => platform_path(path),
@@ -575,24 +664,17 @@ impl Session {
             } => fs
                 .ok_or_else(|| Error::new(Status::NotFound, "unknown FS session"))?
                 .resolved_path(*root_handle, root_path)
+                .await
                 .map_err(|error| Error::new(Status::NotFound, error.to_string())),
             wire::WorkspaceSource::TerminalCwd {
                 terminal_handle,
                 suffix,
             } => {
-                let session = self.inner.runtime.inner.app.session.lock().await;
-                let pty_id = session
-                    .terminal_backend(*terminal_handle)
-                    .ok_or_else(|| Error::new(Status::NotFound, "unknown terminal"))?;
-                let pty = session
-                    .ptys
-                    .get(&pty_id)
-                    .ok_or_else(|| Error::new(Status::NotFound, "unknown terminal"))?;
-                let cwd =
-                    resolve_term_cwd(pty.osc7_cwd.as_deref(), || super::pty::pty_cwd(&pty.handle))
-                        .ok_or_else(|| {
-                            Error::new(Status::NotFound, "terminal has no working directory")
-                        })?;
+                let cwd = terminal_cwd(&self.inner.runtime.inner.app, *terminal_handle)
+                    .await
+                    .ok_or_else(|| {
+                        Error::new(Status::NotFound, "terminal has no working directory")
+                    })?;
                 let mut path = PathBuf::from(cwd);
                 append_path(&mut path, suffix)?;
                 Ok(path)
@@ -634,7 +716,7 @@ impl Watch {
 
     /// The backend and diagnostics entities an earlier WATCH already
     /// received, for the datasets this WATCH selects.
-    pub(crate) fn retained(
+    pub(crate) async fn retained(
         &self,
     ) -> Result<(Vec<wire::StateEntity>, Vec<wire::StateEntity>), Error> {
         let Some(feed) = &self.feed else {
@@ -648,15 +730,49 @@ impl Watch {
         };
         let diagnostics = match feed.diagnostics_update {
             Some(update_id) if self.wants_diagnostics() => {
-                diagnostics_entities(&self.owner, &self.workspace, update_id, &feed.diagnostics)?
+                let task = prepare_diagnostics(
+                    &self.owner,
+                    &self.workspace,
+                    update_id,
+                    feed,
+                    &self.cancel_diagnostics,
+                );
+                self.finish_diagnostics(task.await?)
             }
             _ => Vec::new(),
         };
         Ok((backend, diagnostics))
     }
 
+    fn finish_diagnostics(&self, batch: DiagnosticBatch) -> Vec<wire::StateEntity> {
+        // Only a live watch publishes contexts. A detached worker completing
+        // after UNWATCH must not overwrite those of a replacement watch.
+        if let Some(owner) = self.owner.upgrade() {
+            let mut stored = owner.diagnostics.lock().unwrap();
+            if !self.workspace.closed.is_cancelled() {
+                stored.remove_workspace(self.workspace.handle);
+                for (id, context) in batch.contexts {
+                    stored.insert(id, context);
+                }
+            }
+        }
+        batch.entities
+    }
+
     pub(crate) async fn next(&mut self) -> Option<Result<WatchEvent, Error>> {
         loop {
+            // A buffer update can win select! while disk hashes are being
+            // computed. Resume the same job on the next poll so the engine
+            // update and its acknowledgement cannot be lost.
+            if let Some(task) = &mut self.preparing_diagnostics {
+                let result = task.await;
+                self.preparing_diagnostics = None;
+                return Some(result.map(|batch| WatchEvent::Snapshot {
+                    stream: WatchStream::Diagnostics,
+                    update_id: self.pending_diagnostics.load(Ordering::Acquire),
+                    entities: self.finish_diagnostics(batch),
+                }));
+            }
             let feed = self.feed.as_mut()?;
             let Some(event) = feed.receiver.recv().await else {
                 break;
@@ -688,14 +804,15 @@ impl Watch {
                     full,
                     files,
                 } => {
+                    let diagnostics = Arc::make_mut(&mut feed.diagnostics);
                     if full {
-                        feed.diagnostics.clear();
+                        diagnostics.clear();
                     }
                     for file in files {
                         if file.diagnostics.is_empty() {
-                            feed.diagnostics.remove(&file.path);
+                            diagnostics.remove(&file.path);
                         } else {
-                            feed.diagnostics.insert(file.path.clone(), file);
+                            diagnostics.insert(file.path.clone(), file);
                         }
                     }
                     feed.diagnostics_update = Some(update_id);
@@ -705,22 +822,18 @@ impl Watch {
                             .ack_native(yas_lsp::native::Stream::Diagnostics, update_id);
                         continue;
                     }
-                    let entities = diagnostics_entities(
+                    self.pending_diagnostics.store(update_id, Ordering::Release);
+                    self.preparing_diagnostics = Some(prepare_diagnostics(
                         &self.owner,
                         &self.workspace,
                         update_id,
-                        &feed.diagnostics,
-                    );
-                    self.pending_diagnostics.store(update_id, Ordering::Release);
-                    return Some(entities.map(|entities| WatchEvent::Snapshot {
-                        stream: WatchStream::Diagnostics,
-                        update_id,
-                        entities,
-                    }));
+                        feed,
+                        &self.cancel_diagnostics,
+                    ));
                 }
             }
         }
-        self.workspace.closed.store(true, Ordering::Release);
+        self.workspace.closed.cancel();
         None
     }
 
@@ -750,6 +863,8 @@ impl Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
+        // Dropping one next() poll preserves the job. UNWATCH retires it.
+        self.cancel_diagnostics.store(true, Ordering::Release);
         let backend = self.pending_backend.swap(0, Ordering::AcqRel);
         if backend != 0 {
             self.workspace
@@ -762,7 +877,7 @@ impl Drop for Watch {
                 .attachment
                 .ack_native(yas_lsp::native::Stream::Diagnostics, diagnostics);
         }
-        if self.workspace.closed.load(Ordering::Acquire) {
+        if self.workspace.closed.is_cancelled() {
             return;
         }
         let Some(feed) = self.feed.take() else {
@@ -775,16 +890,44 @@ impl Drop for Watch {
     }
 }
 
+fn check_query_active(
+    cancel: &ConnectionCancellation,
+    closed: &ConnectionCancellation,
+) -> Result<(), Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::new(Status::Cancelled, "LSP query cancelled"));
+    }
+    if closed.is_cancelled() {
+        return Err(Error::new(Status::Unavailable, "LSP workspace is closed"));
+    }
+    Ok(())
+}
+
 impl Session {
-    pub(crate) fn query(&self, request: &wire::Query) -> Result<PendingQuery, Error> {
+    pub(crate) fn query_snapshot(&self, handle: u64) -> Result<QuerySnapshot, Error> {
         self.ensure_open()?;
+        let workspace = self.workspace(handle)?;
+        let revision = workspace.revision.load(Ordering::Acquire);
+        Ok(QuerySnapshot {
+            workspace,
+            revision,
+        })
+    }
+
+    pub(crate) async fn query(
+        &self,
+        request: &wire::Query,
+        snapshot: &QuerySnapshot,
+        cancel: ConnectionCancellation,
+    ) -> Result<PendingQuery, Error> {
         let cursor = decode_query_cursor(&request.cursor)?;
-        let workspace = self.workspace(request.workspace_handle)?;
-        if workspace.closed.load(Ordering::Acquire) {
-            return Err(Error::new(Status::Unavailable, "LSP workspace is closed"));
-        }
-        let (kind, flags, line, column, path, argument) =
-            self.query_arguments(&workspace, &request.body)?;
+        let workspace = &snapshot.workspace;
+        debug_assert_eq!(workspace.handle, request.workspace_handle);
+        check_query_active(&cancel, &workspace.closed)?;
+        let (kind, flags, line, column, target, argument) = self
+            .query_arguments(workspace, &request.body, &cancel)
+            .await?;
+        check_query_active(&cancel, &workspace.closed)?;
         let nonce = self.allocate_nonce()?;
         let (sender, receiver) = oneshot::channel();
         let sender = StdMutex::new(Some(sender));
@@ -802,7 +945,7 @@ impl Session {
                 flags,
                 line,
                 column,
-                path: path.as_deref(),
+                path: target.as_ref().map(|doc| doc.path.as_path()),
                 argument: &argument,
             },
             sink,
@@ -815,22 +958,33 @@ impl Session {
                 usize::from(request.max_records)
             },
             cursor,
-            workspace,
+            snapshot: snapshot.clone(),
+            target,
+            cancel,
             owner: Arc::downgrade(&self.inner),
             receiver,
             completed: false,
         })
     }
 
-    fn query_arguments(
+    async fn query_arguments(
         &self,
         workspace: &WorkspaceInner,
         body: &wire::QueryBody,
+        cancel: &ConnectionCancellation,
     ) -> Result<QueryArguments, Error> {
         use yas_lsp::native::QueryKind;
-        let target = |target: &wire::DocumentTarget| {
-            self.validate_target(workspace, target)?;
-            resolve_relative(&workspace.root, &target.path).map(Some)
+        let may_edit = matches!(
+            body,
+            wire::QueryBody::Formatting { .. }
+                | wire::QueryBody::Rename { .. }
+                | wire::QueryBody::CodeActions { .. }
+                | wire::QueryBody::Completion { .. }
+        );
+        let target = async |target: &wire::DocumentTarget| {
+            self.resolve_target(workspace, target, may_edit, cancel)
+                .await
+                .map(Some)
         };
         let value = match body {
             wire::QueryBody::Definition {
@@ -841,7 +995,7 @@ impl Session {
                 0,
                 position.line,
                 position.byte_column,
-                target(item)?,
+                target(item).await?,
                 String::new(),
             ),
             wire::QueryBody::References {
@@ -853,7 +1007,7 @@ impl Session {
                 u8::try_from(*flags).map_err(|_| Error::invalid("LSP reference flags"))?,
                 position.line,
                 position.byte_column,
-                target(item)?,
+                target(item).await?,
                 String::new(),
             ),
             wire::QueryBody::Hover {
@@ -864,7 +1018,7 @@ impl Session {
                 0,
                 position.line,
                 position.byte_column,
-                target(item)?,
+                target(item).await?,
                 String::new(),
             ),
             wire::QueryBody::DocumentSymbols { target: item } => (
@@ -872,7 +1026,7 @@ impl Session {
                 0,
                 0,
                 0,
-                target(item)?,
+                target(item).await?,
                 String::new(),
             ),
             wire::QueryBody::WorkspaceSymbols { query } => {
@@ -888,7 +1042,7 @@ impl Session {
                 *trigger_kind,
                 position.line,
                 position.byte_column,
-                target(item)?,
+                target(item).await?,
                 trigger.clone(),
             ),
             wire::QueryBody::CodeActions {
@@ -896,7 +1050,7 @@ impl Session {
                 range,
                 diagnostic_ids,
             } => {
-                let path = target(item)?;
+                let path = target(item).await?;
                 let diagnostics = self.inner.diagnostics.lock().unwrap();
                 let mut selected = Vec::with_capacity(diagnostic_ids.len());
                 for id in diagnostic_ids {
@@ -934,7 +1088,7 @@ impl Session {
                 tab_width,
                 flags,
             } => {
-                let path = target(item)?;
+                let path = target(item).await?;
                 let argument = serde_json::json!({
                     "range": range.map(json_range),
                     "options": {
@@ -964,7 +1118,7 @@ impl Session {
                 0,
                 position.line,
                 position.byte_column,
-                target(item)?,
+                target(item).await?,
                 new_name.clone(),
             ),
             wire::QueryBody::SignatureHelp {
@@ -975,40 +1129,56 @@ impl Session {
                 0,
                 position.line,
                 position.byte_column,
-                target(item)?,
+                target(item).await?,
                 String::new(),
             ),
         };
         Ok(value)
     }
 
-    fn validate_target(
+    async fn resolve_target(
         &self,
         workspace: &WorkspaceInner,
         target: &wire::DocumentTarget,
-    ) -> Result<(), Error> {
-        let buffers = self.inner.buffers.lock().unwrap();
-        let buffer = buffers
-            .by_path
-            .get(&(workspace.handle, target.path.clone()))
-            .and_then(|handle| buffers.by_handle.get(handle));
+        may_edit: bool,
+        cancel: &ConnectionCancellation,
+    ) -> Result<QueryTarget, Error> {
+        let mut document = QueryTarget {
+            path: resolve_relative(&workspace.root, &target.path)?,
+            revision: target.document_revision,
+            hash: target.content_hash,
+        };
         if target.document_revision != 0 {
-            let buffer = buffer.ok_or_else(|| Error::conflict("LSP buffer is not open"))?;
+            let buffers = self.inner.buffers.lock().unwrap();
+            let buffer = buffers
+                .by_path
+                .get(&(workspace.handle, target.path.clone()))
+                .and_then(|handle| buffers.by_handle.get(handle))
+                .ok_or_else(|| Error::conflict("LSP buffer is not open"))?;
             if buffer.revision != target.document_revision || buffer.hash != target.content_hash {
                 return Err(Error::conflict("LSP buffer revision or hash is stale"));
             }
-            return Ok(());
+            return Ok(document);
         }
-        if target.content_hash == [0; 32] {
-            return Ok(());
+        if !may_edit && document.hash == [0; 32] {
+            return Ok(document);
         }
-        drop(buffers);
-        let bytes = std::fs::read(resolve_relative(&workspace.root, &target.path)?)
-            .map_err(|error| Error::new(Status::Io, error.to_string()))?;
-        if *blake3::hash(&bytes).as_bytes() != target.content_hash {
-            return Err(Error::conflict("LSP disk content hash is stale"));
-        }
-        Ok(())
+        let cancel = cancel.clone();
+        let closed = workspace.closed.clone();
+        tokio::task::spawn_blocking(move || {
+            check_query_active(&cancel, &closed)?;
+            // A zero disk precondition selects the current bytes at admission.
+            // Projection can run after a watcher has loaded different text.
+            let hash = disk_hash(&document.path)
+                .map_err(|error| Error::new(Status::Io, error.to_string()))?;
+            if document.hash != [0; 32] && document.hash != hash {
+                return Err(Error::conflict("LSP disk content hash is stale"));
+            }
+            document.hash = hash;
+            Ok(document)
+        })
+        .await
+        .map_err(blocking_task_error)?
     }
 
     fn allocate_nonce(&self) -> Result<u16, Error> {
@@ -1439,25 +1609,66 @@ impl Session {
 
 impl PendingQuery {
     pub(crate) async fn finish(mut self) -> Result<QueryData, Error> {
-        let response = (&mut self.receiver)
-            .await
-            .map_err(|_| Error::new(Status::Unavailable, "LSP query channel closed"))?;
+        // Dropping the pending query sends the engine's cancel command.
+        // Disk jobs keep their permits until the current read finishes.
+        let response = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                return Err(Error::new(Status::Cancelled, "LSP query cancelled"));
+            }
+            // A pending query owns an attachment even after the workspace
+            // leaves the session map. Retire it without waiting for the server.
+            _ = self.snapshot.workspace.closed.cancelled() => {
+                return Err(Error::new(Status::Unavailable, "LSP workspace is closed"));
+            }
+            response = &mut self.receiver => {
+                response.map_err(|_| Error::new(Status::Unavailable, "LSP query channel closed"))?
+            }
+        };
         self.completed = true;
         retire_query(&self.owner, self.nonce);
-        convert_query_response(
-            &self.owner,
-            &self.workspace,
-            response,
-            self.max_records,
-            self.cursor,
-        )
+        // Locations, edits and symbols may each need a disk checksum.
+        tokio::task::spawn_blocking(move || {
+            check_query_active(&self.cancel, &self.snapshot.workspace.closed)?;
+            let edits = response
+                .records
+                .iter()
+                .any(|record| matches!(record, yas_lsp::native::QueryRecord::Edit { .. }));
+            let data = convert_query_response(
+                &self.owner,
+                &self.snapshot.workspace,
+                self.target.as_ref(),
+                response,
+                self.max_records,
+                self.cursor,
+                &self.cancel,
+            )?;
+            // A completion can carry a replacement range without a native
+            // Edit record. Check its disk target just like a formatting edit.
+            let edits = edits || data.has_edits();
+            check_query_active(&self.cancel, &self.snapshot.workspace.closed)?;
+            if edits
+                && let Some(target) = &self.target
+                && target.revision == 0
+                && disk_hash(&target.path).ok() != Some(target.hash)
+            {
+                return Err(Error::new(
+                    Status::Stale,
+                    "LSP disk target changed during query",
+                ));
+            }
+            self.snapshot.validate(|| edits)?;
+            Ok(data)
+        })
+        .await
+        .map_err(blocking_task_error)?
     }
 }
 
 impl Drop for PendingQuery {
     fn drop(&mut self) {
         if !self.completed {
-            self.workspace.attachment.cancel(self.nonce);
+            self.snapshot.workspace.attachment.cancel(self.nonce);
             retire_query(&self.owner, self.nonce);
         }
     }
@@ -1569,15 +1780,55 @@ fn backend_entities(
         .collect()
 }
 
+fn blocking_task_error(_: tokio::task::JoinError) -> Error {
+    Error::new(Status::Internal, "LSP worker task failed")
+}
+
+struct DiagnosticBatch {
+    entities: Vec<wire::StateEntity>,
+    contexts: HashMap<u64, DiagnosticContext>,
+}
+
+type DiagnosticTask =
+    std::pin::Pin<Box<dyn Future<Output = Result<DiagnosticBatch, Error>> + Send + Sync>>;
+
+fn prepare_diagnostics(
+    owner: &Weak<SessionInner>,
+    workspace: &Arc<WorkspaceInner>,
+    update_id: u32,
+    feed: &Feed,
+    cancel: &Arc<AtomicBool>,
+) -> DiagnosticTask {
+    let owner = owner.clone();
+    let workspace = Arc::clone(workspace);
+    let mirror = Arc::clone(&feed.diagnostics);
+    let cancel = Arc::clone(cancel);
+    Box::pin(async move {
+        let worker = Arc::clone(&workspace.diagnostic_worker).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _worker = worker;
+            diagnostics_entities(&owner, &workspace, update_id, &mirror, &cancel)
+        })
+        .await
+        .map_err(blocking_task_error)?
+    })
+}
+
 fn diagnostics_entities(
     owner: &Weak<SessionInner>,
     workspace: &WorkspaceInner,
     update_id: u32,
     mirror: &BTreeMap<PathBuf, yas_lsp::native::FileDiagnostics>,
-) -> Result<Vec<wire::StateEntity>, Error> {
+    cancel: &AtomicBool,
+) -> Result<DiagnosticBatch, Error> {
     let mut entities = Vec::with_capacity(mirror.len());
     let mut contexts = HashMap::new();
     for (native_path, file) in mirror {
+        // A replacement WATCH waits on the same worker. Finish at most
+        // the current checksum before handing the worker back.
+        if cancel.load(Ordering::Acquire) || workspace.closed.is_cancelled() {
+            return Err(Error::new(Status::Cancelled, "LSP diagnostics cancelled"));
+        }
         let path = relative_wire_path(&workspace.root, native_path)?;
         let (document_revision, content_hash) =
             exact_content_identity(owner, workspace, &path, &file.hash)?;
@@ -1645,14 +1896,7 @@ fn diagnostics_entities(
             extensions: Extensions::default(),
         }));
     }
-    if let Some(owner) = owner.upgrade() {
-        let mut stored = owner.diagnostics.lock().unwrap();
-        stored.remove_workspace(workspace.handle);
-        for (id, context) in contexts {
-            stored.insert(id, context);
-        }
-    }
-    Ok(entities)
+    Ok(DiagnosticBatch { entities, contexts })
 }
 
 fn diagnostic_id(
@@ -1673,6 +1917,12 @@ fn diagnostic_id(
     u64::from_le_bytes(bytes.as_bytes()[..8].try_into().unwrap()).max(1)
 }
 
+fn disk_hash(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(path)?)?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
 fn exact_content_identity(
     owner: &Weak<SessionInner>,
     workspace: &WorkspaceInner,
@@ -1690,11 +1940,9 @@ fn exact_content_identity(
             return Ok((buffer.revision, buffer.hash));
         }
     }
-    let bytes = match std::fs::read(resolve_relative(&workspace.root, path)?) {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok((0, [0; 32])),
+    let Ok(hash) = disk_hash(&resolve_relative(&workspace.root, path)?) else {
+        return Ok((0, [0; 32]));
     };
-    let hash = *blake3::hash(&bytes).as_bytes();
     if backend_hash != &[0; 16] && hash[..16] != backend_hash[..] {
         // The file changed after the LSP backend took its snapshot. Never
         // mislabel an old result with the new disk hash.
@@ -1706,9 +1954,11 @@ fn exact_content_identity(
 fn convert_query_response(
     owner: &Weak<SessionInner>,
     workspace: &WorkspaceInner,
+    target: Option<&QueryTarget>,
     response: yas_lsp::native::QueryResponse,
     max_records: usize,
     cursor: Option<QueryCursor>,
+    cancel: &ConnectionCancellation,
 ) -> Result<QueryData, Error> {
     use yas_lsp::native::QueryRecord as Native;
     let query_status = native_status(response.status).code();
@@ -1726,7 +1976,10 @@ fn convert_query_response(
     let mut records = Vec::new();
     let mut pending_hover: Option<wire::LocationRecord> = None;
     let mut pending_action: Option<(wire::ActionRecord, u16)> = None;
+    let mut action_verified = true;
     for record in response.records {
+        // CANCEL or CLOSE can arrive while hashing the previous file.
+        check_query_active(cancel, &workspace.closed)?;
         if pending_action.is_some() && !matches!(&record, Native::Edit { .. }) {
             return Err(Error::new(
                 Status::Internal,
@@ -1827,9 +2080,24 @@ fn convert_query_response(
                 if let Some(location) = pending_hover.take() {
                     records.push(wire::QueryRecord::Location(location));
                 }
+                // Every edit to the requested document must refer to the
+                // snapshot selected at admission. Rename and code actions
+                // can also affect other files, verified against their own text.
+                let selected = target.filter(|doc| doc.path == path);
                 let path = relative_wire_path(&workspace.root, &path)?;
-                let (expected_revision, expected_content_hash) =
-                    exact_content_identity(owner, workspace, &path, &hash)?;
+                let (expected_revision, expected_content_hash) = match selected {
+                    Some(doc) => (doc.revision, doc.hash),
+                    None => exact_content_identity(owner, workspace, &path, &hash)?,
+                };
+                // Zero marks unverified native ranges, including missing files.
+                if hash == [0; 16] || expected_content_hash[..16] != hash {
+                    if selected.is_some() || pending_action.is_none() {
+                        return Err(Error::new(Status::Stale, "LSP edit target changed"));
+                    }
+                    // Actions are alternatives. One that touches another
+                    // file we cannot verify must not hide the rest.
+                    action_verified = false;
+                }
                 let edit = wire::EditRecord {
                     path,
                     expected_revision,
@@ -1842,7 +2110,11 @@ fn convert_query_response(
                     *remaining -= 1;
                     if *remaining == 0 {
                         let (action, _) = pending_action.take().unwrap();
-                        records.push(wire::QueryRecord::Action(action));
+                        if std::mem::replace(&mut action_verified, true) {
+                            records.push(wire::QueryRecord::Action(action));
+                        } else {
+                            flags |= yas_wire::schema::lsp::PAGE_INCOMPLETE as u16;
+                        }
                     }
                 } else {
                     records.push(wire::QueryRecord::Edit(edit));
@@ -2151,7 +2423,7 @@ impl Drop for SessionInner {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         for workspace in self.workspaces.lock().unwrap().values() {
-            workspace.closed.store(true, Ordering::Release);
+            workspace.closed.cancel();
         }
         self.workspaces.lock().unwrap().clear();
         self.buffers.lock().unwrap().by_handle.clear();
@@ -2276,6 +2548,674 @@ mod tests {
             value: serde_json::Value::Null,
             logical_bytes,
         }
+    }
+
+    #[cfg(unix)]
+    async fn test_workspace(root: &Path) -> (Session, u64) {
+        let app =
+            crate::tests::process_transport::test_state(crate::process::Server::new(false, true));
+        let session = Runtime::new(app).session([1; 16]).unwrap();
+        let prepared = session
+            .prepare_open(
+                &wire::Open {
+                    source: wire::WorkspaceSource::PlatformPath(os_path_bytes(root)),
+                    open_mode: yas_wire::schema::lsp::OPEN_AUTO_DISCOVER as u8,
+                    diagnostics_settle_ms: 0,
+                    language: String::new(),
+                    profile: String::new(),
+                    initialization_options: Vec::new(),
+                    extensions: Extensions::default(),
+                },
+                None,
+                None,
+                ConnectionCancellation::default(),
+            )
+            .await
+            .unwrap();
+        let opened = session.publish_open(prepared).unwrap();
+        (session, opened.workspace_handle)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_pending_query_retires_its_nonce_before_the_backend_replies() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, workspace_handle) = test_workspace(root.path()).await;
+        let request = wire::Query {
+            workspace_handle,
+            max_records: 0,
+            cursor: Vec::new(),
+            initial_receive_credit: 0,
+            body: wire::QueryBody::WorkspaceSymbols { query: "x".into() },
+            extensions: Extensions::default(),
+        };
+        let cancel = ConnectionCancellation::default();
+        let mut pending = session
+            .query(
+                &request,
+                &session.query_snapshot(workspace_handle).unwrap(),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        let (sender, receiver) = oneshot::channel();
+        pending.receiver = receiver;
+        let mut reply = std::pin::pin!(pending.finish());
+        tokio::select! {
+            biased;
+            _ = &mut reply => panic!("query finished before cancellation"),
+            _ = std::future::ready(()) => {}
+        }
+        cancel.cancel();
+        assert_eq!(reply.await.unwrap_err().status, Status::Cancelled);
+        assert!(sender.is_closed());
+        assert!(session.inner.pending_queries.lock().unwrap().is_empty());
+        assert!(matches!(
+            session
+                .query(
+                    &request,
+                    &session.query_snapshot(workspace_handle).unwrap(),
+                    cancel
+                )
+                .await,
+            Err(Error {
+                status: Status::Cancelled,
+                ..
+            })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_a_workspace_cancels_queries_waiting_on_its_backend() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, workspace_handle) = test_workspace(root.path()).await;
+        let request = wire::Query {
+            workspace_handle,
+            max_records: 0,
+            cursor: Vec::new(),
+            initial_receive_credit: 0,
+            body: wire::QueryBody::WorkspaceSymbols { query: "x".into() },
+            extensions: Extensions::default(),
+        };
+        let mut pending = session
+            .query(
+                &request,
+                &session.query_snapshot(workspace_handle).unwrap(),
+                ConnectionCancellation::default(),
+            )
+            .await
+            .unwrap();
+        let (sender, receiver) = oneshot::channel();
+        pending.receiver = receiver;
+        let mut reply = std::pin::pin!(pending.finish());
+        tokio::select! {
+            biased;
+            _ = &mut reply => panic!("query finished before CLOSE"),
+            _ = std::future::ready(()) => {}
+        }
+        session.close(workspace_handle).unwrap();
+        tokio::select! {
+            biased;
+            result = &mut reply => assert_eq!(result.unwrap_err().status, Status::Unavailable),
+            _ = std::future::ready(()) => panic!("query still waiting after CLOSE"),
+        }
+        assert!(sender.is_closed());
+        assert!(session.inner.pending_queries.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    fn edit_response(nonce: u16, path: PathBuf, hash: [u8; 16]) -> yas_lsp::native::QueryResponse {
+        yas_lsp::native::QueryResponse {
+            nonce,
+            status: yas_lsp::native::Status::Ok,
+            truncated: false,
+            incomplete: false,
+            detail: String::new(),
+            records: vec![yas_lsp::native::QueryRecord::Edit {
+                hash,
+                line: 0,
+                column: 0,
+                end_line: 0,
+                end_column: 1,
+                new_text: "X".into(),
+                path,
+            }],
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unverifiable_code_action_does_not_hide_the_others() {
+        use yas_lsp::native::QueryRecord as Native;
+        let root = tempfile::tempdir().unwrap();
+        let (session, workspace_handle) = test_workspace(root.path()).await;
+        let workspace = session.workspace(workspace_handle).unwrap();
+        std::fs::write(workspace.root.join("a.rs"), b"x").unwrap();
+        let hash = blake3::hash(b"x").as_bytes()[..16].try_into().unwrap();
+        let mut response = edit_response(1, workspace.root.join("a.rs"), hash);
+        let valid = response.records.pop().unwrap();
+        let missing = edit_response(1, workspace.root.join("new.rs"), [0; 16])
+            .records
+            .pop()
+            .unwrap();
+        for (title, edits) in [
+            ("first", vec![valid.clone()]),
+            (
+                "creates a file",
+                vec![valid.clone(), missing, valid.clone()],
+            ),
+            ("last", vec![valid]),
+        ] {
+            response.records.push(Native::Action {
+                preferred: false,
+                disabled: false,
+                edit_count: edits.len() as u16,
+                title: title.into(),
+                action_kind: "quickfix".into(),
+                disabled_reason: String::new(),
+            });
+            response.records.extend(edits);
+        }
+        let data = convert_query_response(
+            &Arc::downgrade(&session.inner),
+            &workspace,
+            None,
+            response,
+            8,
+            None,
+            &ConnectionCancellation::default(),
+        )
+        .unwrap();
+        let titles = data.records.iter().map(|record| match record {
+            wire::QueryRecord::Action(action) => action.title.as_str(),
+            _ => panic!("expected an action"),
+        });
+        assert_eq!(titles.collect::<Vec<_>>(), ["first", "last"]);
+        assert_ne!(
+            data.flags & yas_wire::schema::lsp::PAGE_INCOMPLETE as u16,
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    fn completion_query(workspace_handle: u64, target: wire::DocumentTarget) -> wire::Query {
+        wire::Query {
+            workspace_handle,
+            max_records: 0,
+            cursor: Vec::new(),
+            initial_receive_credit: 0,
+            body: wire::QueryBody::Completion {
+                target,
+                position: wire::Position {
+                    line: 0,
+                    byte_column: 1,
+                },
+                trigger_kind: 0,
+                trigger: String::new(),
+            },
+            extensions: Extensions::default(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn completion_response(nonce: u16, end_column: u32) -> yas_lsp::native::QueryResponse {
+        yas_lsp::native::QueryResponse {
+            nonce,
+            status: yas_lsp::native::Status::Ok,
+            truncated: false,
+            incomplete: false,
+            detail: String::new(),
+            records: vec![yas_lsp::native::QueryRecord::Completion {
+                item_kind: 1,
+                deprecated: false,
+                preselect: false,
+                snippet: false,
+                line: 0,
+                column: 0,
+                end_line: 0,
+                end_column,
+                label: "alpha".into(),
+                insert: String::new(),
+                detail: String::new(),
+            }],
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completion_replacement_ranges_expire_when_the_buffer_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, workspace_handle) = test_workspace(root.path()).await;
+        let path = fs_wire::Path {
+            components: vec![b"a.rs".to_vec()],
+        };
+        let first = session
+            .apply_buffer(workspace_handle, 0, path.clone(), b"abc".to_vec())
+            .unwrap();
+        let request = completion_query(
+            workspace_handle,
+            wire::DocumentTarget {
+                path: path.clone(),
+                document_revision: first.buffer_revision,
+                content_hash: first.content_hash,
+            },
+        );
+        let snapshot = session.query_snapshot(workspace_handle).unwrap();
+        let query = async || {
+            let mut pending = session
+                .query(&request, &snapshot, ConnectionCancellation::default())
+                .await
+                .unwrap();
+            let (sender, receiver) = oneshot::channel();
+            pending.receiver = receiver;
+            (pending, sender)
+        };
+        let (ready, sender) = query().await;
+        sender.send(completion_response(ready.nonce, 1)).unwrap();
+        let queued = ready.finish().await.unwrap();
+        let (pending, sender) = query().await;
+        let (plain, plain_sender) = query().await;
+        session
+            .apply_buffer(
+                workspace_handle,
+                first.buffer_revision,
+                path,
+                "ébc".as_bytes().to_vec(),
+            )
+            .unwrap();
+
+        // The backend's first UTF-16 column now projects to two bytes.
+        sender.send(completion_response(pending.nonce, 2)).unwrap();
+        assert_eq!(pending.finish().await.unwrap_err().status, Status::Stale);
+        // A reply already queued for dispatch must also be rejected.
+        assert_eq!(
+            snapshot.validate_reply(queued).unwrap_err().status,
+            Status::Stale
+        );
+        // Without a replacement range the client picks its own word boundary.
+        plain_sender
+            .send(completion_response(plain.nonce, 0))
+            .unwrap();
+        snapshot
+            .validate_reply(plain.finish().await.unwrap())
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completion_replacement_ranges_expire_when_disk_text_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, workspace_handle) = test_workspace(root.path()).await;
+        let snapshot = session.query_snapshot(workspace_handle).unwrap();
+        let path = snapshot.workspace.root.join("a.rs");
+        for content_hash in [*blake3::hash(b"abc").as_bytes(), [0; 32]] {
+            std::fs::write(&path, b"abc").unwrap();
+            let request = completion_query(
+                workspace_handle,
+                wire::DocumentTarget {
+                    path: fs_wire::Path {
+                        components: vec![b"a.rs".to_vec()],
+                    },
+                    document_revision: 0,
+                    content_hash,
+                },
+            );
+            let mut pending = session
+                .query(&request, &snapshot, ConnectionCancellation::default())
+                .await
+                .unwrap();
+            let (sender, receiver) = oneshot::channel();
+            pending.receiver = receiver;
+            // A disk update changes the projection of the first column
+            // without advancing the workspace's buffer revision.
+            std::fs::write(&path, "ébc").unwrap();
+            sender.send(completion_response(pending.nonce, 2)).unwrap();
+            assert_eq!(pending.finish().await.unwrap_err().status, Status::Stale);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn formatting_does_not_stamp_old_edits_with_a_new_buffer_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, workspace_handle) = test_workspace(root.path()).await;
+        let path = fs_wire::Path {
+            components: vec![b"a.rs".to_vec()],
+        };
+        let first = session
+            .apply_buffer(workspace_handle, 0, path.clone(), b"x".to_vec())
+            .unwrap();
+        let request = wire::Query {
+            workspace_handle,
+            max_records: 0,
+            cursor: Vec::new(),
+            initial_receive_credit: 0,
+            body: wire::QueryBody::Formatting {
+                target: wire::DocumentTarget {
+                    path: path.clone(),
+                    document_revision: first.buffer_revision,
+                    content_hash: first.content_hash,
+                },
+                range: None,
+                tab_width: 4,
+                flags: 0,
+            },
+            extensions: Extensions::default(),
+        };
+        let snapshot = session.query_snapshot(workspace_handle).unwrap();
+        // Another overlay may change before the query worker is first polled.
+        session
+            .apply_buffer(
+                workspace_handle,
+                0,
+                fs_wire::Path {
+                    components: vec![b"b.rs".to_vec()],
+                },
+                b"b".to_vec(),
+            )
+            .unwrap();
+        let mut pending = session
+            .query(&request, &snapshot, ConnectionCancellation::default())
+            .await
+            .unwrap();
+        let (sender, receiver) = oneshot::channel();
+        pending.receiver = receiver;
+        sender
+            .send(edit_response(
+                pending.nonce,
+                pending.snapshot.workspace.root.join("a.rs"),
+                first.content_hash[..16].try_into().unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(pending.finish().await.unwrap_err().status, Status::Stale);
+
+        let mut pending = session
+            .query(
+                &request,
+                &session.query_snapshot(workspace_handle).unwrap(),
+                ConnectionCancellation::default(),
+            )
+            .await
+            .unwrap();
+        let second = session
+            .apply_buffer(
+                workspace_handle,
+                first.buffer_revision,
+                path,
+                b"yx".to_vec(),
+            )
+            .unwrap();
+        // Simulate a delayed backend answer projected against the newer text.
+        let (sender, receiver) = oneshot::channel();
+        pending.receiver = receiver;
+        sender
+            .send(edit_response(
+                pending.nonce,
+                pending.snapshot.workspace.root.join("a.rs"),
+                second.content_hash[..16].try_into().unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(pending.finish().await.unwrap_err().status, Status::Stale);
+    }
+
+    #[cfg(unix)]
+    fn disk_formatting_query(workspace_handle: u64, content_hash: [u8; 32]) -> wire::Query {
+        wire::Query {
+            workspace_handle,
+            max_records: 0,
+            cursor: Vec::new(),
+            initial_receive_credit: 0,
+            body: wire::QueryBody::Formatting {
+                target: wire::DocumentTarget {
+                    path: fs_wire::Path {
+                        components: vec![b"a.rs".to_vec()],
+                    },
+                    document_revision: 0,
+                    content_hash,
+                },
+                range: None,
+                tab_width: 4,
+                flags: 0,
+            },
+            extensions: Extensions::default(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_queries_skip_queued_disk_checks() {
+        async fn interrupt<T>(job: impl Future<Output = T>, stop: impl FnOnce()) -> T {
+            let (release, blocked) = oneshot::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+            let mut job = std::pin::pin!(job);
+            tokio::select! {
+                biased;
+                _ = &mut job => panic!("disk check ran inline"),
+                _ = std::future::ready(()) => {}
+            }
+            stop();
+            release.send(()).unwrap();
+            worker.await.unwrap().unwrap();
+            job.await
+        }
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let root = tempfile::tempdir().unwrap();
+                let (session, workspace_handle) = test_workspace(root.path()).await;
+                let snapshot = session.query_snapshot(workspace_handle).unwrap();
+                let path = snapshot.workspace.root.join("a.rs");
+                let request = disk_formatting_query(workspace_handle, [0; 32]);
+                // The target does not exist. Reading it after CANCEL would return IO.
+                let cancel = ConnectionCancellation::default();
+                let query = session.query(&request, &snapshot, cancel.clone());
+                let result = interrupt(query, || cancel.cancel()).await;
+                assert!(matches!(result, Err(error) if error.status == Status::Cancelled));
+
+                // CLOSE after the backend replies must also win over a queued
+                // checksum of a target that changed while the worker was busy.
+                std::fs::write(&path, b"x").unwrap();
+                let mut pending = session
+                    .query(&request, &snapshot, ConnectionCancellation::default())
+                    .await
+                    .unwrap();
+                let (sender, receiver) = oneshot::channel();
+                pending.receiver = receiver;
+                sender
+                    .send(edit_response(
+                        pending.nonce,
+                        path.clone(),
+                        blake3::hash(b"x").as_bytes()[..16].try_into().unwrap(),
+                    ))
+                    .unwrap();
+                std::fs::remove_file(path).unwrap();
+                let result = interrupt(pending.finish(), || {
+                    session.close(workspace_handle).unwrap()
+                })
+                .await;
+                assert_eq!(result.unwrap_err().status, Status::Unavailable);
+            });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delayed_disk_edits_must_match_the_admitted_document() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, workspace_handle) = test_workspace(root.path()).await;
+        let path = session
+            .workspace(workspace_handle)
+            .unwrap()
+            .root
+            .join("a.rs");
+        let original = *blake3::hash(b"x").as_bytes();
+        for content_hash in [original, [0; 32]] {
+            std::fs::write(&path, b"x").unwrap();
+            let request = disk_formatting_query(workspace_handle, content_hash);
+            let mut pending = session
+                .query(
+                    &request,
+                    &session.query_snapshot(workspace_handle).unwrap(),
+                    ConnectionCancellation::default(),
+                )
+                .await
+                .unwrap();
+            // The watcher refreshes the open document before the backend
+            // projects the old formatting answer against its current text.
+            std::fs::write(&path, b"yx").unwrap();
+            let (sender, receiver) = oneshot::channel();
+            pending.receiver = receiver;
+            sender
+                .send(edit_response(
+                    pending.nonce,
+                    path.clone(),
+                    blake3::hash(b"yx").as_bytes()[..16].try_into().unwrap(),
+                ))
+                .unwrap();
+            assert_eq!(pending.finish().await.unwrap_err().status, Status::Stale);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delayed_disk_edits_must_match_the_text_used_to_project_their_ranges() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, workspace_handle) = test_workspace(root.path()).await;
+        let workspace = session.workspace(workspace_handle).unwrap();
+        let path = workspace.root.join("a.rs");
+        let project = |hash| {
+            convert_query_response(
+                &Arc::downgrade(&session.inner),
+                &workspace,
+                None,
+                edit_response(1, path.clone(), hash),
+                1,
+                None,
+                &ConnectionCancellation::default(),
+            )
+        };
+        let original = *blake3::hash(b"x").as_bytes();
+        let native_hash = original[..16].try_into().unwrap();
+        std::fs::write(&path, b"x").unwrap();
+        let data = project(native_hash).unwrap();
+        let [wire::QueryRecord::Edit(edit)] = data.records.as_slice() else {
+            panic!("expected a verified edit");
+        };
+        assert_eq!(edit.expected_content_hash, original);
+        // The native projection ran before the disk worker. The file may
+        // since have changed, disappeared, or only just become readable.
+        std::fs::write(&path, b"yx").unwrap();
+        assert_eq!(project(native_hash).unwrap_err().status, Status::Stale);
+        assert_eq!(project([0; 16]).unwrap_err().status, Status::Stale);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(project(native_hash).unwrap_err().status, Status::Stale);
+        assert_eq!(project([0; 16]).unwrap_err().status, Status::Stale);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_checksum_survives_a_cancelled_watch_poll() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let root = tempfile::tempdir().unwrap();
+                let (session, workspace_handle) = test_workspace(root.path()).await;
+                let request = wire::Watch {
+                    workspace_handle,
+                    datasets: yas_wire::schema::lsp::WATCH_DIAGNOSTICS as u16,
+                    state: yas_wire::state::Watch {
+                        initial_credit: 1024,
+                        resume: None,
+                        extensions: Extensions::default(),
+                    },
+                };
+                let mut watch = session.watch(&request).unwrap();
+
+                // Supply one known update. A lost event will hit EOF on the next poll.
+                let path = root.path().canonicalize().unwrap().join("a.rs");
+                let (sender, receiver) = mpsc::channel(1);
+                watch.feed.as_mut().unwrap().receiver = receiver;
+                sender
+                    .try_send(yas_lsp::native::Event::Diagnostics {
+                        update_id: 7,
+                        full: true,
+                        files: vec![yas_lsp::native::FileDiagnostics {
+                            path: path.clone(),
+                            hash: [0; 16],
+                            diagnostics: vec![yas_lsp::native::Diagnostic {
+                                severity: 1,
+                                unnecessary: false,
+                                deprecated: false,
+                                line: 0,
+                                column: 0,
+                                end_line: 0,
+                                end_column: 1,
+                                code: String::new(),
+                                source: String::new(),
+                                message: "example".into(),
+                            }],
+                        }],
+                    })
+                    .unwrap();
+                drop(sender);
+
+                // A buffer update wins select! while the only blocking thread is busy.
+                let (release, blocked) = oneshot::channel::<()>();
+                let worker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+                tokio::select! {
+                    biased;
+                    _ = watch.next() => panic!("checksum ran inline"),
+                    _ = std::future::ready(()) => {}
+                }
+                assert!(watch.has_diagnostics());
+                std::fs::write(path, b"example").unwrap();
+                release.send(()).unwrap();
+                worker.await.unwrap().unwrap();
+
+                let WatchEvent::Snapshot {
+                    stream,
+                    update_id,
+                    entities,
+                } = watch.next().await.unwrap().unwrap();
+                assert_eq!((stream, update_id), (WatchStream::Diagnostics, 7));
+                let [wire::StateEntity::Diagnostics(record)] = entities.as_slice() else {
+                    panic!("expected the pending diagnostics snapshot");
+                };
+                assert_eq!(&record.content_hash, blake3::hash(b"example").as_bytes());
+                watch.acknowledge(stream, update_id);
+
+                // Observe the detached job's result after UNWATCH. It must
+                // release the worker without hashing the old snapshot again.
+                let (release, blocked) = oneshot::channel::<()>();
+                let worker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+                let mut stale = prepare_diagnostics(
+                    &watch.owner,
+                    &watch.workspace,
+                    update_id,
+                    watch.feed.as_ref().unwrap(),
+                    &watch.cancel_diagnostics,
+                );
+                tokio::select! {
+                    biased;
+                    _ = &mut stale => panic!("checksum ran inline"),
+                    _ = std::future::ready(()) => {}
+                }
+                drop(watch);
+                let replacement = session.watch(&request).unwrap();
+                assert!(replacement.workspace.diagnostic_worker.try_lock().is_err());
+                release.send(()).unwrap();
+                worker.await.unwrap().unwrap();
+                assert!(matches!(stale.await, Err(error) if error.status == Status::Cancelled));
+                assert_eq!(replacement.retained().await.unwrap().1, entities);
+                assert!(replacement.workspace.diagnostic_worker.try_lock().is_ok());
+            });
     }
 
     #[test]
