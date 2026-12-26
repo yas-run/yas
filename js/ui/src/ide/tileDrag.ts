@@ -58,6 +58,9 @@ export function startPaneTileDrag(
   assignment: string,
   sourcePaneId: string,
 ): void {
+  // The touch bridge captured this pane at pointerdown. A watched split
+  // can give the same button a different occupant before dragstart.
+  if (paneDragSource(e)) return;
   startTileDrag(e, assignment);
   e.dataTransfer?.setData(PANE_SOURCE_DND_MIME, sourcePaneId);
 }
@@ -429,7 +432,9 @@ function startPointerDrag(
       clearTimeout(holdTimer);
       holdTimer = null;
     }
-    handle.setPointerCapture?.(ev.pointerId);
+    // A watch can remove the pressed tab before movement starts. Capture
+    // would throw on a detached handle; the window listeners still work.
+    if (handle.isConnected) handle.setPointerCapture?.(ev.pointerId);
     // Only now does the page stop scrolling under the finger. A row cannot
     // carry `touch-action: none` the way a dedicated handle can — that would
     // cost the list its scrolling — so the block goes on for the drag's
@@ -446,6 +451,21 @@ function startPointerDrag(
     // while the handle is still mounted, before the synthetic event bubbles
     // to workspace listeners that can reveal panels and reflow the source.
     fire(handle, "dragstart", ev);
+  };
+
+  const updateTarget = (ev: PointerEvent) => {
+    // Capture routes the pointer events here, but hit-testing is ours to do.
+    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+    if (el !== over) {
+      // Enter the new target before leaving the old, as the real sequence
+      // does. The order is not cosmetic: listeners depth-count enter/leave to
+      // decide a drag is in flight, and leaving first drops that count to
+      // zero — which unmounts the dock, the very target being dragged to.
+      if (el) fire(el, "dragenter", ev);
+      if (over) fire(over, "dragleave", ev);
+      over = el;
+    }
+    return el;
   };
 
   const onMove = (ev: PointerEvent) => {
@@ -479,17 +499,7 @@ function startPointerDrag(
       }
     }
     if (!dragMoved && moved(ev, TOUCH_DRAG_THRESHOLD_PX)) dragMoved = true;
-    // Capture routes the pointer events here, but hit-testing is ours to do.
-    const el = document.elementFromPoint(ev.clientX, ev.clientY);
-    if (el !== over) {
-      // Enter the new target before leaving the old, as the real sequence
-      // does. The order is not cosmetic: listeners depth-count enter/leave to
-      // decide a drag is in flight, and leaving first drops that count to
-      // zero — which unmounts the dock, the very target being dragged to.
-      if (el) fire(el, "dragenter", ev);
-      if (over) fire(over, "dragleave", ev);
-      over = el;
-    }
+    const el = updateTarget(ev);
     if (el) fire(el, "dragover", ev);
     options?.onDragMove?.(ev);
   };
@@ -535,7 +545,8 @@ function startPointerDrag(
     // Source state must settle before a drop handler can synchronously move or
     // unmount it. The target still receives the canonical synthetic drop.
     options?.onDragFinish?.(ev);
-    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+    // A peer can move a different pane under a stationary finger.
+    const el = updateTarget(ev);
     if (el) fire(el, "drop", ev);
     fire(handle, "dragend", ev);
     swallowClick();

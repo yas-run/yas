@@ -57,9 +57,17 @@ for (const [connection, loss] of [
         .getByRole("dialog")
         .getByRole("listitem")
         .filter({ hasText: "test" });
+      // The membership update can replace the checkbox and its label.
+      // Verify the new row after the click, even if the old input unmounted.
       await remote
         .getByRole("checkbox", { name: "Add to workspace", exact: true })
-        .check();
+        .click();
+      await expect(
+        remote.getByRole("checkbox", {
+          name: "Remove from workspace",
+          exact: true,
+        }),
+      ).toBeChecked();
       await expect(remote.locator('[title="Connected"]')).toBeVisible();
       await page.keyboard.press("Escape");
     }

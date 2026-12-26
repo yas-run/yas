@@ -5,7 +5,7 @@ import type { SpatialDirection } from "./spatialNavigation";
 
 import { createContext, useContext } from "solid-js";
 import type { YasTerminalSurface, TerminalPalette } from "@yas-run/core";
-import type { LayoutRect, LayoutSplit } from "@yas-run/core/layout";
+import type { LayoutLeaf, LayoutRect, LayoutSplit } from "@yas-run/core/layout";
 
 /** Props that stay constant through the LayoutPane recursion tree.  Hoisted
  *  into context so each level only passes the values that actually change. */
@@ -32,6 +32,7 @@ export interface LayoutTreeCtx {
   ) => void;
   onSwitcher?: () => void;
   onHelp?: () => void;
+  leafKey: (leaf: LayoutLeaf) => LayoutLeaf;
   onResize: (
     split: LayoutSplit,
     indexA: number,
@@ -59,6 +60,10 @@ export interface LayoutTreeCtx {
   onRaisePane: (paneId: string) => void;
   /** Whether this pane is inside a Sway-style floating frame. */
   isFloatingPane: (paneId: string) => boolean;
+  /** Includes commands and panes reserved while their resources arrive. */
+  isPaneOccupied: (paneId: string) => boolean;
+  paneOwner: (assignment: string) => string | undefined;
+  canCreateTerminal: (paneId: string) => boolean;
   /** Add a parked assignment as an independent floating window. */
   onAddFloatingWindow: (assignment: string) => void;
   palette: TerminalPalette;
@@ -69,6 +74,8 @@ export interface LayoutTreeCtx {
   surfaceZoomMode: SurfaceZoomMode;
   surfaceTouchMode: SurfaceTouchMode;
   tabMemory: Record<string, number>;
+  /** Focus and title follow the active view of a nested group. */
+  preferredPane: (ids: readonly string[]) => string;
   onRender?: (renderMs?: number) => void;
   /** Called with each terminal pane's surface as it mounts (and null as it
    *  unmounts), so the workspace can attach hyperlink hover and activation to

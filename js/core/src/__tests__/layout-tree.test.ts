@@ -284,6 +284,29 @@ describe("carryAssignmentsToPanes", () => {
     });
   });
 
+  it("reserves only one slot for duplicate unresolved references", () => {
+    const currentPanes = enumeratePanes({
+      type: "split",
+      direction: "horizontal",
+      children: [
+        { node: { type: "leaf" }, weight: 1 },
+        { node: { type: "leaf" }, weight: 1 },
+        { node: { type: "leaf" }, weight: 1 },
+      ],
+    });
+    const ref = "terminal:offline:7";
+    const result = carryAssignmentsToPanes({
+      currentPanes,
+      nextPanes: currentPanes.slice(0, 2),
+      previous: { assignments: { "0": null, "1": null, "2": "session-1" } },
+      stableRefs: { "0": ref, "1": ref, "2": "terminal:local:1" },
+      liveSessionIds: ["session-1"],
+    });
+
+    expect(result.stableRefs).toEqual({ "0": ref, "1": "terminal:local:1" });
+    expect(result.assignments).toEqual({ "0": null, "1": "session-1" });
+  });
+
   it("collapses duplicate restored windows to one owner", () => {
     const currentPanes = enumeratePanes({
       type: "split",
@@ -968,11 +991,18 @@ describe("adjustWeights", () => {
     expect(split.children[1].weight).toBe(1);
   });
 
-  it("clamps to minimum weight", () => {
-    const split = makeSplit();
-    const result = adjustWeights(split, 0, 1, 0.99);
-    expect(result.children[1].weight).toBe(0.1);
-  });
+  it.each([0.99, -0.99])(
+    "stops at the minimum without resizing unrelated siblings (%s)",
+    (fraction) => {
+      const split = makeSplit();
+      split.children.push({ node: { type: "leaf" }, weight: 1 });
+      const result = adjustWeights(split, 0, 1, fraction);
+      expect(result.children.map((c) => c.weight)).toEqual(
+        fraction > 0 ? [1.9, 0.1, 1] : [0.1, 1.9, 1],
+      );
+      expect(adjustWeights(result, 0, 1, fraction)).toEqual(result);
+    },
+  );
 
   it("zero fraction produces no change", () => {
     const split = makeSplit();

@@ -24,6 +24,8 @@ import { createMemo, createSignal, onCleanup, createEffect } from "solid-js";
 import type {
   YasWorkspace,
   ConnectionId,
+  WorkspaceSessionKvEntry,
+  WorkspaceSessionKvMirror,
   WorkspaceSessionKvWatch,
 } from "@yas-run/core";
 import { TAB_PREFIX, withConn } from "./tabRegistry";
@@ -42,6 +44,8 @@ interface ConnectionInfo {
   readonly id: string;
   readonly ready: boolean;
   readonly supportsKv: boolean;
+  readonly generation?: number;
+  readonly bootGeneration?: bigint | null;
 }
 
 /** A native KV watch close (for example a resource limit) is worth
@@ -49,104 +53,205 @@ interface ConnectionInfo {
  *  `ready` flips false and re-running on reconnect is the effect's job. */
 const MAX_REOPEN_ATTEMPTS = 5;
 
+function readTabs(
+  connectionId: ConnectionId,
+  mirror: WorkspaceSessionKvMirror,
+  bootGeneration?: bigint | null,
+) {
+  const tabs: OpenTab[] = [];
+  const keys = new Set<string>();
+  const metadata = new Map<string, WorkspaceSessionKvEntry>();
+  for (const [key, entry] of mirror.live) {
+    if (!key.startsWith(TAB_PREFIX)) continue;
+    // A metadata-only entry still confirms the tab is registered.
+    keys.add(key);
+    if (!entry.value) {
+      metadata.set(key, entry);
+      continue;
+    }
+    const assignment = withConn(textDecoder.decode(entry.value), connectionId);
+    if (assignment) tabs.push({ assignment, mtimeNs: entry.mtimeNs });
+  }
+  return { tabs, keys, metadata, revision: mirror.revision, bootGeneration };
+}
+
 interface Watch {
+  generation?: number;
+  connection: ReturnType<YasWorkspace["getConnection"]>;
+  current: boolean;
+  retry?: ReturnType<typeof setTimeout>;
   handle: WorkspaceSessionKvWatch | null;
-  /** Set from `onUpdate`/the resolved handle; null until the first arrives. */
-  live: ReadonlyMap<string, { value: Uint8Array | null; mtimeNs: bigint }>;
 }
 
 export function createOpenTabs(
   workspace: YasWorkspace,
   connections: () => readonly ConnectionInfo[],
-): () => OpenTab[] {
+  onSnapshot?: (
+    connectionId: string,
+    keys: ReadonlySet<string>,
+    revision: bigint | undefined,
+  ) => void,
+) {
   // KvMirror.live is a plain Map mutated outside Solid's graph, so the memo
   // below is driven by this counter rather than by the map itself.
   const [version, setVersion] = createSignal(0);
   const bump = () => setVersion((n) => n + 1);
   const watches = new Map<string, Watch>();
-  const reopenAttempts = new Map<string, number>();
-  const [reopenTick, setReopenTick] = createSignal(0);
-  let disposed = false;
+  // The host outlives each watch. A transport reconnect must not unmount
+  // its web previews before the new registry snapshot arrives.
+  const snapshots = new Map<string, ReturnType<typeof readTabs>>();
 
-  createEffect(
-    () => [connections(), reopenTick()] as const,
-    ([current]) => {
-      const wanted = new Set<string>();
-      for (const c of current) {
-        if (!c.ready || !c.supportsKv) continue;
-        wanted.add(c.id);
-        if (watches.has(c.id)) continue;
-        const watch: Watch = { handle: null, live: new Map() };
-        watches.set(c.id, watch);
-        void workspace
-          .watchKv(c.id as ConnectionId, TAB_PREFIX, {
-            onUpdate: (mirror) => {
-              watch.live = mirror.live;
-              bump();
-            },
-            onClosed: () => {
-              if (watches.get(c.id) !== watch) return;
-              watches.delete(c.id);
-              bump();
-              const attempts = (reopenAttempts.get(c.id) ?? 0) + 1;
-              reopenAttempts.set(c.id, attempts);
-              if (disposed || attempts > MAX_REOPEN_ATTEMPTS) return;
-              setTimeout(() => setReopenTick((n) => n + 1), 250 * attempts);
-            },
-          })
-          .then((handle) => {
-            // Disposed, or superseded by a re-open, while the open was in
-            // flight: the handle is ours to close, not to install.
-            if (disposed || watches.get(c.id) !== watch) {
-              handle.close();
-              return;
-            }
-            watch.handle = handle;
-            watch.live = handle.mirror.live;
-            reopenAttempts.delete(c.id);
-            bump();
-          })
-          .catch(() => {
-            // No kv on this server, or the transport refused: contribute
-            // nothing. The effect retries when the connection list changes.
-            if (watches.get(c.id) === watch) watches.delete(c.id);
-          });
+  function open(host: ConnectionInfo, attempts = 0) {
+    const { id, generation, bootGeneration } = host;
+    const watch: Watch = {
+      generation,
+      connection: workspace.getConnection(id as ConnectionId),
+      current: false,
+      handle: null,
+    };
+    watches.set(id, watch);
+    let closed = false;
+    const active = () => !closed && watches.get(id) === watch;
+    const update = (mirror: WorkspaceSessionKvMirror) => {
+      if (!active()) return;
+      watch.current = mirror.snapshotDone;
+      if (mirror.snapshotDone) {
+        attempts = 0;
+        // Capture the last complete state here. The native mirror is mutated
+        // in place and may reset after a deletion before Solid renders.
+        const snapshot = readTabs(id as ConnectionId, mirror, bootGeneration);
+        snapshots.set(id, snapshot);
+        onSnapshot?.(id, snapshot.keys, mirror.revision);
       }
-      for (const [id, watch] of [...watches]) {
-        if (wanted.has(id)) continue;
-        watch.handle?.close();
-        watches.delete(id);
-        reopenAttempts.delete(id);
-        bump();
+      bump();
+    };
+    // A point lookup can miss a newly assigned tab. Retry failed opens
+    // and dropped watches, keeping the slot through backoff so connection
+    // updates cannot trigger extra attempts or bypass the retry limit.
+    const retry = () => {
+      if (!active()) return;
+      closed = true;
+      watch.handle = null;
+      watch.current = false;
+      if (++attempts <= MAX_REOPEN_ATTEMPTS) {
+        watch.retry = setTimeout(() => open(host, attempts), 250 * attempts);
       }
-    },
-  );
+      // Exhausting retries says nothing about which tabs were closed.
+      // Keep the dock snapshot until the host leaves or its watch recovers.
+      bump();
+    };
+    void workspace
+      .watchKv(id as ConnectionId, TAB_PREFIX, {
+        onUpdate: update,
+        onClosed: retry,
+      })
+      .then((handle) => {
+        if (!active()) {
+          handle.close();
+          return;
+        }
+        watch.handle = handle;
+        update(handle.mirror);
+      })
+      .catch(retry);
+  }
 
-  onCleanup(() => {
-    disposed = true;
-    for (const watch of watches.values()) watch.handle?.close();
-    watches.clear();
+  function close(id: string, watch: Watch) {
+    watches.delete(id);
+    clearTimeout(watch.retry);
+    watch.handle?.close();
+  }
+
+  createEffect(connections, (current) => {
+    const hosts = new Map(current.map((c) => [c.id, c]));
+    for (const id of snapshots.keys()) {
+      const host = hosts.get(id);
+      if (host && (!host.ready || host.supportsKv)) continue;
+      snapshots.delete(id);
+      bump();
+    }
+    for (const [id, watch] of watches) {
+      const host = hosts.get(id);
+      if (
+        host?.ready &&
+        host.supportsKv &&
+        host.generation === watch.generation &&
+        workspace.getConnection(id as ConnectionId) === watch.connection
+      )
+        continue;
+      close(id, watch);
+      bump();
+    }
+    for (const c of current) {
+      if (c.ready && c.supportsKv && !watches.has(c.id)) open(c);
+    }
   });
 
-  return createMemo<OpenTab[]>(() => {
+  onCleanup(() => {
+    for (const [id, watch] of watches) close(id, watch);
+    snapshots.clear();
+  });
+
+  const byRecency = (a: OpenTab, b: OpenTab) =>
+    a.mtimeNs === b.mtimeNs ? 0 : a.mtimeNs > b.mtimeNs ? -1 : 1;
+  const tabs = createMemo<OpenTab[]>(() => {
     version();
-    const tabs: OpenTab[] = [];
-    for (const [connectionId, watch] of watches) {
-      for (const [key, entry] of watch.live) {
-        if (!key.startsWith(TAB_PREFIX)) continue;
-        // Tab values are a handful of bytes, so they always arrive inline;
-        // a metadata-only entry would mean someone else wrote the key.
-        if (!entry.value) continue;
-        const assignment = withConn(
-          textDecoder.decode(entry.value),
-          connectionId as ConnectionId,
-        );
-        if (assignment) tabs.push({ assignment, mtimeNs: entry.mtimeNs });
-      }
-    }
-    tabs.sort((a, b) =>
-      a.mtimeNs === b.mtimeNs ? 0 : a.mtimeNs > b.mtimeNs ? -1 : 1,
-    );
-    return tabs;
+    return [...snapshots]
+      .flatMap(([id, snapshot]) =>
+        watches.get(id)?.current ? snapshot.tabs : [],
+      )
+      .sort(byRecency);
+  });
+
+  function hasLiveWatch(connectionId: string) {
+    version();
+    return watches.get(connectionId)?.current === true;
+  }
+
+  return Object.assign(tabs, {
+    hasLiveWatch,
+    // Only fetch large values for reserved panes. An unchanged native entry
+    // keeps its identity across unrelated watch deltas.
+    tabMetadata(connectionId: string, id: string) {
+      if (!hasLiveWatch(connectionId)) return;
+      return snapshots.get(connectionId)?.metadata.get(TAB_PREFIX + id);
+    },
+    // Peer-only previews have no local fallback. Keep their place in the
+    // dock while a watch recovers, without resolving panes from stale tabs.
+    forDock: createMemo(() => {
+      version();
+      // Sort in host order even when a watch resets. Moving retained
+      // entries after equally recent live ones can evict a live preview.
+      if ([...snapshots.keys()].every((id) => watches.get(id)?.current))
+        return tabs();
+      return [...snapshots.values()]
+        .flatMap((snapshot) => snapshot.tabs)
+        .sort(byRecency);
+    }),
+    /** Only the last complete snapshot can confirm that a tab was closed. */
+    lastKnownRegistration(
+      connectionId: string,
+      key: string,
+      readRevision?: bigint,
+      bootGeneration?: bigint | null,
+    ): boolean | undefined {
+      version();
+      const snapshot = snapshots.get(connectionId);
+      // A retained dock snapshot from a previous boot cannot order a
+      // new read: the restarted store may have recovered an older revision.
+      if (
+        bootGeneration != null &&
+        snapshot?.bootGeneration != null &&
+        snapshot.bootGeneration !== bootGeneration
+      )
+        return undefined;
+      if (
+        readRevision != null &&
+        snapshot?.revision != null &&
+        snapshot.revision < readRevision
+      )
+        return undefined;
+      return snapshot?.keys.has(key);
+    },
   });
 }

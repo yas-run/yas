@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   YAS_FAMILY_KV,
+  YAS_STATE_DELTA,
+  YAS_STATE_RESET,
   YAS_STATE_SNAPSHOT_BEGIN,
   YAS_STATE_SNAPSHOT_END,
   YasNativeWorkspaceKv,
@@ -77,11 +79,14 @@ describe("YasNativeWorkspaceKv", () => {
     const client = { open: vi.fn(async () => namespace) };
     const kv = new YasNativeWorkspaceKv(connection(), { client });
 
+    const onCommitted = vi.fn();
     const result = await kv.kvPut("session", new Uint8Array([1, 2, 3]), {
+      onCommitted,
       ifHash: current,
       durable: true,
     });
 
+    expect(onCommitted).toHaveBeenCalledExactlyOnceWith(3n);
     expect(put).toHaveBeenCalledOnce();
     expect(put.mock.calls[0]?.[2]).toMatchObject({
       durable: true,
@@ -91,11 +96,17 @@ describe("YasNativeWorkspaceKv", () => {
     expect(result.hash).not.toBe(next);
   });
 
-  it("retains the opaque namespace handle and full hashes in watch state", async () => {
+  it("retains native handles, hashes and revisions through mutations and watch updates", async () => {
     const namespaceHandle = 0xffff_ffff_ffff_fffen;
     let deliver!: (update: YasKvStateUpdate) => void;
     const namespace = {
       handle: namespaceHandle,
+      get: async () => ({
+        bytes: encoder.encode("abc"),
+        contentHash: hash(41),
+        modificationRevision: 1n,
+      }),
+      delete: async () => ({ modificationRevision: 2n }),
       watch: vi.fn(async (listener: (update: YasKvStateUpdate) => void) => {
         deliver = listener;
         return { active: true, unwatch: vi.fn(async () => undefined) };
@@ -145,6 +156,104 @@ describe("YasNativeWorkspaceKv", () => {
     });
     expect(watched.mirror.live.get("ui/session")?.hash).not.toBe(contentHash);
     expect(onUpdate).toHaveBeenCalledTimes(2);
+    expect((await kv.kvFetch("ui/session"))?.modificationRevision).toBe(1n);
+
+    // Mutation replies and the watch can arrive in either order. The
+    // facade exposes the store revision of each independently.
+    const onCommitted = vi.fn();
+    await kv.kvDelete("ui/session", { onCommitted });
+    expect(onCommitted).toHaveBeenCalledExactlyOnceWith(2n);
+    expect(watched.mirror.revision).toBe(1n);
+    deliver({
+      phase: YAS_STATE_DELTA,
+      fromRevision: 1n,
+      toRevision: 2n,
+      changes: [
+        {
+          type: "remove",
+          relativeKey: encoder.encode("session"),
+          modificationRevision: 2n,
+        },
+      ],
+    });
+    expect(watched.mirror.revision).toBe(2n);
+    expect(watched.mirror.live.size).toBe(0);
+    deliver({
+      phase: YAS_STATE_RESET,
+      fromRevision: 2n,
+      toRevision: 3n,
+      changes: [],
+    });
+    expect(watched.mirror.revision).toBeUndefined();
+  });
+
+  it("discards a point read that finishes after invalidation", async () => {
+    const session = connection();
+    const get = vi
+      .fn(async () => ({
+        bytes: encoder.encode("new"),
+        contentHash: hash(2),
+        modificationRevision: 1n,
+      }))
+      .mockImplementationOnce(async () => {
+        // The GET reply has arrived, but value verification still yields.
+        // An old revision must not be compared to the new server's watch.
+        const [[invalidate]] = vi.mocked(session.onInvalidation).mock.calls;
+        invalidate({ error: new Error("disconnected") });
+        return {
+          bytes: encoder.encode("old"),
+          contentHash: hash(1),
+          modificationRevision: 55n,
+        };
+      });
+    const kv = new YasNativeWorkspaceKv(session, {
+      client: {
+        open: async () =>
+          ({ get, close: async () => {} }) as unknown as YasKvNamespace,
+      },
+    });
+
+    await expect(kv.kvFetch("tabs/1")).rejects.toThrow(/GET was pending/);
+    const recovered = await kv.kvFetch("tabs/1");
+    expect(new TextDecoder().decode(recovered?.value)).toBe("new");
+    expect(recovered?.modificationRevision).toBe(1n);
+    kv.dispose();
+  });
+
+  it("invalidates the mirror once when a store disposes its adapter on watch failure", async () => {
+    const session = connection();
+    const close = vi.fn(async () => undefined);
+    const namespace = {
+      handle: 1n,
+      close,
+      watch: async (deliver: (update: YasKvStateUpdate) => void) => {
+        deliver({
+          phase: YAS_STATE_SNAPSHOT_BEGIN,
+          fromRevision: 0n,
+          toRevision: 0n,
+          changes: [],
+        });
+        deliver({
+          phase: YAS_STATE_SNAPSHOT_END,
+          fromRevision: 0n,
+          toRevision: 8n,
+          changes: [],
+        });
+      },
+    } as unknown as YasKvNamespace;
+    const kv = new YasNativeWorkspaceKv(session, {
+      client: { open: async () => namespace },
+    });
+    const onClosed = vi.fn(() => kv.dispose());
+    const watch = await kv.watchKv("ui/", { onClosed });
+    expect(watch.mirror.revision).toBe(8n);
+    const [[invalidate]] = vi.mocked(session.onInvalidation).mock.calls;
+    invalidate({ family: YAS_FAMILY_KV, error: new Error("reconfigured") });
+
+    expect(onClosed).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+    expect(watch.mirror.snapshotDone).toBe(false);
+    expect(watch.mirror.revision).toBeUndefined();
   });
 
   it("resets one invalidated generation and becomes available again", async () => {

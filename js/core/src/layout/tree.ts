@@ -5,6 +5,7 @@ import type {
   LayoutChild,
   LayoutLeaf,
   LayoutRect,
+  WorkspaceLayout,
 } from "./model.js";
 
 export type { WorkspaceLayout } from "./model.js";
@@ -299,6 +300,18 @@ export function enumeratePanes(
   );
 }
 
+/** Pane assignments and solo selections use paths, independent of geometry.
+ * An unconfigured workspace also starts with a single pane at "0". */
+export function samePanePaths(
+  left: WorkspaceLayout | null,
+  right: WorkspaceLayout | null,
+): boolean {
+  if (left?.root === right?.root) return true;
+  const a = enumeratePanes(left?.root ?? { type: "leaf" });
+  const b = enumeratePanes(right?.root ?? { type: "leaf" });
+  return a.length === b.length && a.every(({ id }, i) => id === b[i].id);
+}
+
 export function assignSessionsToPanes(
   panes: readonly LayoutPane[],
   orderedSessionIds: readonly string[],
@@ -319,37 +332,49 @@ export function assignSessionsToPanes(
  *
  * Content migrates in pane traversal order. Every assignment has one visual
  * owner, so duplicate records left by an old restore or a racy drag collapse
- * to their first pane. Crucially, this does not append other live sessions:
- * panes added by the replacement layout stay empty until the user puts
- * something in them. */
+ * to their first pane. A stable ref still occupies its slot while its
+ * catalogue is pending. Never fill unused panes with other live sessions. */
 export function carryAssignmentsToPanes({
   currentPanes,
   nextPanes,
   previous,
   liveSessionIds,
+  stableRefs,
 }: {
   currentPanes: readonly LayoutPane[];
   nextPanes: readonly LayoutPane[];
   previous: LayoutAssignments;
   liveSessionIds: readonly string[];
-}): LayoutAssignments {
+  stableRefs?: Readonly<Record<string, string>>;
+}): LayoutAssignments & { stableRefs?: Record<string, string> } {
   const live = new Set(liveSessionIds);
   const seen = new Set<string>();
-  const carried: string[] = [];
-
-  for (const pane of currentPanes) {
-    const value = previous.assignments[pane.id];
-    if (value == null || seen.has(value)) continue;
-    if (isContentAssignment(value)) {
+  const seenRefs = new Set<string>();
+  const targets = nextPanes.filter(({ leaf }) => !leaf.command);
+  const next = assignSessionsToPanes(nextPanes, []);
+  const nextRefs: Record<string, string> = {};
+  let index = 0;
+  for (const { id } of currentPanes) {
+    const value = previous.assignments[id];
+    const ref = stableRefs?.[id];
+    if (ref && seenRefs.has(ref)) continue;
+    const available =
+      value != null &&
+      !seen.has(value) &&
+      (isContentAssignment(value) || live.has(value));
+    if (!ref && !available) continue;
+    const target = targets[index++];
+    if (!target) break;
+    if (ref) {
+      seenRefs.add(ref);
+      nextRefs[target.id] = ref;
+    }
+    if (available) {
       seen.add(value);
-      carried.push(value);
-    } else if (live.has(value)) {
-      seen.add(value);
-      carried.push(value);
+      next.assignments[target.id] = value;
     }
   }
-
-  return assignSessionsToPanes(nextPanes, carried);
+  return stableRefs ? { ...next, stableRefs: nextRefs } : next;
 }
 
 export function buildCandidateOrder({
@@ -537,17 +562,18 @@ export function adjustWeights(
   indexB: number,
   fraction: number,
 ): LayoutSplit {
-  const totalWeight =
-    split.children[indexA].weight + split.children[indexB].weight;
-  const delta = fraction * totalWeight;
+  // Only transfer weight within this pair. Growing one child after its
+  // neighbor reaches the minimum would move every divider in the split.
+  const [shrink, grow] = fraction > 0 ? [indexB, indexA] : [indexA, indexB];
+  const weight = split.children[shrink].weight;
   const minWeight = 0.1;
-
-  const newA = Math.max(minWeight, split.children[indexA].weight + delta);
-  const newB = Math.max(minWeight, split.children[indexB].weight - delta);
+  if (fraction === 0 || weight <= minWeight) return split;
+  const total = weight + split.children[grow].weight;
+  const remaining = Math.max(minWeight, weight - Math.abs(fraction) * total);
 
   const children: LayoutChild[] = split.children.map((c, i) => {
-    if (i === indexA) return { ...c, weight: newA };
-    if (i === indexB) return { ...c, weight: newB };
+    if (i === shrink) return { ...c, weight: remaining };
+    if (i === grow) return { ...c, weight: total - remaining };
     return c;
   });
 

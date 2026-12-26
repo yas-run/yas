@@ -4,12 +4,14 @@ import {
   YAS_FAMILY_FS,
   YAS_FAMILY_GIT,
   YAS_FAMILY_LSP,
+  YAS_KV_MAX_INLINE_BYTES,
   YasFsClient,
   YasFsCatalog,
   YasGitCatalog,
   YasGitRepository,
   YasGitWatchedQuery,
   YasGitClient,
+  YasKvClient,
   YasKvNamespace,
   YasLspCatalog,
   YasLspClient,
@@ -17,8 +19,9 @@ import {
   YasStateSubscription,
   type YasConnection,
   type YasInvalidation,
-  type YasKvClient,
   type YasStateBatch,
+  type YasTransfer,
+  transfersFor,
 } from "../yas";
 
 interface TestConnection {
@@ -311,6 +314,62 @@ describe("typed YAS family resource lifecycle", () => {
     late.resolve({ close } as unknown as YasGitWatchedQuery);
     await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
   });
+
+  it.each(["hash", "stage", "write", "completion"])(
+    "stops a staged KV PUT on invalidation during %s",
+    async (phase) => {
+      const { connection, invalidations } = testConnection();
+      const invalidate = (when: string) => {
+        if (phase !== when) return;
+        for (const listener of invalidations)
+          listener({ error: new Error("disconnected") });
+      };
+      const bytes = new Uint8Array(YAS_KV_MAX_INLINE_BYTES + 1);
+      const hash = new Uint8Array(32);
+      const client = new YasKvClient(connection, async () => {
+        invalidate("hash");
+        return hash;
+      });
+      const requestDecoded = vi
+        .fn()
+        .mockResolvedValueOnce({
+          namespaceHandle: 41n,
+          storeRevision: 1n,
+          extensions: [],
+        })
+        .mockImplementationOnce(async () => {
+          invalidate("stage");
+          return {
+            byteLength: BigInt(bytes.length),
+            contentHash: hash,
+            stagingHandle: 8n,
+            descriptor: {},
+          };
+        })
+        .mockResolvedValue({ status: 0, modificationRevision: 2n });
+      Object.assign(connection, { requestDecoded });
+      const namespace = await client.open();
+      const closeWrite = vi.fn(() => invalidate("completion"));
+      const accept = vi
+        .spyOn(transfersFor(connection), "acceptServerUploadDescriptor")
+        .mockReturnValue({
+          write: async () => invalidate("write"),
+          closeWrite,
+          closed: Promise.resolve(),
+          reset: vi.fn(),
+        } as unknown as YasTransfer);
+
+      await expect(
+        namespace.put(new TextEncoder().encode("tabs/1"), bytes),
+      ).rejects.toThrow("KV namespace is closed");
+      expect(requestDecoded).toHaveBeenCalledTimes(phase === "hash" ? 1 : 2);
+      expect(accept).toHaveBeenCalledTimes(
+        phase === "write" || phase === "completion" ? 1 : 0,
+      );
+      expect(closeWrite).toHaveBeenCalledTimes(phase === "completion" ? 1 : 0);
+      client.dispose();
+    },
+  );
 
   it("promptly rejects a pending KV WATCH and self-unwatches its late Result", async () => {
     const harness = testConnection();

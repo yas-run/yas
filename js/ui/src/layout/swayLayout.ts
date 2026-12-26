@@ -95,7 +95,7 @@ function assignmentsByLeaf(
  * paths and therefore disposable; leaf identity is the stable bridge across
  * the edit. New leaves may supply their initial assignment in `newValues`.
  */
-function finishMutation(
+export function finishMutation(
   oldRoot: LayoutNode,
   nextRoot: LayoutNode,
   oldAssignments: Readonly<Record<string, string | null>>,
@@ -200,6 +200,21 @@ export function splitPaneWithAssignment(
     inserted,
     new Map([[inserted, value]]),
   );
+}
+
+/** Swap the two mounted panes without moving either container or frame. */
+export function swapPaneLeaves(
+  root: LayoutNode,
+  sourcePaneId: string,
+  targetPaneId: string,
+): LayoutNode {
+  const from = pathForPane(root, sourcePaneId);
+  const to = pathForPane(root, targetPaneId);
+  if (!from || !to) return root;
+  const source = nodeAtPath(root, from);
+  const target = nodeAtPath(root, to);
+  if (source?.type !== "leaf" || target?.type !== "leaf") return root;
+  return replaceAtPath(replaceAtPath(root, from, target), to, source);
 }
 
 /** Change the focused container's current child layout. */
@@ -365,9 +380,14 @@ export function movePaneInDirection(
   assignments: Readonly<Record<string, string | null>>,
   sourcePaneId: string,
   direction: SpatialDirection,
+  reservedPaneIds?: ReadonlySet<string>,
 ): LayoutMutation | null {
   const path = pathForPane(root, sourcePaneId);
-  if (!path || !assignments[sourcePaneId]) return null;
+  if (
+    !path ||
+    (!assignments[sourcePaneId] && !reservedPaneIds?.has(sourcePaneId))
+  )
+    return null;
   const source = nodeAtPath(root, path);
   if (source?.type !== "leaf") return null;
   let next: LayoutNode | null;

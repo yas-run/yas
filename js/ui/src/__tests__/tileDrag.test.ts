@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   startTouchDrag,
   startPanePointerDrag,
+  startPaneTileDrag,
   fillTileDrag,
   tileDragAssignment,
   paneDragSource,
@@ -218,6 +219,57 @@ describe("pointer drag bridge", () => {
       target.remove();
     },
   );
+
+  it.each(["changes", "removes"])(
+    "keeps the pressed pane when a peer %s the tab before the first move",
+    (edit) => {
+      const target = document.body.appendChild(document.createElement("div"));
+      document.elementFromPoint = () => target;
+      el.setPointerCapture = vi.fn();
+      const dropped = vi.fn();
+      // A nested split collapses between the press and synthetic dragstart.
+      el.addEventListener("pointerdown", (event) =>
+        startPanePointerDrag(event, "surface:dev:7", "0.0"),
+      );
+      el.addEventListener("dragstart", (event) =>
+        startPaneTileDrag(event, "surface:dev:8", "0"),
+      );
+      target.addEventListener("drop", (event) =>
+        dropped(tileDragAssignment(event), paneDragSource(event)),
+      );
+
+      el.dispatchEvent(pointerEvent("pointerdown", 10, 10));
+      if (edit === "removes") el.remove();
+      window.dispatchEvent(pointerEvent("pointermove", 50, 50));
+      window.dispatchEvent(pointerEvent("pointerup", 50, 50));
+
+      target.remove();
+      expect(el.setPointerCapture).toHaveBeenCalledTimes(
+        edit === "removes" ? 0 : 1,
+      );
+      expect(dropped).toHaveBeenCalledExactlyOnceWith("surface:dev:7", "0.0");
+    },
+  );
+
+  it("clears the old drop preview when a peer swaps panes under a stationary finger", () => {
+    const first = el.appendChild(document.createElement("div"));
+    const next = el.appendChild(document.createElement("div"));
+    const seen: string[] = [];
+    first.addEventListener("dragleave", () => seen.push("leave"));
+    next.addEventListener("dragenter", () => seen.push("enter"));
+    next.addEventListener("drop", () => seen.push("drop"));
+    el.addEventListener("pointerdown", (event) =>
+      startPanePointerDrag(event, "surface:dev:7", "0"),
+    );
+
+    document.elementFromPoint = () => first;
+    el.dispatchEvent(pointerEvent("pointerdown", 10, 10));
+    window.dispatchEvent(pointerEvent("pointermove", 50, 50));
+    document.elementFromPoint = () => next;
+    window.dispatchEvent(pointerEvent("pointerup", 50, 50));
+
+    expect(seen).toEqual(["enter", "leave", "drop"]);
+  });
 
   it("claims a touch grip before a hold can start native dragging or move focus", () => {
     const target = document.body.appendChild(document.createElement("div"));

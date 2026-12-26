@@ -16,7 +16,12 @@
  * posture: failures (no native KV family or transport down) are silent.
  */
 
-import type { YasWorkspace, ConnectionId } from "@yas-run/core";
+import {
+  YAS_FAMILY_KV,
+  type YasWorkspace,
+  type YasWorkspaceConnection,
+  type ConnectionId,
+} from "@yas-run/core";
 import {
   parseTileAssignment,
   isTileAssignment,
@@ -75,27 +80,70 @@ export const TAB_PREFIX = "tabs/";
 
 const tabKey = (id: string): string => `${TAB_PREFIX}${id}`;
 
-/** Fire-and-forget registration; idempotent (deterministic id ⇒ same value). */
-export function registerTab(workspace: YasWorkspace, assignment: string): void {
-  const s = stripConn(assignment);
-  if (!s) return;
-  workspace
-    .kvPut(s.connectionId, tabKey(tabId(s.bare)), textEncoder.encode(s.bare))
-    .catch(() => {});
-}
+// A large PUT stages its bytes before sending the mutation. A DELETE can
+// otherwise overtake it and leave a closed tab registered. Serialize just
+// the mutations of the same key on the same connection.
+const mutations = new WeakMap<
+  YasWorkspaceConnection,
+  Map<string, Promise<bigint | undefined>>
+>();
 
-/** Delete a tab registry entry. The caller keeps the tab hidden until this
- * mutation and the registry watch agree, preventing a close from briefly
- * looking like a background/minimize action. */
-export function unregisterTab(
+async function mutateTab(
   workspace: YasWorkspace,
   assignment: string,
-): Promise<void> {
-  const s = stripConn(assignment);
-  if (!s) return Promise.resolve();
-  return workspace
-    .kvDelete(s.connectionId, tabKey(tabId(s.bare)))
-    .then(() => undefined);
+  action: "open" | "close",
+): Promise<bigint | undefined> {
+  const tab = stripConn(assignment);
+  if (!tab) return;
+  const { connectionId, bare } = tab;
+  const connection = workspace.getConnection(connectionId);
+  if (!connection) return;
+  const key = tabKey(tabId(bare));
+  let pending = mutations.get(connection);
+  if (!pending) mutations.set(connection, (pending = new Map()));
+  // KV can already be waiting for HELLO. Keep the queue across that
+  // handshake and unrelated family changes, but retire it with its namespace.
+  const unsubscribe = connection.session?.onInvalidation(({ family }) => {
+    if (family !== undefined && family !== YAS_FAMILY_KV) return;
+    if (mutations.get(connection) === pending) mutations.delete(connection);
+  });
+  const previous = pending.get(key);
+  const apply = async () => {
+    if (
+      previous &&
+      (workspace.getConnection(connectionId) !== connection ||
+        mutations.get(connection) !== pending)
+    )
+      return;
+    let revision: bigint | undefined;
+    const onCommitted = (value: bigint) => {
+      revision = value;
+    };
+    if (action === "open")
+      await workspace.kvPut(connectionId, key, textEncoder.encode(bare), {
+        onCommitted,
+      });
+    else await workspace.kvDelete(connectionId, key, { onCommitted });
+    return revision;
+  };
+  const write = previous ? previous.then(apply, apply) : apply();
+  pending.set(key, write);
+  try {
+    return await write;
+  } finally {
+    unsubscribe?.();
+    if (pending.get(key) === write) pending.delete(key);
+  }
+}
+
+/** A failed registration leaves the tab in the local fallback list. */
+export function registerTab(workspace: YasWorkspace, assignment: string) {
+  return mutateTab(workspace, assignment, "open").catch(() => undefined);
+}
+
+/** Keep the tab hidden until this mutation and the registry watch agree. */
+export function unregisterTab(workspace: YasWorkspace, assignment: string) {
+  return mutateTab(workspace, assignment, "close");
 }
 
 /** Resolve a short id back to a full assignment for `connectionId`.
@@ -107,8 +155,9 @@ export async function resolveTab(
   workspace: YasWorkspace,
   connectionId: ConnectionId,
   id: string,
-): Promise<string | null> {
+) {
   const res = await workspace.kvFetch(connectionId, tabKey(id));
   if (!res) return null;
-  return withConn(textDecoder.decode(res.value), connectionId);
+  const assignment = withConn(textDecoder.decode(res.value), connectionId);
+  return assignment ? { assignment, revision: res.modificationRevision } : null;
 }

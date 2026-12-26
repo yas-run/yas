@@ -190,6 +190,32 @@ export function leafCount(node: LayoutNode): number {
     : node.children.reduce((sum, child) => sum + leafCount(child.node), 0);
 }
 
+/** A move and a resize can affect the same surviving frame independently. */
+export function rebaseLayoutRect(
+  base: LayoutRect,
+  local: LayoutRect,
+  remote: LayoutRect,
+): LayoutRect {
+  return {
+    x: local.x === base.x ? remote.x : local.x,
+    y: local.y === base.y ? remote.y : local.y,
+    width: local.width === base.width ? remote.width : local.width,
+    height: local.height === base.height ? remote.height : local.height,
+  };
+}
+
+export function sameLayoutRect(
+  a: LayoutRect | undefined,
+  b: LayoutRect | undefined,
+): boolean {
+  return (
+    a?.x === b?.x &&
+    a?.y === b?.y &&
+    a?.width === b?.width &&
+    a?.height === b?.height
+  );
+}
+
 /** Compare geometry and pane configuration independently of object identity. */
 export function sameLayoutTree(a: LayoutNode, b: LayoutNode): boolean {
   if (a === b) return true;
@@ -206,10 +232,7 @@ export function sameLayoutTree(a: LayoutNode, b: LayoutNode): boolean {
       return (
         child.weight === other.weight &&
         child.label === other.label &&
-        child.rect?.x === other.rect?.x &&
-        child.rect?.y === other.rect?.y &&
-        child.rect?.width === other.rect?.width &&
-        child.rect?.height === other.rect?.height &&
+        sameLayoutRect(child.rect, other.rect) &&
         sameLayoutTree(child.node, other.node)
       );
     })

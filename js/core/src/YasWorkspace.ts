@@ -447,10 +447,7 @@ export class YasWorkspace {
 
   /** Fetch one value from one connection's server KV store; null when
    *  absent. See `YasNativeWorkspaceConnection.kvFetch`. */
-  async kvFetch(
-    connectionId: ConnectionId,
-    key: string,
-  ): Promise<{ hash: Uint8Array; value: Uint8Array } | null> {
+  async kvFetch(connectionId: ConnectionId, key: string) {
     return this.requireNativeConnection(connectionId).kvFetch(key);
   }
 
