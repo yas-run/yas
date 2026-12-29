@@ -1854,9 +1854,9 @@ enum ResizeAction {
     /// Already the size we last asked for — nothing to send.
     Ignore,
     /// Inside the settle window: keep it and let `tick` send it later.
-    Hold,
+    Hold((u16, u16, u16)),
     /// Send it now and open a new settle window.
-    Dispatch,
+    Dispatch((u16, u16, u16)),
 }
 
 /// A DOM `MouseEvent.button` as the evdev code a Wayland client expects.
@@ -1894,23 +1894,27 @@ fn resize_action(
     // resize look like a change, flooding the compositor with redundant
     // configures and re-creating the encoder (keyframe) on every tick during
     // a drag-resize.
-    if let Some((lw, lh, ls)) = last_configured {
-        let (rw, rh, rs) = requested;
-        // Within a couple of pixels is BSP settle noise, not a resize: the
-        // browser's pane measurement and the compositor's physical↔logical
-        // rounding disagree by ±2px and re-request each other's answer.
-        // Configuring the surface for that reconfigures the client, tears
-        // down every compositor-resident encode session on it, and opens
-        // each rebuilt one with a multi-megabyte keyframe — per nudge.
-        // The viewer letterboxes the difference invisibly instead
-        // (`per_client_encode_target` snaps such views to native).
-        if ls == rs && lw.abs_diff(rw) <= 2 && lh.abs_diff(rh) <= 2 {
+    let (mut w, mut h, scale) = requested;
+    if let Some((lw, lh, ls)) = last_configured
+        && ls == scale
+        && lw.abs_diff(w) <= 2
+        && lh.abs_diff(h) <= 2
+    {
+        // A slightly larger pane can show the old frame 1:1. A smaller
+        // pane can force the encoder to downscale both axes. Keep the
+        // smaller extent on each axis so alternating rounding errors
+        // settle on a size that fits both boxes.
+        w = w.min(lw);
+        h = h.min(lh);
+        if (w, h) == (lw, lh) {
             return ResizeAction::Ignore;
         }
     }
     match last_resize_at {
-        Some(t) if now.duration_since(t) < SURFACE_RESIZE_SETTLE => ResizeAction::Hold,
-        _ => ResizeAction::Dispatch,
+        Some(t) if now.duration_since(t) < SURFACE_RESIZE_SETTLE => {
+            ResizeAction::Hold((w, h, scale))
+        }
+        _ => ResizeAction::Dispatch((w, h, scale)),
     }
 }
 
@@ -6954,15 +6958,8 @@ impl Session {
         // dimensions.
         let w = (w & !1).max(2);
         let h = (h & !1).max(2);
-        // A view within a hair of native is the mediated size plus BSP
-        // settle noise (`resize_action` ignores ≤2px nudges) or the even
-        // rounding above.  Serve it the native stream: the viewer scales
-        // the difference invisibly, and compositor-resident sessions —
-        // which compare target to native exactly — stay eligible instead
-        // of falling to a server-side downscale over 2px.  Only when
-        // native is itself even, so the parity guarantee holds — always
-        // true of a mediated native (`mediated_size_for_surface` rounds),
-        // so an odd native here means the app picked its own odd size.
+        // A small difference from native can result from even rounding.
+        // Keep the native stream when possible to avoid a full-frame blit.
         if native_w & 1 == 0
             && native_h & 1 == 0
             && w.abs_diff(native_w) <= 3
@@ -7305,14 +7302,15 @@ impl Session {
                 cs.pending_resize.remove(&surface_id);
                 false
             }
-            ResizeAction::Hold => {
+            ResizeAction::Hold(size) => {
                 // Keep only the latest size; the delivery loop dispatches it
                 // when the window closes.
-                cs.pending_resize
-                    .insert(surface_id, (width, height, scale_120));
+                cs.pending_resize.insert(surface_id, size);
                 false
             }
-            ResizeAction::Dispatch => cs.dispatch_resize(surface_id, width, height, scale_120, now),
+            ResizeAction::Dispatch((w, h, scale)) => {
+                cs.dispatch_resize(surface_id, w, h, scale, now)
+            }
         }
     }
 
@@ -14281,7 +14279,7 @@ mod tests {
     fn first_surface_resize_dispatches_immediately() {
         assert_eq!(
             resize_action(None, None, Instant::now(), (800, 600, 120)),
-            ResizeAction::Dispatch
+            ResizeAction::Dispatch((800, 600, 120))
         );
     }
 
@@ -14298,36 +14296,36 @@ mod tests {
                 t0 + SURFACE_RESIZE_SETTLE / 2,
                 (810, 600, 120),
             ),
-            ResizeAction::Hold
+            ResizeAction::Hold((810, 600, 120))
         );
     }
 
-    /// A couple of pixels is BSP settle noise, not a resize: the browser
-    /// and the compositor round each other by ±2px, and configuring for
-    /// it would tear down every compositor-resident session on the
-    /// surface per nudge.
     #[test]
-    fn surface_resize_nudge_is_ignored() {
+    fn surface_resize_ignores_small_growth_but_settles_shrinks() {
         let t0 = Instant::now();
+        let action = |requested, elapsed| {
+            resize_action(Some((800, 600, 120)), Some(t0), t0 + elapsed, requested)
+        };
         assert_eq!(
-            resize_action(
-                Some((800, 600, 120)),
-                Some(t0),
-                t0 + SURFACE_RESIZE_SETTLE,
-                (802, 598, 120),
-            ),
+            action((802, 602, 120), SURFACE_RESIZE_SETTLE),
             ResizeAction::Ignore
         );
-        // A scale change is never a nudge.
-        assert_eq!(
-            resize_action(
-                Some((800, 600, 120)),
-                Some(t0),
-                t0 + SURFACE_RESIZE_SETTLE,
-                (802, 598, 240),
-            ),
-            ResizeAction::Dispatch
-        );
+        // A two-pixel shrink in height would make the encoder fit 800×600
+        // into 802×598 at 796×598, filtering the entire picture.
+        for (request, target) in [
+            ((802, 598, 120), (800, 598, 120)),
+            ((798, 600, 120), (798, 600, 120)),
+            ((802, 598, 240), (802, 598, 240)),
+        ] {
+            assert_eq!(
+                action(request, SURFACE_RESIZE_SETTLE / 2),
+                ResizeAction::Hold(target)
+            );
+            assert_eq!(
+                action(request, SURFACE_RESIZE_SETTLE),
+                ResizeAction::Dispatch(target)
+            );
+        }
     }
 
     /// Once the window closes the next resize dispatches on arrival, so a
@@ -14343,7 +14341,7 @@ mod tests {
                 t0 + SURFACE_RESIZE_SETTLE,
                 (810, 600, 120),
             ),
-            ResizeAction::Dispatch
+            ResizeAction::Dispatch((810, 600, 120))
         );
     }
 

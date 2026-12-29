@@ -125,12 +125,23 @@ describe("driveSurfaceResize", () => {
     expect(displaySizes).toEqual([[800, 600, 120, 120]]);
   });
 
-  it("rounds each extent down to even", () => {
-    const { target, displaySizes } = fakeTarget();
-    // The encoder rounds down to even on its own; asking for an odd extent
-    // returns a frame a pixel short on that axis and letterboxes the rest.
-    driveSurfaceResize(target, container(801, 603));
-    expect(displaySizes[0]?.slice(0, 2)).toEqual([800, 602]);
+  it("rounds the frame down to even without changing the display scale", () => {
+    const { target, displaySizes, resizes } = fakeTarget();
+    driveSurfaceResize(target, container(800, 600));
+    // Losing a row on a short pane used to turn 1x into 119/120 and
+    // stretch the 800-pixel frame across nearly 807 CSS pixels.
+    resizeTo(801, 99);
+    expect(displaySizes.at(-1)).toEqual([800, 98, 120, 120]);
+    vi.advanceTimersByTime(30);
+    expect(resizes.at(-1)).toEqual([800, 98, 120]);
+  });
+
+  it("keeps the exact CSS ratio when the Wayland scale needs rounding", () => {
+    vi.stubGlobal("devicePixelRatio", 1.28);
+    const { target, displaySizes, resizes } = fakeTarget();
+    driveSurfaceResize(target, container(800, 600));
+    expect(displaySizes).toEqual([[1024, 768, 154, 153.6]]);
+    expect(resizes).toEqual([[1024, 768, 154]]);
   });
 
   it("scales by devicePixelRatio and reports the ratio it measured", () => {

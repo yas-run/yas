@@ -805,6 +805,37 @@ describe("YasSurfaceCanvas layout", () => {
     },
   );
 
+  it("keeps the encoded pixels 1:1 after fitting a minimum width", () => {
+    const { surface, canvas } = attachCanvas({ resizable: true });
+    const internal = surface as any;
+    internal.ctx = { drawImage: vi.fn() };
+    setSurfaceInfo(surface, { width: 500, height: 332, lw: 500, lh: 332 });
+    internal.surface.minimumSize = { width: 500, height: 0 };
+    surface.setDisplaySize(480, 320, 120);
+
+    // Fitting the minimum gives a height of 318.72px. The server already
+    // resampled it to 318px for the codec.
+    const source = document.createElement("canvas");
+    source.width = 480;
+    source.height = 318;
+    internal.presentFromStore({
+      getCanvas: () => source,
+      getCanvasPresentationSize: () => ({
+        width: 480,
+        height: 318,
+        logicalWidth: 500,
+        logicalHeight: 332,
+      }),
+    });
+    expect(canvas.style.width).toBe("480px");
+    expect(canvas.style.height).toBe("318px");
+
+    // Until the narrower stream arrives, keep the full minimum visible.
+    surface.setDisplaySize(478, 320, 120);
+    expect(canvas.style.width).toBe("478px");
+    surface.dispose();
+  });
+
   it("uses only the committed minimum to zoom out a stale oversized frame", () => {
     const { surface, canvas } = attachCanvas({ resizable: true });
     const source = document.createElement("canvas");

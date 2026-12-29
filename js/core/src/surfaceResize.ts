@@ -59,10 +59,6 @@ export function clampZoom(zoom: number | undefined): number {
  */
 const RESIZE_THROTTLE_MS = 30;
 
-function fallbackScale120(): number {
-  return Math.round((globalThis.devicePixelRatio || 1) * 120);
-}
-
 /**
  * Drive `target`'s display size and server-side resizes from `container`'s box.
  *
@@ -124,27 +120,19 @@ export function driveSurfaceResize(
       lastBox = null;
       return;
     }
-    // Even, because the encoder rounds each axis *down* to even on its own
-    // (H.264/HEVC/AV1 NV12 sampling grids). Asking for an odd extent means the
-    // frame comes back a pixel short of the pane on that axis only, so the
-    // aspect no longer matches and `object-fit: contain` letterboxes the
-    // difference. Giving up the odd pixel here costs nothing — it was never
-    // going to carry image — and makes the server's rounding a no-op.
+    // Match the encoder's even sampling grid on both axes.
     const even = (n: number) => Math.max(2, n - (n % 2));
-    const dpr = (globalThis.devicePixelRatio || 1) as number;
+    const dpr = globalThis.devicePixelRatio || 1;
     // Recompute with the current DPR, including browser page zoom. Cached
     // physical extents belong to the old ratio. Some Chromium configurations
     // also expose CSS extents through devicePixelContentBoxSize, so use CSS
     // measurements and DPR consistently for every update.
     const w = even(Math.round(cssW * dpr));
     const h = even(Math.round(cssH * dpr));
-    if (w <= 0 || h <= 0) return;
-    // The container's measured device-pixel ratio, which is what converts the
-    // canvas's device pixels back to a CSS box.
-    const cssScale120 =
-      cssW > 0 && cssH > 0
-        ? Math.round(((w / cssW + h / cssH) / 2) * 120)
-        : fallbackScale120();
+    // Use the exact DPR for CSS layout. Inferring it from the even frame
+    // would let one trimmed row stretch the entire canvas. Only Wayland
+    // needs the scale rounded to an integer number of 120ths.
+    const cssScale120 = dpr * 120;
     const { zoom, mode } = getZoom();
     const factor = clampZoom(zoom);
     // The pane always holds `w x h` device pixels. Relative zoom rides on its
