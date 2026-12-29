@@ -253,6 +253,7 @@ impl Fixture {
                 scale_120,
             })
             .expect("send resize");
+        handle.wake();
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut last = None;
@@ -340,6 +341,8 @@ fn fractional_zoom_keeps_output_bounds_as_large_as_the_pane() {
             (1200, 1600, 192), // Rotation at unchanged DPR/zoom.
             (1600, 1200, 240), // Back to 100%.
             (1600, 1200, 150), // Another fractional scale.
+            (1000, 600, 180),  // 666 logical pixels cover 999 physical pixels.
+            (1002, 602, 180),  // 401 logical pixels cover 601.5 physical pixels.
             (2000, 1500, 120), // Exact 80%: larger logical source at the 1x floor.
         ] {
             let (native_width, native_height, logical_width, logical_height) =

@@ -1360,9 +1360,8 @@ export class YasSurfaceCanvas {
      * The container's own device-pixel ratio, in 1/120ths — the ratio that
      * converts this view's device pixels back to CSS pixels.
      *
-     * Equal to `scale120` unless the binding selected a relative or exact
-     * surface scale that differs from the display DPI. The pane's device↔CSS
-     * ratio is unchanged, so the two must not be conflated.
+     * May be fractional. Only the Wayland scale is rounded to whole
+     * 120ths and adjusted for surface zoom.
      */
     cssScale120: number;
   } | null = null;
@@ -2225,15 +2224,6 @@ export class YasSurfaceCanvas {
     let h = presentation?.logicalHeight
       ? presentation.logicalHeight * surfaceScale
       : (presentation?.height ?? fh);
-    // A 2x composite can have an odd logical size (e.g. 2474x1686 for
-    // 1237x843). Its 1x stream rounds down to 1236x842 for the codec's even
-    // grid. Stretching it back by one pixel filters every glyph a second
-    // time. Present those pixels 1:1 when both axes differ only by rounding;
-    // genuinely smaller adaptive frames still fill their logical rectangle.
-    if (ds && Math.abs(w - fw) <= 2 && Math.abs(h - fh) <= 2) {
-      w = fw;
-      h = fh;
-    }
     // Match the zoom-out used by size mediation for committed app minima.
     // Never derive this from the frame extent: splitting a pane must clip the
     // old picture at its intended scale while the server's resize is in flight.
@@ -2249,6 +2239,18 @@ export class YasSurfaceCanvas {
         );
       w *= fit;
       h *= fit;
+      // Compare against the final display size. The encoder has already
+      // rounded to even pixels, including after any minimum-forced zoom.
+      // Stretching those last pixels would filter the whole frame again.
+      // Keep the fit if snapping would clip a minimum-sized window.
+      if (
+        (fit === 1 || (fw <= ds.width && fh <= ds.height)) &&
+        Math.abs(w - fw) <= 2 &&
+        Math.abs(h - fh) <= 2
+      ) {
+        w = fw;
+        h = fh;
+      }
     }
     // Fill the chosen rectangle on both axes. Input and overlays use that
     // same box, including when codec rounding slightly changed its aspect.

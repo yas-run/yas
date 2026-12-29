@@ -4371,9 +4371,13 @@ impl Compositor {
             None => (lw, lh),
         };
         let s120 = self.surface_scale_120(toplevel_sid) as u32;
-        let pw = super::render::to_physical(lw as u32, s120);
-        let ph = super::render::to_physical(lh as u32, s120);
-        Some((pw, ph, (pw * 120).div_ceil(s120), (ph * 120).div_ceil(s120)))
+        // A 1000px pane at 1.5x configures 666 logical pixels, which draw
+        // into 999px. Pad the render target to the encoder's even grid so
+        // it needn't resample the whole frame to 998px. The layers still
+        // draw at their original scale and the logical size stays exact.
+        let pw = super::render::to_physical(lw as u32, s120).next_multiple_of(2);
+        let ph = super::render::to_physical(lh as u32, s120).next_multiple_of(2);
+        Some((pw, ph, lw as u32, lh as u32))
     }
 
     /// Run the GPU compositor for `toplevel_sid` and store the produced
