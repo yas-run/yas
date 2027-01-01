@@ -150,6 +150,54 @@ test("a second page renders and closes a shared Manage pane", async ({
   await expect(clients(page)).toHaveCount(0);
 });
 
+test("creating a workspace on mobile leaves the desktop terminal parked", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  await openFreshWorkspace(page);
+  await expect(
+    page.getByRole("status", { name: "Connected", exact: true }),
+  ).toBeVisible();
+  const phone = await browser.newPage({
+    baseURL,
+    hasTouch: true,
+    isMobile: true,
+    viewport: { width: 390, height: 844 },
+  });
+  try {
+    await openFreshWorkspace(phone);
+    const tabs = phone
+      .getByRole("tablist", { name: "Workspaces" })
+      .getByRole("tab");
+    await expect(tabs).toHaveCount(1);
+
+    // The phone knows about this terminal, but does not have a view of it.
+    await createTerminal(page);
+    await expect(visibleTerminals(page)).toHaveCount(1);
+    await expect(phone.getByTitle("Menu", { exact: true })).toContainText("1T");
+    await phone.getByRole("button", { name: "Open workspace manager" }).tap();
+    await phone.getByRole("button", { name: "Create workspace" }).tap();
+    await expect(tabs).toHaveCount(2);
+    await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
+    const launcher = phone.getByRole("button", { name: /^Start with / });
+    await expect(launcher).toBeVisible();
+    await expect(visibleTerminals(phone)).toHaveCount(0);
+
+    // Both clients can still edit their own workspace.
+    await createTerminal(page);
+    await expect(visibleTerminals(page)).toHaveCount(2);
+    await phone.reload();
+    await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
+    await expect(launcher).toBeVisible();
+    await createTerminal(phone);
+    await expect(visibleTerminals(phone)).toHaveCount(1);
+    await expect(visibleTerminals(page)).toHaveCount(2);
+  } finally {
+    await phone.close();
+  }
+});
+
 test("devices attached to one workspace share live pane changes", async ({
   page,
   browser,

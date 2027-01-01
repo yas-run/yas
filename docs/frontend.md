@@ -34,6 +34,9 @@ state, and stream subscriptions, including the last picture of an idle Wayland
 app. Only removing a leaf disposes its content; geometry and visibility still
 update its size claim normally. Frozen leaves restored from backend snapshots
 keep their original identity outside the mutable pane-prop store.
+When several windows arrive together, the layout may select the next pane
+before the previous pane receives DOM focus. A pane already marked as
+focused ignores its own `focusin` event so it cannot undo the newer selection.
 
 Transient disconnects retain the last terminal and surface catalogues, pane
 assignments, and mounted canvases while the status indicator shows recovery.

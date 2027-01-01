@@ -298,9 +298,10 @@ import {
 } from "./layout/store";
 import { setReveal } from "./ide/reveal";
 import { debugPanelOpenFromHash } from "./workspaceUrl";
-import type {
-  WorkspaceSessionBinding,
-  WorkspaceSessionController,
+import {
+  freshTilingLayout,
+  type WorkspaceSessionBinding,
+  type WorkspaceSessionController,
 } from "./workspaceSession";
 import {
   automaticPlacementBase,
@@ -480,6 +481,15 @@ export function Workspace(props: {
     removeOwnedWorkspaceConnections(workspace, transportOwnership);
     workspace.dispose();
   });
+
+  // The protocol workspace outlives the last tab. Without a layout to
+  // publish visibility, its old terminal views would still constrain peers.
+  const selected = props.workspaceSession;
+  if (typeof selected === "function") {
+    createEffect(selected, (binding) => {
+      if (!binding) workspace.setVisibleSessions([]);
+    });
+  }
 
   const connectionSpecs = createMemo(() => getConnections());
 
@@ -2029,11 +2039,10 @@ function WorkspaceScreen(props: {
   const localLayoutState = !initialSessionWorkspace
     ? loadActiveLayoutState()
     : null;
-  const initialLayout: WorkspaceLayout = initialSessionWorkspace?.layout ??
-    localLayoutState?.layout ?? {
-      name: t("layout.defaultName"),
-      root: { type: "leaf" },
-    };
+  const initialLayout =
+    initialSessionWorkspace?.layout ??
+    localLayoutState?.layout ??
+    freshTilingLayout();
   // Import the former standalone main ref into pane 0 once. Normal state is
   // now always a managed layout, including one-pane tiling.
   const initialPaneAssignments: Readonly<Record<string, string>> =
@@ -2046,10 +2055,6 @@ function WorkspaceScreen(props: {
     createSignal<WorkspaceLayout | null>(initialLayout);
   const [layoutRevision, setLayoutRevision] = createSignal(0);
   let resizingLayout: WorkspaceLayout | null = null;
-  const freshTilingLayout = (): WorkspaceLayout => ({
-    root: { type: "leaf" },
-    name: t("layout.defaultName"),
-  });
   function setActiveLayout(layout: WorkspaceLayout | null) {
     setActiveLayoutSignal(layout ?? freshTilingLayout());
   }

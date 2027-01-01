@@ -1193,6 +1193,7 @@ describe("workspace controller", () => {
     expect(store.created[0]).not.toHaveProperty("name");
     expect(controller.current()?.name).toBe("1");
     expect(controller.current()?.activeRemotes).toEqual([]);
+    expect(controller.current()?.workspace.layout).toBeNull();
     expect(deviceStore.backend.value?.attachedSessionIds).toEqual([C]);
     dispose();
   });
@@ -3254,7 +3255,7 @@ describe("workspace controller", () => {
     dispose();
   });
 
-  it("attaches a new workspace to the device only once", async () => {
+  it("creates an empty tiling workspace and attaches it only once", async () => {
     const store = new FakeStore([record(A, "One", 20)]);
     const backend = new FakeDeviceBackend(device([A]));
     const { controller, deviceStore, dispose } = setup(
@@ -3265,6 +3266,12 @@ describe("workspace controller", () => {
     await controller.start();
     await controller.create();
     expect(controller.current()?.id).toBe(C);
+    expect(store.created[0].workspace).toMatchObject({
+      layout: { root: { type: "leaf" } },
+      main: null,
+      panels: { previewOpen: false },
+    });
+    expect(controller.current()?.workspace.assignments).toEqual({});
     expect(deviceStore.attached).toEqual([C]);
     dispose();
   });

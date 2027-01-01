@@ -3554,7 +3554,12 @@ function LeafPane(props: PaneContentProps) {
             : "none",
       }}
       onPointerDown={() => ctx.onFocusPane(props.paneId)}
-      onFocusIn={() => ctx.onFocusPane(props.paneId)}
+      onFocusIn={() => {
+        // A persistent pane can apply DOM focus while the next split is
+        // already selecting a different pane. Echoing that older selection
+        // would make the two panes keep taking focus from each other.
+        if (!props.isFocused) ctx.onFocusPane(props.paneId);
+      }}
       onDragOver={(e) => {
         if (!ctx.onDropTile || !isTileDrag(e)) return;
         e.preventDefault(); // allow the drop

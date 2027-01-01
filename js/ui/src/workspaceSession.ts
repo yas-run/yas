@@ -2,6 +2,7 @@ import { type Accessor, createMemo, createSignal } from "solid-js";
 import type {
   StoredWorkspaceSession,
   StoredWorkspaceSessionDevice,
+  WorkspaceSessionLayout,
   WorkspaceSessionPatch,
   WorkspaceSessionPatchBase,
   WorkspaceSessionWorkspace,
@@ -20,6 +21,30 @@ import {
   writeWorkspaceSessionUrl,
 } from "./workspaceSessionUrl";
 import { t, tp } from "./i18n";
+
+export function freshTilingLayout(): WorkspaceSessionLayout {
+  return { name: t("layout.defaultName"), root: { type: "leaf" } };
+}
+
+// Unlike first-device setup, an explicit Create must leave every existing
+// terminal and window parked. Commit the empty layout before any client can
+// attach. A null layout would invite each client to populate it on mount.
+export function emptyWorkspace(): WorkspaceSessionWorkspace {
+  return {
+    layout: freshTilingLayout(),
+    assignments: {},
+    focusedPaneId: null,
+    main: null,
+    panels: {
+      leftOpen: false,
+      previewOpen: false,
+      expandedSections: ["branches", "log"],
+      project: { kind: "focused" },
+      musterExpanded: false,
+      debugOpen: false,
+    },
+  };
+}
 
 export interface WorkspaceSessionBinding {
   readonly id: string;
@@ -985,7 +1010,10 @@ export function createWorkspaceSessionController(
     let id = existingId;
     try {
       if (!id) {
-        const created = await options.store.create({ activeRemotes: [] });
+        const created = await options.store.create({
+          activeRemotes: [],
+          workspace: emptyWorkspace(),
+        });
         id = created.id;
         if (ticket === operation) latestSelectionIntentId = id;
         syncStore();
