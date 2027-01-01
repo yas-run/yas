@@ -34,6 +34,9 @@ state, and stream subscriptions, including the last picture of an idle Wayland
 app. Only removing a leaf disposes its content; geometry and visibility still
 update its size claim normally. Frozen leaves restored from backend snapshots
 keep their original identity outside the mutable pane-prop store.
+When several windows arrive together, the layout may select the next pane
+before the previous pane receives DOM focus. A pane already marked as
+focused ignores its own `focusin` event so it cannot undo the newer selection.
 
 Transient disconnects retain the last terminal and surface catalogues, pane
 assignments, and mounted canvases while the status indicator shows recovery.
@@ -204,8 +207,9 @@ graph TD
 ```
 
 Terminal panes publish their first nonzero container measurement immediately.
-Unmeasured or hidden boxes never submit a provisional 1×1 grid, and reconnect
-resends wait until the pane has a valid measurement.
+New terminals and resizes request at least two columns so a fullwidth
+character fits even in a narrow split. Hidden or unmeasured panes wait for a
+valid measurement, including on reconnect.
 
 ## Input handling
 

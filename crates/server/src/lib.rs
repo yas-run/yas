@@ -6778,6 +6778,8 @@ impl Session {
     }
 
     fn resize_pty(&mut self, pty_id: u16, rows: u16, cols: u16) -> bool {
+        // Keep the OS grid in sync with the driver for direct and mediated resizes.
+        let cols = cols.max(yas_terminal_driver::MIN_COLUMNS);
         let pty = match self.ptys.get_mut(&pty_id) {
             Some(p) => p,
             None => return false,

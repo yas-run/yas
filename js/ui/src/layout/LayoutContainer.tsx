@@ -34,7 +34,7 @@ import type {
   WorkspaceSessionKvEntry,
   YasSurface,
 } from "@yas-run/core";
-import { measureCell } from "@yas-run/core";
+import { measureCell, terminalColumnsForWidth } from "@yas-run/core";
 import type {
   LayoutNode,
   LayoutPane,
@@ -1674,7 +1674,7 @@ export function LayoutContainer(props: {
       ),
       cols: Math.min(
         0xffff,
-        Math.max(1, Math.floor(element.clientWidth / cell.w)),
+        terminalColumnsForWidth(element.clientWidth, cell.w),
       ),
     };
   }
@@ -3554,7 +3554,12 @@ function LeafPane(props: PaneContentProps) {
             : "none",
       }}
       onPointerDown={() => ctx.onFocusPane(props.paneId)}
-      onFocusIn={() => ctx.onFocusPane(props.paneId)}
+      onFocusIn={() => {
+        // A persistent pane can apply DOM focus while the next split is
+        // already selecting a different pane. Echoing that older selection
+        // would make the two panes keep taking focus from each other.
+        if (!props.isFocused) ctx.onFocusPane(props.paneId);
+      }}
       onDragOver={(e) => {
         if (!ctx.onDropTile || !isTileDrag(e)) return;
         e.preventDefault(); // allow the drop

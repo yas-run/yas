@@ -57,6 +57,19 @@ async function setPreviewPanel(page: Page, open: boolean) {
 test.describe("side panel subscriptions", () => {
   test.afterAll(closeAllTerminals);
 
+  test("detaching the last workspace releases its terminal view", async ({
+    page,
+  }) => {
+    closeAllTerminals();
+    yas("terminal", "start", "--", "cat");
+    await open(page);
+    await expect.poll(subscribedTerminals).toHaveLength(1);
+    const bar = page.getByRole("tablist", { name: "Workspaces" });
+    await bar.getByRole("button", { name: /^Detach / }).click();
+    await expect(bar.getByRole("tab")).toHaveCount(0);
+    await expect.poll(subscribedTerminals).toHaveLength(0);
+  });
+
   test("a parked terminal is unsubscribed while the preview panel is closed", async ({
     page,
   }) => {

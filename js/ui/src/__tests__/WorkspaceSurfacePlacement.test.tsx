@@ -13,12 +13,15 @@ import { SURFACE_STREAMING_KEY } from "../storage";
 import { handlePrefixKey } from "../keyPrefix";
 import { PANE_SOURCE_DND_MIME, TILE_DND_MIME } from "../ide/tileDrag";
 import { surfaceAssignment, surfaceWorkspaceRef } from "../layout/store";
-import type { WorkspaceSessionBinding } from "../workspaceSession";
+import {
+  emptyWorkspace,
+  type WorkspaceSessionBinding,
+} from "../workspaceSession";
 
 vi.mock("@yas-run/solid", async (original) => ({
   ...(await original<typeof import("@yas-run/solid")>()),
   YasSurfaceView: (props: { surfaceId: bigint }) => (
-    <div data-surface-id={String(props.surfaceId)} />
+    <div tabindex={0} data-surface-id={String(props.surfaceId)} />
   ),
 }));
 
@@ -208,6 +211,53 @@ it("places the first new window after an empty initial catalogue", () => {
   arrive(7n);
   flush();
   expect(windowIds("[data-yas-pane-id]")).toEqual([7n]);
+});
+
+it("settles focus when several app windows arrive together", () => {
+  const { select, arrive } = mount();
+  select(binding());
+  flush();
+  const ids = [7n, 9n, 11n, 13n];
+  let moves = 0;
+  // Bound the old feedback loop so a regression fails instead of hanging.
+  function count(event: FocusEvent) {
+    if (++moves > 10) event.stopPropagation();
+  }
+  document.addEventListener("focusin", count, true);
+  try {
+    for (const id of ids) arrive(id);
+    flush();
+    expect(moves).toBeLessThanOrEqual(ids.length);
+    expect(windowIds("[data-yas-pane-focused]")).toEqual([13n]);
+    expect(document.activeElement?.getAttribute("data-surface-id")).toBe("13");
+
+    // A real handoff to another pane must still update layout focus.
+    document
+      .querySelector<HTMLElement>('[data-yas-pane-id] [data-surface-id="7"]')!
+      .focus();
+    flush();
+    expect(windowIds("[data-yas-pane-focused]")).toEqual([7n]);
+  } finally {
+    document.removeEventListener("focusin", count, true);
+  }
+});
+
+it("starts a new workspace with live windows parked and places later arrivals", async () => {
+  const { select, arrive } = mount();
+  arrive(7n);
+  arrive(9n);
+  select(binding(7n));
+  flush();
+  const next = binding();
+  const record = { ...next.current(), workspace: emptyWorkspace() };
+  select({ ...next, current: () => record });
+  await vi.advanceTimersByTimeAsync(300);
+  expect(windowIds("[data-yas-pane-id]")).toEqual([]);
+  expect(next.patch).not.toHaveBeenCalled();
+
+  arrive(11n);
+  flush();
+  expect(windowIds("[data-yas-pane-id]")).toEqual([11n]);
 });
 
 it("keeps all existing windows parked for a saved layout with no assignments", () => {

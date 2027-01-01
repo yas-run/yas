@@ -237,6 +237,14 @@ it("measures an existing empty pane before terminal CREATE", async () => {
   expect(document.querySelectorAll("[data-yas-pane-id]")).toHaveLength(1);
 });
 
+it("reserves at least two columns when spawning in a narrow pane", async () => {
+  const mounted = mountLayout(false);
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1);
+  const reservation = await mounted.reserve()("0");
+  expect(reservation?.size).toEqual({ rows: 20, cols: 2 });
+  reservation?.cancel();
+});
+
 it("measures the final split and rolls it back when CREATE fails", async () => {
   const mounted = mountLayout(true);
   const reservation = await mounted.reserve()("0", "split");

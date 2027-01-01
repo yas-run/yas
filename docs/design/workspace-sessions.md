@@ -105,8 +105,14 @@ frames before a session record or device-local layout is accepted.
 
 ## Lifecycle
 
-- **Create** writes a fresh UUID with an absent-key precondition and durable
-  commit. A collision generates another UUID. Once the write succeeds,
+- **Create** starts with a single empty pane. Existing terminals and app
+  windows stay parked and are available in the preview panel. Opening the
+  workspace leaves their size on other devices unchanged. A new app window
+  can still appear in the empty pane. The first automatic workspace on a
+  new device retains its initial placement of running terminals and windows.
+  The browser saves the empty layout in the initial write with a fresh UUID,
+  an absent-key precondition and a durable commit. A collision generates
+  another UUID. Once the write succeeds,
   Retry opens that same workspace if attaching it fails. A peer closing
   the old tab during creation leaves the new selection intact. Closing the
   new tab, deleting the new workspace or selecting another workspace
@@ -115,7 +121,9 @@ frames before a session record or device-local layout is accepted.
   record, selects the workspace and begins applying its state.
 - **Detach** durably removes the ID from this device's attachment record and
   stops applying the session. It does not delete the session itself. Removing
-  the last ID preserves an intentionally empty device record.
+  the last ID preserves an intentionally empty device record. With no
+  selected workspace the browser releases its terminal views so they stop
+  affecting shared grid sizes.
 - **Rename** is a semantic CAS patch; the ID and URL remain unchanged.
 - **Delete** is a durable, hash-conditioned delete. Deleting the attached
   session first detaches it, and later local UI effects must never recreate it.

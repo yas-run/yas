@@ -49,7 +49,12 @@ for (const [connection, loss] of [
       });
     });
     await openReturningWorkspace(page);
-    await expect(page.getByRole("status", { name: "Connected" })).toBeVisible();
+    // A substring match also accepts "Disconnected" during recovery.
+    const connected = page.getByRole("status", {
+      name: "Connected",
+      exact: true,
+    });
+    await expect(connected).toBeVisible();
     await createTerminal(page);
     if (connection === "test") {
       await page.getByRole("status").click();
@@ -120,7 +125,7 @@ for (const [connection, loss] of [
 
     holdReplies = false;
     for (const send of replies.splice(0)) send();
-    await expect(page.getByRole("status", { name: "Connected" })).toBeVisible();
+    await expect(connected).toBeVisible();
     await expect(input).toBeFocused();
     // Both fixture routes lead to this isolated local server. Prove input is
     // delivered after the new view opens, then check the original DOM again.
