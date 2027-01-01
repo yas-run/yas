@@ -14,7 +14,12 @@ import {
   pickClipboardFile,
   pickClipboardImage,
 } from "./clipboardAuthority.js";
-import { measureCell, cssFontFamily, type CellMetrics } from "./measure.js";
+import {
+  measureCell,
+  cssFontFamily,
+  terminalColumnsForWidth,
+  type CellMetrics,
+} from "./measure.js";
 import type { GlRenderer } from "./gl-renderer.js";
 import {
   keyToBytes,
@@ -1908,7 +1913,7 @@ export class YasTerminalSurface {
       this._resizeTimer = undefined;
       return;
     }
-    const cols = Math.max(1, Math.floor(w / this.cell.w));
+    const cols = terminalColumnsForWidth(w, this.cell.w);
     const rows = Math.max(1, Math.floor(h / this.cell.h));
     const sizeChanged = cols !== this._cols || rows !== this._rows;
     // `immediate` is used when an observer is first installed. Register the

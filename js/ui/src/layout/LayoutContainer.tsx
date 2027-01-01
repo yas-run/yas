@@ -34,7 +34,7 @@ import type {
   WorkspaceSessionKvEntry,
   YasSurface,
 } from "@yas-run/core";
-import { measureCell } from "@yas-run/core";
+import { measureCell, terminalColumnsForWidth } from "@yas-run/core";
 import type {
   LayoutNode,
   LayoutPane,
@@ -1674,7 +1674,7 @@ export function LayoutContainer(props: {
       ),
       cols: Math.min(
         0xffff,
-        Math.max(1, Math.floor(element.clientWidth / cell.w)),
+        terminalColumnsForWidth(element.clientWidth, cell.w),
       ),
     };
   }

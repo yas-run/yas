@@ -9,6 +9,14 @@ export interface CellMetrics {
   ph: number;
 }
 
+/** Alacritty needs two columns to reflow a fullwidth character. */
+export function terminalColumnsForWidth(
+  width: number,
+  cellWidth: number,
+): number {
+  return Math.max(2, Math.floor(width / cellWidth));
+}
+
 /**
  * Measure the dimensions of a single monospace cell by rendering 'M'
  * into a hidden span, then snapping to device pixel boundaries.

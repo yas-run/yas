@@ -450,6 +450,38 @@ describe("YasTerminalSurface sizing", () => {
     surface.dispose();
   });
 
+  it("keeps room for wide characters when a pane shrinks to one cell", () => {
+    vi.useFakeTimers();
+    const surface = new YasTerminalSurface({ sessionId: "s1" });
+    const cell = surface["cell"];
+    let width = cell.w * 80;
+    const container = document.createElement("div");
+    Object.defineProperties(container, {
+      clientWidth: { get: () => width },
+      clientHeight: { value: cell.h * 24 },
+    });
+    const setViewSize = vi.fn();
+    surface["container"] = container;
+    surface["_yasConn"] = {
+      allocViewId: () => "v1",
+      setViewSize,
+      removeView: vi.fn(),
+      release: vi.fn(),
+    } as never;
+    try {
+      surface["setupResizeObserver"]();
+      width = cell.w;
+      resizeTo(width, container.clientHeight);
+      vi.advanceTimersByTime(32);
+      expect(setViewSize.mock.calls.map((call) => call.slice(0, 4))).toEqual([
+        ["s1", "v1", 24, 80],
+        ["s1", "v1", 24, 2],
+      ]);
+    } finally {
+      surface.dispose();
+    }
+  });
+
   it("registers the pane geometry when a new terminal becomes ready", async () => {
     const setViewSize = vi.fn();
     const surface = new YasTerminalSurface({ sessionId: "s1" });

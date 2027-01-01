@@ -245,7 +245,7 @@ Terminal `CLOSE` removes the retained resource.
 - **Catalogue watches**: each client independently watches revisioned Terminal state.
 - **Views**: `OPEN_VIEW` creates a client-local presentation with negotiated dimensions, frame rate, codec, and credit. Only open views receive Terminal `FRAME` Events.
 - **Focus**: `SET_FOCUS` is per view. Focused views receive lead treatment while background views use the preview budget.
-- **Sizing**: view configuration supplies desired dimensions. The shared PTY uses the minimum rows and columns across active views, including native views. Frames report that effective grid rather than padding it to each viewer's offer, so text, cursor, scrollback, and page navigation use the same dimensions. Closing or resizing a view recomputes the shared size.
+- **Sizing**: view configuration supplies desired dimensions. The shared PTY uses the minimum rows and columns across active views, including native views. YAS raises one-column requests to two columns on creation, resize and view configuration so Alacritty can reflow fullwidth characters. Frames report the effective grid so text, cursor, scrollback, and page navigation use the same dimensions. Closing or resizing a view recomputes the shared size.
 
 ## Terminal emulation
 

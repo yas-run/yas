@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use yas_fonts::{FontCatalog, FontFetchError, FontFormat, FontStyle};
+use yas_terminal_driver::MIN_COLUMNS;
 use yas_wire::channel as yas_channel;
 use yas_wire::client as yas_client;
 use yas_wire::core::{
@@ -14907,7 +14908,7 @@ impl Session {
                     &state.config.shell,
                     &state.config.shell_flags,
                     request.rows,
-                    request.cols,
+                    request.cols.max(MIN_COLUMNS),
                     pty_id,
                     &resource_tag,
                     spec,
@@ -15584,13 +15585,8 @@ impl Session {
             return self.send_result(&frame, Status::NotFound, Vec::new()).await;
         }
         self.refresh_terminal_catalogue().await;
-        let terminal = self.native.as_mut().ok_or(())?;
-        if let Some(record) = terminal.catalogue.records.get_mut(&request.terminal_handle) {
-            record.rows = request.rows;
-            record.cols = request.cols;
-        }
         let body = yas_terminal::ResizeResult {
-            state_revision: terminal.catalogue.revision,
+            state_revision: self.native.as_ref().ok_or(())?.catalogue.revision,
         }
         .encode()
         .map_err(|_| ())?;
@@ -15815,6 +15811,9 @@ impl Session {
         }) {
             return Err(Status::ResourceExhausted);
         }
+        // Reserve credit and register the view at the same width as the PTY,
+        // even for clients that measured less than a fullwidth character.
+        let cols = cols.max(MIN_COLUMNS);
         // A small in-flight window, bounded by what this view will declare.
         // Sizing this by the session-wide `receive_max_decoded` charged every
         // view 4 MiB per slot and ran it dry after two terminals. Prefer the
@@ -15989,7 +15988,11 @@ impl Session {
             return self.send_result(&frame, Status::NotFound, Vec::new()).await;
         };
         let next_rows = request.configuration.rows.unwrap_or(current_rows);
-        let next_cols = request.configuration.cols.unwrap_or(current_cols);
+        let next_cols = request
+            .configuration
+            .cols
+            .unwrap_or(current_cols)
+            .max(MIN_COLUMNS);
         let next_max_fps = request.configuration.max_fps.unwrap_or(current_max_fps);
         // The peer reserved `frame_bound` when it opened this view and has no
         // way to learn a new one from a CONFIGURE_VIEW Result. Refuse only
@@ -58012,6 +58015,117 @@ mod tests {
         timeout(TEST_TIMEOUT, task).await.unwrap().unwrap();
         delivery.abort();
         process_service.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn terminal_one_column_requests_preserve_room_for_wide_characters() {
+        use yas_wire::schema::terminal::request::{
+            CLOSE, CONFIGURE_VIEW, CREATE, OPEN_VIEW, RESIZE,
+        };
+
+        async fn request(
+            client: &mut DuplexStream,
+            codec: &FrameCodec,
+            kind: u16,
+            id: u32,
+            body: impl Encode,
+        ) -> Vec<u8> {
+            write_request(client, codec, family::TERMINAL, kind, id, &body).await;
+            let result = next_terminal_result(client, codec, kind, id, &mut Vec::new()).await;
+            assert_eq!(result.status, Status::Ok);
+            result.body
+        }
+
+        let service = crate::process::Server::new(false, true);
+        let state = crate::tests::process_transport::test_state(service.clone());
+        let (mut client, codec, _, task) =
+            start_registered_session(state.clone(), &[family::TERMINAL]).await;
+        let create = yas_terminal::Create {
+            rows: 5,
+            cols: 1,
+            operation_id: [1; 16],
+            launch: yas_terminal::Launch {
+                command: yas_terminal::Command::Argv(vec![executable("cat")]),
+                cwd: yas_terminal::Cwd::ServerDefault,
+                environment_base: yas_terminal::EnvironmentBase::Server,
+                environment: Vec::new(),
+                extensions: Extensions::default(),
+            },
+            extensions: Extensions::default(),
+        };
+        let created = request(&mut client, &codec, CREATE, 10, create).await;
+        let terminal_handle = yas_terminal::CreateResult::decode(&created)
+            .unwrap()
+            .terminal_handle;
+        let check_size = async |rows, cols, has_view: bool| {
+            let session = state.session.lock().await;
+            let id = session.terminal_backend(terminal_handle).unwrap();
+            let pty = &session.ptys[&id];
+            assert_eq!(pty.driver.size(), (rows, cols));
+            let mut size = libc::winsize {
+                ws_row: 0,
+                ws_col: 0,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: The session lock keeps this PTY open while the kernel fills the winsize.
+            let rc = unsafe { libc::ioctl(pty.handle.master_fd, libc::TIOCGWINSZ, &mut size) };
+            assert_eq!(rc, 0);
+            assert_eq!((size.ws_row, size.ws_col), (rows, cols));
+            if has_view {
+                assert_eq!(
+                    session.native_terminal_views.mediated_size(id),
+                    Some((rows, cols))
+                );
+            }
+        };
+        check_size(5, 2, false).await;
+
+        for (id, cols) in [(11, 40), (12, 1)] {
+            let resize = yas_terminal::Resize {
+                terminal_handle,
+                rows: 6,
+                cols,
+            };
+            request(&mut client, &codec, RESIZE, id, resize).await;
+            check_size(6, cols.max(2), false).await;
+        }
+
+        let open = yas_terminal::OpenView {
+            terminal_handle,
+            rows: 7,
+            cols: 1,
+            max_fps: 60,
+            codec_versions: vec![1],
+            extensions: Extensions::default(),
+        };
+        let opened = request(&mut client, &codec, OPEN_VIEW, 13, open).await;
+        let view_id = yas_terminal::OpenViewResult::decode(&opened)
+            .unwrap()
+            .view_id;
+        check_size(7, 2, true).await;
+        for (id, cols) in [(14, 40), (15, 1)] {
+            let configure = yas_terminal::ConfigureView {
+                view_id,
+                configuration: yas_terminal::ViewConfiguration {
+                    cols: Some(cols),
+                    ..Default::default()
+                },
+                extensions: Extensions::default(),
+            };
+            request(&mut client, &codec, CONFIGURE_VIEW, id, configure).await;
+            check_size(7, cols.max(2), true).await;
+        }
+
+        let close = yas_terminal::Close {
+            terminal_handle,
+            operation_id: [2; 16],
+        };
+        request(&mut client, &codec, CLOSE, 16, close).await;
+        drop(client);
+        timeout(TEST_TIMEOUT, task).await.unwrap().unwrap();
+        service.shutdown().await;
     }
 
     #[cfg(unix)]

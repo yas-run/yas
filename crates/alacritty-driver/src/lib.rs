@@ -356,9 +356,22 @@ impl EventListener for YasEventProxy {
 
 // ── Dimensions adapter ──────────────────────────────────────────────────
 
+/// Fullwidth glyphs need two cells. With only one, reflow can keep
+/// moving the same glyph to the next row without consuming any text.
+pub const MIN_COLUMNS: u16 = alacritty_terminal::term::MIN_COLUMNS as u16;
+
 struct TermDims {
     cols: usize,
     rows: usize,
+}
+
+impl TermDims {
+    fn new(rows: u16, cols: u16) -> Self {
+        Self {
+            cols: usize::from(cols.max(MIN_COLUMNS)),
+            rows: usize::from(rows).max(alacritty_terminal::term::MIN_SCREEN_LINES),
+        }
+    }
 }
 
 impl Dimensions for TermDims {
@@ -477,10 +490,7 @@ impl TerminalDriver {
             kitty_keyboard: true,
             ..Config::default()
         };
-        let dims = TermDims {
-            cols: cols as usize,
-            rows: rows as usize,
-        };
+        let dims = TermDims::new(rows, cols);
         let event_proxy = YasEventProxy::new();
         let term = Term::new(config, &dims, event_proxy.clone());
 
@@ -584,10 +594,7 @@ impl TerminalDriver {
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        let dims = TermDims {
-            cols: cols as usize,
-            rows: rows as usize,
-        };
+        let dims = TermDims::new(rows, cols);
         let history_before = self.history_len() as i64;
         self.term.resize(dims);
         // A resize shifts the history around on its own (rewrap, and lines
@@ -1495,6 +1502,23 @@ mod tests {
         assert_eq!(driver.size(), (24, 80));
         assert_eq!(driver.title(), "");
         assert_eq!(driver.cursor_position(), (0, 0));
+    }
+
+    #[test]
+    fn narrow_panes_leave_room_for_fullwidth_characters() {
+        let mut driver = TerminalDriver::new(4, 1, 100);
+        assert_eq!(driver.size(), (4, 2));
+
+        // Check the minimum before exercising reflow. At one column a wide
+        // character would keep wrapping to the next row without advancing.
+        driver.resize(4, 20);
+        driver.resize(4, 1);
+        assert_eq!(driver.size(), (4, 2));
+        driver.resize(4, 20);
+        driver.process("界x".as_bytes());
+        driver.resize(4, 1);
+        assert_eq!(driver.size(), (4, 2));
+        assert_eq!(driver.get_text_range(4, 0, 0, 1).trim(), "界x");
     }
 
     #[test]

@@ -207,8 +207,9 @@ graph TD
 ```
 
 Terminal panes publish their first nonzero container measurement immediately.
-Unmeasured or hidden boxes never submit a provisional 1×1 grid, and reconnect
-resends wait until the pane has a valid measurement.
+New terminals and resizes request at least two columns so a fullwidth
+character fits even in a narrow split. Hidden or unmeasured panes wait for a
+valid measurement, including on reconnect.
 
 ## Input handling
 

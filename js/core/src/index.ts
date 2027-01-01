@@ -55,7 +55,11 @@ export {
 export { clampZoom, driveSurfaceResize } from "./surfaceResize.js";
 export type { SurfaceResizeTarget, SurfaceZoom } from "./surfaceResize.js";
 
-export { measureCell, cssFontFamily } from "./measure.js";
+export {
+  measureCell,
+  cssFontFamily,
+  terminalColumnsForWidth,
+} from "./measure.js";
 export type { CellMetrics } from "./measure.js";
 
 export {

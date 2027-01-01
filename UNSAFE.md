@@ -13,6 +13,13 @@ The server has two independent call sites for `waitpid`:
 
 These intentionally race. The reaper can collect a child before `cleanup_pty` gets to it — that's fine because `cleanup_pty` uses `WNOHANG` and tolerates `ECHILD`. Neither call site blocks. If you change either to use blocking `waitpid`, you'll deadlock.
 
+## Checking PTY dimensions in tests
+
+The Unix terminal sizing test in [`crates/server/src/yas.rs`](crates/server/src/yas.rs)
+calls `ioctl(TIOCGWINSZ)` to compare the kernel's grid with the terminal
+driver's grid. The session lock keeps the PTY master open during the call.
+The output points to a writable `libc::winsize` on the stack.
+
 ## The fork/exec sequence
 
 `spawn_pty` in [`crates/server/src/pty/pty_unix.rs`](crates/server/src/pty/pty_unix.rs) runs a specific post-fork sequence in the child that must not be reordered:
